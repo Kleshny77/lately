@@ -99,6 +99,22 @@ jobs:
           python3 scripts/mobile_fixture.py > "$RUNNER_TEMP/mobile-fixture.log" 2>&1 &
           fixture_pid=$!
           trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
-          xcodebuild -project mobile/ios/MealHistory.xcodeproj -scheme MealHistory \
-            -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$RUNNER_TEMP/history-xcode" \
-            -parallel-testing-enabled NO test
+          if ! curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 \
+            http://127.0.0.1:8765/test/health; then
+            cat "$RUNNER_TEMP/mobile-fixture.log"
+            exit 1
+          fi
+          xcrun simctl bootstatus "$simulator" -b > "$RUNNER_TEMP/simulator-boot.log" 2>&1 &
+          boot_pid=$!
+          build_options=(-project mobile/ios/MealHistory.xcodeproj -scheme MealHistory
+            -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$RUNNER_TEMP/history-xcode"
+            -parallel-testing-enabled NO)
+          xcodebuild "${build_options[@]}" build-for-testing
+          if ! wait "$boot_pid"; then
+            cat "$RUNNER_TEMP/simulator-boot.log"
+            exit 1
+          fi
+          if ! xcodebuild "${build_options[@]}" test-without-building; then
+            cat "$RUNNER_TEMP/mobile-fixture.log"
+            exit 1
+          fi
