@@ -1,0 +1,197 @@
+package app.history.core
+
+import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.io.IOException
+
+class HistoryClient internal constructor(
+    private val api: HistoryApi,
+    private val cache: HistoryCache,
+    private val vault: SessionVault,
+    private val allowLocalHttp: Boolean,
+) {
+    private val lock = Mutex()
+
+    suspend fun cached(): HistoryState = serialized {
+        val session = readSession()
+        if (session == null) signedOut() else state(session, HistoryStatus.CACHED)
+    }
+
+    suspend fun refresh(): HistoryState = serialized {
+        val session = readSession() ?: return@serialized signedOut()
+        synchronize(session)
+    }
+
+    suspend fun signIn(baseUrl: String, credential: String): HistoryState = serialized {
+        val oldSession = recoverableSession()
+        val newSession = try {
+            val origin = originFor(baseUrl, allowLocalHttp)
+            require(credential.isNotBlank())
+            val issued = api.signIn(origin, credential)
+            check(issued.accountID.isNotBlank() && bearerToken.matches(issued.token))
+            StoredSession(origin, issued.accountID, issued.token)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            return@serialized state(oldSession, failure.status())
+        }
+        val stored = try {
+            vault.write(historyJson.encodeToString(newSession))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        if (!stored) {
+            revokeIfReachable(newSession)
+            return@serialized state(oldSession, HistoryStatus.ERROR)
+        }
+        synchronize(newSession)
+    }
+
+    suspend fun signOut(): HistoryState = serialized {
+        val session = recoverableSession()
+        val removed = try {
+            vault.remove()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        if (!removed) return@serialized state(session, HistoryStatus.ERROR)
+        if (session != null) {
+            try {
+                cache.clear(session.scope())
+            } finally {
+                revokeIfReachable(session)
+            }
+        }
+        signedOut()
+    }
+
+    private suspend fun synchronize(session: StoredSession): HistoryState {
+        try {
+            val scope = session.scope()
+            val initialCursor = cache.cursor(scope)
+            if (initialCursor == null) {
+                readSnapshot(session, scope, null)
+            } else {
+                var cursor: String = initialCursor
+                while (true) {
+                    val page = try {
+                        api.changes(session, cursor)
+                    } catch (_: SnapshotRequired) {
+                        readSnapshot(session, scope, cursor)
+                        break
+                    }
+                    page.validateAfter(cursor)
+                    if (page.changes.isNotEmpty()) cache.apply(scope, cursor, page)
+                    if (!page.hasMore) break
+                    cursor = page.cursor
+                }
+            }
+            return state(session, HistoryStatus.READY)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            return state(session, failure.status())
+        }
+    }
+
+    private suspend fun readSnapshot(session: StoredSession, scope: CacheScope, expectedCursor: String?) {
+        val snapshot = api.snapshot(session)
+        snapshot.cursor.number()
+        cache.replace(scope, expectedCursor, snapshot)
+    }
+
+    private fun state(session: StoredSession?, status: HistoryStatus): HistoryState = try {
+        val meals = session?.let { cache.meals(it.scope()) }.orEmpty()
+        HistoryState(signedIn = session != null, meals = meals, status = status)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        HistoryState(signedIn = session != null, meals = emptyList(), status = HistoryStatus.ERROR)
+    }
+
+    private fun readSession(): StoredSession? = vault.read()?.let {
+        historyJson.decodeFromString<StoredSession>(it).also { session ->
+            check(originFor(session.origin, allowLocalHttp) == session.origin)
+            check(session.accountID.isNotBlank() && bearerToken.matches(session.token))
+        }
+    }
+
+    private fun recoverableSession(): StoredSession? = try {
+        readSession()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // A malformed stored session must not prevent sign-in or sign-out.
+        null
+    }
+
+    private suspend fun revokeIfReachable(session: StoredSession) {
+        try {
+            api.revoke(session)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The local session is already gone. An unreachable server session expires normally.
+        }
+    }
+
+    private suspend fun serialized(block: suspend () -> HistoryState): HistoryState =
+        lock.withLock {
+            withContext(Dispatchers.Default) {
+                try {
+                    block()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    HistoryState(signedIn = false, meals = emptyList(), status = HistoryStatus.ERROR)
+                }
+            }
+        }
+}
+
+internal fun historyClient(
+    http: HttpClient,
+    databasePath: String,
+    vault: SessionVault,
+    allowLocalHttp: Boolean,
+): HistoryClient = HistoryClient(HistoryApi(http), HistoryCache(databasePath), vault, allowLocalHttp)
+
+private val bearerToken = Regex("[A-Za-z0-9_-]{43}")
+
+private fun signedOut(): HistoryState =
+    HistoryState(signedIn = false, meals = emptyList(), status = HistoryStatus.SIGNED_OUT)
+
+private fun Exception.status(): HistoryStatus = when (this) {
+    is AuthenticationRequired -> HistoryStatus.AUTH_REQUIRED
+    is IOException -> HistoryStatus.OFFLINE
+    else -> HistoryStatus.ERROR
+}
+
+private fun String.number(): Long {
+    val value = toLongOrNull()
+    check(value != null && value >= 0 && value.toString() == this) { "Invalid synchronization cursor" }
+    return value
+}
+
+private fun ChangePage.validateAfter(previous: String) {
+    var last = previous.number()
+    for (change in changes) {
+        check(last < Long.MAX_VALUE && change.cursor == (last + 1).toString())
+        check(change.mealID.isNotBlank())
+        when (change.kind) {
+            "upsert" -> check(change.meal?.id == change.mealID)
+            "delete" -> check(change.meal == null)
+            else -> error("Unexpected history change kind")
+        }
+        last++
+    }
+    check(cursor == last.toString() && (!hasMore || changes.isNotEmpty()))
+}

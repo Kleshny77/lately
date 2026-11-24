@@ -1,3 +1,8 @@
 .build/
+/mobile/.gradle/
+/mobile/.kotlin/
+/mobile/**/build/
+/mobile/local.properties
+xcuserdata/
 .env
 *.local

@@ -2,6 +2,16 @@
 
 Личная история о питании, движении, сне, привычках и самочувствии.
 
+## Мобильные клиенты
+
+Приложения на SwiftUI и Jetpack Compose открывают одну историю питания. Общий модуль `mobile/shared` загружает снимок и страницы изменений через Ktor. Записи и курсор хранит SQLite. Секрет сессии хранится в Keychain на iOS и в зашифрованном хранилище с ключом Android Keystore. При открытии сначала читается локальная история, затем загружаются обновления.
+
+Для разработки запустите сервер командой `./scripts/dev.sh` и создайте тестовый приём пищи по примеру ниже. В мобильном приложении введите ключ из `.build/dev/token`. В сборках Debug адрес сервера на iOS Simulator – `http://127.0.0.1:8080`, на Android Emulator – `http://10.0.2.2:8080`. Для Release требуется HTTPS. Мобильный экран открывает и обновляет историю. Для входа через браузер понадобится подключение провайдера на клиенте.
+
+- **iOS.** На Mac с Apple Silicon, установленным Xcode и JDK откройте `mobile/ios/MealHistory.xcodeproj`. Выберите схему `MealHistory` и iPhone Simulator. Xcode вызывает Gradle Wrapper для сборки статического фреймворка `HistoryCore`.
+- **Android.** Откройте каталог `mobile` в Android Studio с настроенным JDK и Android SDK 36. Выберите `androidApp` и Android Emulator. APK можно собрать из `mobile` командой `./gradlew :androidApp:assembleDebug`.
+- **Проверки.** В каталоге `mobile` запустите `./gradlew :shared:jvmTest`. Для нативных проверок поднимите из корня `python3 scripts/mobile_fixture.py`. Запустите тесты схемы `MealHistory` на iPhone Simulator. Для Android установите Debug APK на отдельный эмулятор и запустите `python3 mobile/androidApp/test/smoke_history.py` из корня. Тесты открывают одну и ту же вымышленную запись, останавливают приложение и затем открывают её из кэша при недоступном сервере.
+
 ## API записи еды и исправления порции
 
 В [OpenAPI](api/openapi.yaml) описаны маршруты входа, питания и синхронизации, единицы измерения, ошибки и примеры HTTP.
