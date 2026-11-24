@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"daily-life/internal/nutrition"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"lately/internal/nutrition"
 )
 
 const (

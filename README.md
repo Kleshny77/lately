@@ -15,11 +15,11 @@
 Нужны Go из `go.mod` и отдельная база PostgreSQL. Пример поднимает временную базу на локальном порту с помощью Docker.
 
 ```sh
-docker run --rm -d --name daily-life-db -p 127.0.0.1:55438:5432 \
-  -e POSTGRES_PASSWORD=development -e POSTGRES_DB=daily_life postgres:18
-docker exec daily-life-db pg_isready -h 127.0.0.1 -U postgres -d daily_life
+docker run --rm -d --name lately-db -p 127.0.0.1:55438:5432 \
+  -e POSTGRES_PASSWORD=development -e POSTGRES_DB=lately_dev postgres:18
+docker exec lately-db pg_isready -h 127.0.0.1 -U postgres -d lately_dev
 
-export DAILY_DATABASE_URL='postgres://postgres:development@127.0.0.1:55438/daily_life?sslmode=disable'
+export DAILY_DATABASE_URL='postgres://postgres:development@127.0.0.1:55438/lately_dev?sslmode=disable'
 export DAILY_DEV_TOKEN="$(openssl rand -hex 24)"
 go run ./cmd/server
 ```
