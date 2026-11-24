@@ -17,7 +17,8 @@ import (
 //go:embed schema.sql
 var initialSchema string
 
-const schemaVersion = 1
+//go:embed schema_accounts.sql
+var accountsSchema string
 
 var (
 	ErrNotFound       = errors.New("meal not found")
@@ -63,7 +64,7 @@ type Store struct{ db *pgxpool.Pool }
 func NewStore(db *pgxpool.Pool) *Store { return &Store{db: db} }
 
 func (s *Store) Migrate(ctx context.Context) error {
-	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		// Only one instance of the server runs schema changes at a time.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7351201906883141)`); err != nil {
 			return err
@@ -75,18 +76,20 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := tx.QueryRow(ctx, `SELECT COALESCE(max(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
 			return err
 		}
-		switch version {
-		case schemaVersion:
-			return nil
-		case 0:
-			if _, err := tx.Exec(ctx, initialSchema); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, schemaVersion)
-			return err
-		default:
+		migrations := [...]string{initialSchema, accountsSchema}
+		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
 		}
+		for index, migration := range migrations[version:] {
+			nextVersion := version + index + 1
+			if _, err := tx.Exec(ctx, migration); err != nil {
+				return fmt.Errorf("apply schema version %d: %w", nextVersion, err)
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, nextVersion); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
