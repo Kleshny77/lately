@@ -51,10 +51,25 @@ final class OfflineHistoryTests: XCTestCase {
 private func setFixture(_ baseURL: URL, online: Bool) async throws {
     let state = online ? "online" : "offline"
     let endpoint = baseURL.appendingPathComponent("test").appendingPathComponent(state)
-    var request = URLRequest(url: endpoint, timeoutInterval: 5)
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForResource = 12
+    let session = URLSession(configuration: configuration)
+    defer { session.finishTasksAndInvalidate() }
+
+    var request = URLRequest(url: endpoint, timeoutInterval: 10)
     request.httpMethod = "POST"
-    let (_, response) = try await URLSession.shared.data(for: request)
-    let status = (response as? HTTPURLResponse)?.statusCode
-    let code = try XCTUnwrap(status)
-    XCTAssertTrue((200..<300).contains(code))
+    let attempts = 3
+    let retryableCodes: Set<URLError.Code> = [
+        .timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet
+    ]
+    for attempt in 1...attempts {
+        do {
+            let (_, response) = try await session.data(for: request)
+            let status = try XCTUnwrap((response as? HTTPURLResponse)?.statusCode)
+            XCTAssertEqual(status, 204, "Unexpected response from \(endpoint.path)")
+            return
+        } catch let error as URLError where attempt < attempts && retryableCodes.contains(error.code) {
+            try await Task.sleep(for: .seconds(attempt))
+        }
+    }
 }
