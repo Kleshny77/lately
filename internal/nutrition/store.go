@@ -20,6 +20,9 @@ var initialSchema string
 //go:embed schema_accounts.sql
 var accountsSchema string
 
+//go:embed schema_sync.sql
+var syncSchema string
+
 var (
 	ErrNotFound       = errors.New("meal not found")
 	ErrOperationReuse = errors.New("operation ID was already used for another command")
@@ -76,7 +79,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := tx.QueryRow(ctx, `SELECT COALESCE(max(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
 			return err
 		}
-		migrations := [...]string{initialSchema, accountsSchema}
+		migrations := [...]string{initialSchema, accountsSchema, syncSchema}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
 		}
@@ -119,7 +122,7 @@ func readMeal(row pgx.Row) (Meal, error) {
 }
 
 func (s *Store) Create(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
-	return s.apply(ctx, account, operation, "create_meal", input, func(tx pgx.Tx) (Meal, error) {
+	return s.apply(ctx, account, operation, "create_meal", input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
 		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals (account_id, name, event_date, grams, protein_mg_per_100g)
 			VALUES ($1, $2, $3::text::date, $4, $5) RETURNING `+mealColumns,
 			account, input.Name, input.Date, input.Grams, input.ProteinMgPer100g))
@@ -127,22 +130,38 @@ func (s *Store) Create(ctx context.Context, account, operation string, input Cre
 }
 
 func (s *Store) Correct(ctx context.Context, account, operation, id string, input CorrectPortion) (Meal, error) {
-	return s.apply(ctx, account, operation, "correct_portion/"+id, input, func(tx pgx.Tx) (Meal, error) {
-		meal, err := readMeal(tx.QueryRow(ctx, `UPDATE meals SET grams=$4, revision=revision+1
-			WHERE account_id=$1 AND id=$2 AND revision=$3 RETURNING `+mealColumns,
-			account, id, input.Revision, input.Grams))
-		if !errors.Is(err, ErrNotFound) {
-			return meal, err
-		}
-		current, err := readMeal(tx.QueryRow(ctx, `SELECT `+mealColumns+` FROM meals WHERE account_id=$1 AND id=$2`, account, id))
-		if err != nil {
-			return Meal{}, err
-		}
-		return Meal{}, VersionConflict{Current: current}
+	return s.apply(ctx, account, operation, "correct_portion/"+id, input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+		row := tx.QueryRow(ctx, `UPDATE meals SET grams=$4, revision=revision+1
+			WHERE account_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+mealColumns,
+			account, id, input.Revision, input.Grams)
+		return readChangedMeal(ctx, tx, account, id, row)
 	})
 }
 
-func (s *Store) apply(ctx context.Context, account, operation, command string, input any, mutate func(pgx.Tx) (Meal, error)) (Meal, error) {
+func (s *Store) Delete(ctx context.Context, account, operation, id string, revision int64) error {
+	_, err := s.apply(ctx, account, operation, "delete_meal/"+id, revision, syncDelete, func(tx pgx.Tx) (Meal, error) {
+		row := tx.QueryRow(ctx, `UPDATE meals SET deleted_at=statement_timestamp(), revision=revision+1
+			WHERE account_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+mealColumns,
+			account, id, revision)
+		return readChangedMeal(ctx, tx, account, id, row)
+	})
+	return err
+}
+
+func readChangedMeal(ctx context.Context, tx pgx.Tx, account, id string, changed pgx.Row) (Meal, error) {
+	meal, err := readMeal(changed)
+	if !errors.Is(err, ErrNotFound) {
+		return meal, err
+	}
+	current, err := readMeal(tx.QueryRow(ctx, `SELECT `+mealColumns+` FROM meals
+		WHERE account_id=$1 AND id=$2 AND deleted_at IS NULL`, account, id))
+	if err != nil {
+		return Meal{}, err
+	}
+	return Meal{}, VersionConflict{Current: current}
+}
+
+func (s *Store) apply(ctx context.Context, account, operation, command string, input any, changeKind string, mutate func(pgx.Tx) (Meal, error)) (Meal, error) {
 	encoded, err := json.Marshal(input)
 	if err != nil {
 		return Meal{}, err
@@ -175,23 +194,32 @@ func (s *Store) apply(ctx context.Context, account, operation, command string, i
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO meal_revisions (account_id, meal_id, revision, snapshot) VALUES ($1, $2, $3, $4)`,
-			account, result.ID, result.Revision, snapshot); err != nil {
+		var changeMeal []byte
+		if changeKind == syncUpsert {
+			if _, err := tx.Exec(ctx, `INSERT INTO meal_revisions (account_id, meal_id, revision, snapshot) VALUES ($1, $2, $3, $4)`,
+				account, result.ID, result.Revision, snapshot); err != nil {
+				return err
+			}
+			changeMeal = snapshot
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO meal_operations (account_id, operation_id, fingerprint, response) VALUES ($1, $2, $3, $4)`,
+			account, operation, fingerprint[:], snapshot); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO meal_operations (account_id, operation_id, fingerprint, response) VALUES ($1, $2, $3, $4)`,
-			account, operation, fingerprint[:], snapshot)
-		return err
+		return recordChange(ctx, tx, account, result.ID, changeKind, changeMeal)
 	})
 	return result, err
 }
 
 func (s *Store) Meal(ctx context.Context, account, id string) (Meal, error) {
-	return readMeal(s.db.QueryRow(ctx, `SELECT `+mealColumns+` FROM meals WHERE account_id=$1 AND id=$2`, account, id))
+	return readMeal(s.db.QueryRow(ctx, `SELECT `+mealColumns+` FROM meals
+		WHERE account_id=$1 AND id=$2 AND deleted_at IS NULL`, account, id))
 }
 
 func (s *Store) History(ctx context.Context, account, id string) ([]Meal, error) {
-	rows, err := s.db.Query(ctx, `SELECT snapshot FROM meal_revisions WHERE account_id=$1 AND meal_id=$2 ORDER BY revision`, account, id)
+	rows, err := s.db.Query(ctx, `SELECT r.snapshot FROM meal_revisions r
+		JOIN meals m ON (m.account_id, m.id) = (r.account_id, r.meal_id)
+		WHERE r.account_id=$1 AND r.meal_id=$2 AND m.deleted_at IS NULL ORDER BY r.revision`, account, id)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +239,7 @@ func (s *Store) Summary(ctx context.Context, account, date string) (Summary, err
 	// Round each serving before summing so the total matches the visible entries.
 	err := s.db.QueryRow(ctx, `SELECT count(*), count(protein_mg_per_100g),
 		sum((grams::bigint*protein_mg_per_100g+50)/100)::bigint
-		FROM meals WHERE account_id=$1 AND event_date=$2::text::date`, account, date).
+		FROM meals WHERE account_id=$1 AND event_date=$2::text::date AND deleted_at IS NULL`, account, date).
 		Scan(&result.MealCount, &result.ProteinCount, &result.KnownProtein)
 	return result, err
 }

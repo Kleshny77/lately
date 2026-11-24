@@ -3,7 +3,7 @@ info:
   title: Lately API
   version: '1.0.0'
   description: |
-    Интерфейс аккаунта и питания. Все ответы имеют заголовок `Cache-Control: no-store`.
+    Интерфейс аккаунта, питания и синхронизации. Все ответы имеют заголовок `Cache-Control: no-store`.
 servers:
   - url: http://127.0.0.1:8080
     description: Адрес локальной разработки по умолчанию
@@ -78,6 +78,72 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/sync/snapshot:
+    get:
+      operationId: getMealSnapshot
+      summary: Загрузить снимок питания аккаунта
+      description: |
+        Возвращает текущие записи и курсор одного состояния базы. При первом входе
+        или ответе `snapshot_required` сохраните записи и курсор в одной локальной
+        транзакции. Удалённые записи в снимок не входят.
+      responses:
+        '200':
+          description: Текущий снимок и курсор.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MealSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/sync/changes:
+    get:
+      operationId: getMealChanges
+      summary: Загрузить следующую порцию изменений питания
+      description: |
+        Возвращает события после `after` в порядке курсора. Сохраните страницу
+        и её курсор вместе. После обрыва повторите запрос с последним сохранённым
+        курсором. При пустой странице курсор равен `after`.
+      parameters:
+        - name: after
+          in: query
+          required: true
+          description: Курсор из последнего сохранённого снимка или страницы.
+          schema:
+            $ref: '#/components/schemas/SyncCursor'
+        - name: limit
+          in: query
+          description: Максимальное число событий на странице.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+      responses:
+        '200':
+          description: Страница изменений, последний доставленный курсор и признак следующей страницы.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MealChanges'
+        '400':
+          $ref: '#/components/responses/InvalidSyncRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '410':
+          description: Курсор вышел за диапазон доступных изменений. Запросите новый снимок.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: snapshot_required}
+              example: {code: snapshot_required}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals:
     post:
       operationId: createMeal
@@ -145,6 +211,41 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/MealNotFound'
+        '500':
+          $ref: '#/components/responses/StorageError'
+    delete:
+      operationId: deleteMeal
+      summary: Удалить приём пищи
+      description: |
+        Запись исчезает из истории и сводки владельца. В журнале появляется
+        событие `delete`. Повтор той же команды возвращает исходный `204`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: revision
+          in: query
+          required: true
+          description: Текущая версия записи в виде десятичных цифр.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        '204':
+          description: Запись удалена или команда уже была выполнена.
+        '400':
+          $ref: '#/components/responses/InvalidSyncRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/MealNotFound'
+        '409':
+          description: Ключ уже использован для другой команды или версия записи изменилась.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/OperationKeyReusedError'
+                  - $ref: '#/components/schemas/RevisionConflictError'
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/meals/{id}/portion:
@@ -318,6 +419,12 @@ components:
         minLength: 1
         maxLength: 100
   responses:
+    InvalidSyncRequest:
+      description: Некорректные параметры запроса или ключ команды.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InvalidRequestError'
     InvalidLoginRequest:
       description: Некорректное тело запроса или поле credential.
       content:
@@ -391,6 +498,56 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    SyncCursor:
+      type: string
+      description: Неотрицательный курсор аккаунта от 0 до 9223372036854775807. Передаётся строкой без ведущих нулей.
+      pattern: '^(0|[1-9][0-9]{0,18})$'
+      example: '25'
+    MealSnapshot:
+      type: object
+      required: [cursor, meals]
+      properties:
+        cursor:
+          $ref: '#/components/schemas/SyncCursor'
+        meals:
+          type: array
+          items:
+            $ref: '#/components/schemas/Meal'
+    MealChanges:
+      type: object
+      required: [cursor, has_more, changes]
+      properties:
+        cursor:
+          $ref: '#/components/schemas/SyncCursor'
+        has_more:
+          type: boolean
+        changes:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/MealChange'
+    MealChange:
+      oneOf:
+        - type: object
+          required: [cursor, kind, meal_id, meal]
+          additionalProperties: false
+          properties:
+            cursor:
+              $ref: '#/components/schemas/SyncCursor'
+            kind: {type: string, const: upsert}
+            meal_id:
+              $ref: '#/components/schemas/MealId'
+            meal:
+              $ref: '#/components/schemas/Meal'
+        - type: object
+          required: [cursor, kind, meal_id]
+          additionalProperties: false
+          properties:
+            cursor:
+              $ref: '#/components/schemas/SyncCursor'
+            kind: {type: string, const: delete}
+            meal_id:
+              $ref: '#/components/schemas/MealId'
     LoginChallenge:
       type: object
       required: [nonce, expires_at]
