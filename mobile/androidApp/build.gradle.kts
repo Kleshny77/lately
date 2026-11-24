@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "app.history.android"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "personal.lately.android"
