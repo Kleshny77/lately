@@ -11,9 +11,9 @@ import (
 	"syscall"
 	"time"
 
-	"daily-life/internal/httpapi"
-	"daily-life/internal/nutrition"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"lately/internal/httpapi"
+	"lately/internal/nutrition"
 )
 
 func main() {

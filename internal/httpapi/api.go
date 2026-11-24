@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"daily-life/internal/nutrition"
+	"lately/internal/nutrition"
 )
 
 type api struct {

@@ -1,4 +1,4 @@
-module daily-life
+module lately
 
 go 1.26.2
 
