@@ -56,6 +56,9 @@ jobs:
           emulator="$ANDROID_HOME/emulator/emulator"
           printf 'no\n' | avdmanager create avd --name history-test --package "$image" --device pixel_6
           "$emulator" -list-avds | grep -Fx history-test
+          config="$ANDROID_AVD_HOME/history-test.avd/config.ini"
+          sed -i '/^disk\.dataPartition\.size=/d' "$config"
+          printf '\ndisk.dataPartition.size=2048M\n' >> "$config"
           "$emulator" @history-test -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader > "$RUNNER_TEMP/emulator.log" 2>&1 &
           export emulator_pid=$!
           python3 scripts/mobile_fixture.py > "$RUNNER_TEMP/mobile-fixture.log" 2>&1 &
