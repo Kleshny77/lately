@@ -3,6 +3,8 @@ package nutrition
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,13 +16,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestUpgradeFromInitialSchema(t *testing.T) {
+func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
+	t.Helper()
 	dsn := os.Getenv("DAILY_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("DAILY_TEST_DATABASE_URL is required for migration tests")
+		t.Skip("DAILY_TEST_DATABASE_URL is required for PostgreSQL tests")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
 	admin, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +29,7 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 	t.Cleanup(admin.Close)
 	var suffix [8]byte
 	rand.Read(suffix[:])
-	schema := fmt.Sprintf("migration_%x", suffix)
+	schema := fmt.Sprintf("nutrition_%x", suffix)
 	schemaIdentifier := pgx.Identifier{schema}.Sanitize()
 	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schemaIdentifier); err != nil {
 		t.Fatal(err)
@@ -50,7 +51,13 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+	return pool
+}
 
+func TestUpgradeFromInitialSchema(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	pool := openNutritionTestPool(t, ctx)
 	exec := func(sql string) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, sql); err != nil {
@@ -67,8 +74,28 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 	}
 	protein := 12500
 	input := CreateMeal{Name: "Test meal", Date: "2026-11-24", Grams: 56, ProteinMgPer100g: &protein}
-	original, err := store.Create(ctx, account, "first", input)
+	// Seed the schema the old binary actually used, including its saved command.
+	original, err := readMeal(pool.QueryRow(ctx, `INSERT INTO meals (account_id, name, event_date, grams, protein_mg_per_100g)
+		VALUES ($1, $2, $3::text::date, $4, $5) RETURNING `+mealColumns,
+		account, input.Name, input.Date, input.Grams, input.ProteinMgPer100g))
 	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := sha256.Sum256(append([]byte("create_meal\n"), body...))
+	representation, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO meal_revisions (account_id, meal_id, revision, snapshot)
+		VALUES ($1, $2, 1, $3)`, account, original.ID, representation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO meal_operations (account_id, operation_id, fingerprint, response)
+		VALUES ($1, 'first', $2, $3)`, account, fingerprint[:], representation); err != nil {
 		t.Fatal(err)
 	}
 
@@ -88,6 +115,26 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 	}
 	exec(`DROP TABLE account_sessions`)
 
+	exec(accountsSchema)
+	exec(`INSERT INTO schema_migrations (version) VALUES (2);
+		INSERT INTO account_sessions (token_hash, account_id, is_development, expires_at)
+		VALUES (decode(repeat('01', 32), 'hex'), 'existing-owner', true, now() + interval '1 hour')`)
+
+	// Fail v3 after the columns were added and check they were rolled back.
+	exec(`CREATE TABLE meal_changes (test_clash boolean)`)
+	if err := store.Migrate(ctx); err == nil {
+		t.Fatal("expected sync migration to fail")
+	}
+	var changedColumns int
+	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
+		count(*) FROM information_schema.columns WHERE table_schema=current_schema()
+		AND ((table_name='accounts' AND column_name='sync_cursor')
+		OR (table_name='meals' AND column_name='deleted_at'))`).Scan(&version, &changedColumns)
+	if err != nil || version != 2 || changedColumns != 0 {
+		t.Fatalf("partial sync migration: version=%d new columns=%d error=%v", version, changedColumns, err)
+	}
+	exec(`DROP TABLE meal_changes`)
+
 	results := make(chan error, 2)
 	for range 2 {
 		go func() { results <- store.Migrate(ctx) }()
@@ -98,8 +145,13 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		}
 	}
 	err = pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version)
-	if err != nil || version != 2 {
-		t.Fatalf("migration did not reach v2: version=%d error=%v", version, err)
+	if err != nil || version != 3 {
+		t.Fatalf("migration did not reach v3: version=%d error=%v", version, err)
+	}
+	var sessionOwner string
+	err = pool.QueryRow(ctx, `SELECT account_id FROM account_sessions WHERE token_hash=decode(repeat('01', 32), 'hex')`).Scan(&sessionOwner)
+	if err != nil || sessionOwner != account {
+		t.Fatalf("v2 session changed: owner=%q error=%v", sessionOwner, err)
 	}
 	replayed, err := store.Create(ctx, account, "first", input)
 	if err != nil || !reflect.DeepEqual(replayed, original) {
@@ -111,5 +163,13 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 	}
 	if _, err := store.Meal(ctx, "another-owner", original.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("v1 meal is available to another owner: %v", err)
+	}
+	snapshot, err := store.Snapshot(ctx, account)
+	if err != nil || snapshot.Cursor != 0 || !reflect.DeepEqual(snapshot.Meals, []Meal{original}) {
+		t.Fatalf("v1 meal missing from initial snapshot: snapshot=%+v error=%v", snapshot, err)
+	}
+	page, err := store.Changes(ctx, account, snapshot.Cursor, 1)
+	if err != nil || page.Cursor != 0 || len(page.Changes) != 0 {
+		t.Fatalf("v1 command replay added a sync event: page=%+v error=%v", page, err)
 	}
 }

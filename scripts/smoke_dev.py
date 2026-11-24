@@ -18,6 +18,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 DATE = "2026-11-24"
 SUMMARY_PATH = f"/v1/nutrition/days/{DATE}"
+SNAPSHOT_PATH = "/v1/sync/snapshot"
+CHANGES_PATH = "/v1/sync/changes"
 TOKEN_FILE = ROOT / ".build/dev/token"
 
 
@@ -85,6 +87,7 @@ def smoke(env):
     edit = {"revision": 1, "grams": 28}
     with server(env) as first_session:
         first_token = first_session["access_token"]
+        assert request(env, SNAPSHOT_PATH, token=first_token) == (200, {"cursor": "0", "meals": []})
         status, original = request(env, "/v1/meals", "POST", payload, "smoke-create", token=first_token)
         assert (status, original["revision"], original["protein_mg"]) == (201, 1, 7000), original
         meal_path = f"/v1/meals/{original['id']}"
@@ -110,6 +113,26 @@ def smoke(env):
         assert request(env, SUMMARY_PATH, token=second_token) == (200, {
             "date": DATE, "meal_count": 1, "meals_with_protein": 1, "known_protein_mg": 3500,
         })
+        assert request(env, SNAPSHOT_PATH, token=second_token) == (200, {"cursor": "2", "meals": [corrected]})
+        for after, cursor, has_more, meal in [
+            ("0", "1", True, original),
+            ("1", "2", False, corrected),
+        ]:
+            assert request(env, f"{CHANGES_PATH}?after={after}&limit=1", token=second_token) == (200, {
+                "cursor": cursor,
+                "has_more": has_more,
+                "changes": [{"cursor": cursor, "kind": "upsert", "meal_id": meal["id"], "meal": meal}],
+            })
+
+        for _ in range(2):
+            assert request(env, f"{meal_path}?revision=2", "DELETE", operation="smoke-delete",
+                           token=second_token) == (204, None)
+        assert request(env, f"{CHANGES_PATH}?after=2", token=second_token) == (200, {
+            "cursor": "3",
+            "has_more": False,
+            "changes": [{"cursor": "3", "kind": "delete", "meal_id": corrected["id"]}],
+        })
+        assert request(env, SNAPSHOT_PATH, token=second_token) == (200, {"cursor": "3", "meals": []})
 
 
 def main():
@@ -128,7 +151,7 @@ def main():
                 ["docker", "compose", "-f", "compose.yaml", "down", "--volumes"],
                 cwd=ROOT, env=env, check=True, timeout=30,
             )
-    print("Development sessions, isolated logout and meal persistence verified across two server processes.")
+    print("Development sessions, isolated logout and meal synchronization verified across two server processes.")
 
 
 if __name__ == "__main__":
