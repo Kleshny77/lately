@@ -35,6 +35,8 @@ jobs:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
+      - name: Install the Android compile SDK when missing
+        run: test -f "$ANDROID_HOME/platforms/android-37/android.jar" || sdkmanager --install 'platforms;android-37'
       - name: Test the shared core and build the app
         working-directory: mobile
         run: ./gradlew --no-daemon :shared:jvmTest :androidApp:assembleDebug
