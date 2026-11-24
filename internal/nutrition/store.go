@@ -1,0 +1,214 @@
+package nutrition
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed schema.sql
+var initialSchema string
+
+const schemaVersion = 1
+
+var (
+	ErrNotFound       = errors.New("meal not found")
+	ErrOperationReuse = errors.New("operation ID was already used for another command")
+)
+
+type VersionConflict struct{ Current Meal }
+
+func (VersionConflict) Error() string { return "meal version has changed" }
+
+type Meal struct {
+	ID               string    `json:"id"`
+	Name             string    `json:"name"`
+	Date             string    `json:"date"`
+	RecordedAt       time.Time `json:"recorded_at"`
+	Grams            int       `json:"grams"`
+	ProteinMgPer100g *int      `json:"protein_mg_per_100g"`
+	ProteinMg        *int      `json:"protein_mg"`
+	Revision         int64     `json:"revision"`
+}
+
+type CreateMeal struct {
+	Name             string `json:"name"`
+	Date             string `json:"date"`
+	Grams            int    `json:"grams"`
+	ProteinMgPer100g *int   `json:"protein_mg_per_100g"`
+}
+
+type CorrectPortion struct {
+	Revision int64 `json:"revision"`
+	Grams    int   `json:"grams"`
+}
+
+type Summary struct {
+	Date         string `json:"date"`
+	MealCount    int64  `json:"meal_count"`
+	ProteinCount int64  `json:"meals_with_protein"`
+	KnownProtein *int64 `json:"known_protein_mg"`
+}
+
+type Store struct{ db *pgxpool.Pool }
+
+func NewStore(db *pgxpool.Pool) *Store { return &Store{db: db} }
+
+func (s *Store) Migrate(ctx context.Context) error {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Only one instance of the server runs schema changes at a time.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7351201906883141)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version integer PRIMARY KEY)`); err != nil {
+			return err
+		}
+		var version int
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(max(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
+			return err
+		}
+		switch version {
+		case schemaVersion:
+			return nil
+		case 0:
+			if _, err := tx.Exec(ctx, initialSchema); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, schemaVersion)
+			return err
+		default:
+			return fmt.Errorf("unsupported schema version %d", version)
+		}
+	})
+}
+
+func (s *Store) EnsureAccount(ctx context.Context, account string) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO accounts (id) VALUES ($1) ON CONFLICT DO NOTHING`, account)
+	return err
+}
+
+const mealColumns = `id::text, name, to_char(event_date, 'YYYY-MM-DD'), recorded_at, grams, protein_mg_per_100g, revision`
+
+func readMeal(row pgx.Row) (Meal, error) {
+	var meal Meal
+	err := row.Scan(&meal.ID, &meal.Name, &meal.Date, &meal.RecordedAt, &meal.Grams, &meal.ProteinMgPer100g, &meal.Revision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Meal{}, ErrNotFound
+	}
+	if err != nil {
+		return Meal{}, err
+	}
+	meal.RecordedAt = meal.RecordedAt.UTC()
+	if meal.ProteinMgPer100g != nil {
+		value := (int64(meal.Grams)*int64(*meal.ProteinMgPer100g) + 50) / 100
+		protein := int(value)
+		meal.ProteinMg = &protein
+	}
+	return meal, nil
+}
+
+func (s *Store) Create(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
+	return s.apply(ctx, account, operation, "create_meal", input, func(tx pgx.Tx) (Meal, error) {
+		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals (account_id, name, event_date, grams, protein_mg_per_100g)
+			VALUES ($1, $2, $3::text::date, $4, $5) RETURNING `+mealColumns,
+			account, input.Name, input.Date, input.Grams, input.ProteinMgPer100g))
+	})
+}
+
+func (s *Store) Correct(ctx context.Context, account, operation, id string, input CorrectPortion) (Meal, error) {
+	return s.apply(ctx, account, operation, "correct_portion/"+id, input, func(tx pgx.Tx) (Meal, error) {
+		meal, err := readMeal(tx.QueryRow(ctx, `UPDATE meals SET grams=$4, revision=revision+1
+			WHERE account_id=$1 AND id=$2 AND revision=$3 RETURNING `+mealColumns,
+			account, id, input.Revision, input.Grams))
+		if !errors.Is(err, ErrNotFound) {
+			return meal, err
+		}
+		current, err := readMeal(tx.QueryRow(ctx, `SELECT `+mealColumns+` FROM meals WHERE account_id=$1 AND id=$2`, account, id))
+		if err != nil {
+			return Meal{}, err
+		}
+		return Meal{}, VersionConflict{Current: current}
+	})
+}
+
+func (s *Store) apply(ctx context.Context, account, operation, command string, input any, mutate func(pgx.Tx) (Meal, error)) (Meal, error) {
+	encoded, err := json.Marshal(input)
+	if err != nil {
+		return Meal{}, err
+	}
+	fingerprint := sha256.Sum256(append([]byte(command+"\n"), encoded...))
+	var result Meal
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// Serialize this account's writes so concurrent retries see the saved result.
+		var accountID string
+		if err := tx.QueryRow(ctx, `SELECT id FROM accounts WHERE id=$1 FOR UPDATE`, account).Scan(&accountID); err != nil {
+			return err
+		}
+		var previousFingerprint, snapshot []byte
+		err := tx.QueryRow(ctx, `SELECT fingerprint, response FROM meal_operations WHERE account_id=$1 AND operation_id=$2`,
+			account, operation).Scan(&previousFingerprint, &snapshot)
+		if err == nil {
+			if !bytes.Equal(previousFingerprint, fingerprint[:]) {
+				return ErrOperationReuse
+			}
+			return json.Unmarshal(snapshot, &result)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		result, err = mutate(tx)
+		if err != nil {
+			return err
+		}
+		snapshot, err = json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO meal_revisions (account_id, meal_id, revision, snapshot) VALUES ($1, $2, $3, $4)`,
+			account, result.ID, result.Revision, snapshot); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO meal_operations (account_id, operation_id, fingerprint, response) VALUES ($1, $2, $3, $4)`,
+			account, operation, fingerprint[:], snapshot)
+		return err
+	})
+	return result, err
+}
+
+func (s *Store) Meal(ctx context.Context, account, id string) (Meal, error) {
+	return readMeal(s.db.QueryRow(ctx, `SELECT `+mealColumns+` FROM meals WHERE account_id=$1 AND id=$2`, account, id))
+}
+
+func (s *Store) History(ctx context.Context, account, id string) ([]Meal, error) {
+	rows, err := s.db.Query(ctx, `SELECT snapshot FROM meal_revisions WHERE account_id=$1 AND meal_id=$2 ORDER BY revision`, account, id)
+	if err != nil {
+		return nil, err
+	}
+	history, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Meal, error) {
+		var meal Meal
+		err := row.Scan(&meal)
+		return meal, err
+	})
+	if err == nil && len(history) == 0 {
+		return nil, ErrNotFound
+	}
+	return history, err
+}
+
+func (s *Store) Summary(ctx context.Context, account, date string) (Summary, error) {
+	result := Summary{Date: date}
+	// Round each serving before summing so the total matches the visible entries.
+	err := s.db.QueryRow(ctx, `SELECT count(*), count(protein_mg_per_100g),
+		sum((grams::bigint*protein_mg_per_100g+50)/100)::bigint
+		FROM meals WHERE account_id=$1 AND event_date=$2::text::date`, account, date).
+		Scan(&result.MealCount, &result.ProteinCount, &result.KnownProtein)
+	return result, err
+}
