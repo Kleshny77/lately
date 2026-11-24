@@ -1,0 +1,48 @@
+name: CI incidents
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: ci-incident-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  record:
+    name: Record failed CI run
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'timed_out')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+    steps:
+      - name: Create one issue for the failed run
+        shell: bash
+        run: |
+          set -euo pipefail
+          title="CI failed: run $RUN_ID"
+          existing=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/issues" \
+            -f state=all -f labels=ci-failure -F per_page=100 |
+            jq -r --arg title "$title" '.[] | select(.title == $title and (has("pull_request") | not)) | .number')
+          if [[ -n "$existing" ]]; then
+            exit 0
+          fi
+
+          {
+            printf 'GitHub Actions finished with `%s`.\n\n' "$CONCLUSION"
+            printf -- '- Run: [%s](%s)\n- Commit: `%s`\n' "$RUN_ID" "$RUN_URL" "$HEAD_SHA"
+            printf '\nReview the failed job, fix the cause in a branch, and link a passing CI run for the repair before closing this issue.\n'
+          } | gh issue create --repo "$GITHUB_REPOSITORY" \
+            --label ci-failure --title "$title" --body-file -
