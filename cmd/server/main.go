@@ -52,12 +52,14 @@ func run() error {
 		return errors.New("could not prepare the development account")
 	}
 	server := &http.Server{
-		Addr:              addr,
-		Handler:           httpapi.NewDevHandler(store, account, token),
+		Handler: httpapi.NewDevHandler(store, account, token),
+
+		// The local API handles small JSON requests. Bound the time it can
+		// spend reading a request, writing a reply or waiting for the next one.
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       time.Minute,
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
