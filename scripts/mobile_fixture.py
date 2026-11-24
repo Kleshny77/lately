@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Loopback-only fixture for the native mobile smoke tests."""
 
-from datetime import datetime, timedelta, timezone
 from base64 import urlsafe_b64encode
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -20,7 +20,7 @@ MEAL = {
     "protein_mg": 3500,
     "revision": 2,
 }
-TEST_CREDENTIAL = "mobile-smoke-key"
+TEST_CREDENTIAL = "MobileSmoke7"
 SESSION_TOKEN = urlsafe_b64encode(bytes([7]) * 32).decode().rstrip("=")
 offline = Event()
 

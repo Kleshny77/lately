@@ -3,6 +3,7 @@ import XCTest
 final class OfflineHistoryTests: XCTestCase {
     @MainActor
     func testSavedMealOpensAfterRestartWithServerOffline() async throws {
+        continueAfterFailure = false
         let address = ProcessInfo.processInfo.environment["MOBILE_SMOKE_URL"] ?? "http://127.0.0.1:8765"
         let fixture = try XCTUnwrap(URL(string: address))
         try await setFixture(fixture, online: true)
@@ -17,7 +18,7 @@ final class OfflineHistoryTests: XCTestCase {
         let credential = app.secureTextFields["login.credential"]
         XCTAssertTrue(credential.waitForExistence(timeout: 10))
         credential.tap()
-        credential.typeText("mobile-smoke-key")
+        credential.typeText("MobileSmoke7")
         app.buttons["login.submit"].tap()
 
         assertMeal(app)
@@ -32,7 +33,9 @@ final class OfflineHistoryTests: XCTestCase {
 
     @MainActor
     private func assertMeal(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
-        let meal = app.buttons["meal.635112af-c648-447b-8898-1a54b317eca9"]
+        let mealID = "635112af-c648-447b-8898-1a54b317eca9"
+        let elements = app.descendants(matching: .any)
+        let meal = elements.matching(identifier: "meal.\(mealID)").firstMatch
         XCTAssertTrue(meal.waitForExistence(timeout: 10), file: file, line: line)
         meal.tap()
         XCTAssertTrue(
@@ -40,7 +43,8 @@ final class OfflineHistoryTests: XCTestCase {
             file: file,
             line: line
         )
-        XCTAssertTrue(app.staticTexts["2"].exists, file: file, line: line)
+        XCTAssertTrue(elements.matching(identifier: "meal.detail.\(mealID).revision.2").firstMatch.exists,
+                      file: file, line: line)
     }
 }
 

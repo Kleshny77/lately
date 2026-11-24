@@ -88,7 +88,7 @@ def smoke(emulator, fixture, port):
     emulator.start()
     address, credential = emulator.wait_for("server_address", "credential")
     emulator.clear_and_type(address, f"http://10.0.2.2:{port}", len(DEFAULT_ENDPOINT))
-    emulator.clear_and_type(credential, "mobile-smoke-key")
+    emulator.clear_and_type(credential, "MobileSmoke7")
     emulator.adb("shell", "input", "keyevent", "4")
     emulator.tap(emulator.wait_for("sign_in")[0])
     emulator.tap(emulator.wait_for(row)[0])
