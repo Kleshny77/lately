@@ -257,11 +257,14 @@ private fun HistoryList(
 @Composable
 private fun MealDetails(modifier: Modifier, meal: MealEntry) {
     Column(
-        modifier.testTag("detail_${meal.id}_v${meal.revision}")
-            .verticalScroll(rememberScrollState()).padding(24.dp),
+        modifier.verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(meal.name, style = MaterialTheme.typography.headlineSmall)
+        Text(
+            meal.name,
+            modifier = Modifier.testTag("detail_${meal.id}_v${meal.revision}"),
+            style = MaterialTheme.typography.headlineSmall,
+        )
         Text(displayDate(meal.date), color = MaterialTheme.colorScheme.onSurfaceVariant)
         DetailValue(
             stringResource(R.string.portion_label),

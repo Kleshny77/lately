@@ -111,6 +111,7 @@ private struct SignInForm: View {
                     .autocorrectionDisabled()
                     .accessibilityIdentifier("login.endpoint")
                 SecureField("Ключ входа", text: $credential)
+                    .keyboardType(.asciiCapable)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .accessibilityIdentifier("login.credential")
@@ -142,12 +143,11 @@ private struct MealDetail: View {
         List {
             LabeledContent("Дата", value: Self.formattedDay(meal.date))
             LabeledContent("Масса", value: "\(meal.grams.formatted()) г")
+                .accessibilityIdentifier("meal.detail.\(meal.id).revision.\(meal.revision)")
             if let protein = meal.proteinMg {
                 let grams = Double(protein.intValue) / 1000
                 LabeledContent("Белок", value: "\(grams.formatted(.number.precision(.fractionLength(0...3)))) г")
             }
-            LabeledContent("Версия записи", value: meal.revision.formatted())
-                .accessibilityIdentifier("meal.revision")
         }
         .navigationTitle(meal.name)
         .navigationBarTitleDisplayMode(.inline)

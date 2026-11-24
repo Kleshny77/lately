@@ -60,10 +60,14 @@ final class HistoryPresenter {
     @discardableResult
     func signIn(endpoint: String, credential: String) async -> Bool {
         guard let client else { return false }
+        let isRenewing = isSignedIn
         let result = await perform {
             try await client.signIn(baseUrl: endpoint, credential: credential)
         }
         guard let result, result.signedIn else { return false }
+        if isRenewing {
+            return result.status == .ready
+        }
         return result.status != .authRequired
     }
 
