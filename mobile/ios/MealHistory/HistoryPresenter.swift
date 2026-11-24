@@ -1,0 +1,93 @@
+import Foundation
+import HistoryCore
+import Observation
+
+@MainActor
+@Observable
+final class HistoryPresenter {
+    private let client = try? PlatformStorage.makeClient()
+    private var state: HistoryState?
+    private var requestFailed = false
+    private(set) var hasLoaded = false
+    private(set) var isBusy = false
+
+    var isSignedIn: Bool { state?.signedIn ?? false }
+    var needsSignIn: Bool { state?.status == .authRequired }
+    var meals: [MealEntry] { state?.meals ?? [] }
+
+    var message: String? {
+        if client == nil {
+            return "Не удалось открыть локальное хранилище."
+        }
+        if requestFailed {
+            return "Не удалось выполнить запрос. Попробуйте ещё раз."
+        }
+        switch state?.status {
+        case .offline:
+            return isSignedIn ? "Офлайн · показана сохранённая история" : "Сервер недоступен."
+        case .authRequired:
+            return isSignedIn ? "Нужно снова войти, чтобы обновить историю." : "Проверьте ключ входа."
+        case .error:
+            return "Не удалось выполнить запрос. Проверьте адрес сервера и попробуйте ещё раз."
+        default:
+            return nil
+        }
+    }
+
+    func load() async {
+        guard !hasLoaded else { return }
+        guard let client else {
+            hasLoaded = true
+            return
+        }
+        await perform {
+            let cached = try await client.cached()
+            try Task.checkCancellation()
+            state = cached
+            hasLoaded = true
+            return cached.signedIn ? try await client.refresh() : cached
+        }
+        if !Task.isCancelled {
+            hasLoaded = true
+        }
+    }
+
+    func refresh() async {
+        guard let client else { return }
+        await perform { try await client.refresh() }
+    }
+
+    @discardableResult
+    func signIn(endpoint: String, credential: String) async -> Bool {
+        guard let client else { return false }
+        let result = await perform {
+            try await client.signIn(baseUrl: endpoint, credential: credential)
+        }
+        guard let result, result.signedIn else { return false }
+        return result.status != .authRequired
+    }
+
+    func signOut() async {
+        guard let client else { return }
+        await perform { try await client.signOut() }
+    }
+
+    @discardableResult
+    private func perform(_ operation: () async throws -> HistoryState) async -> HistoryState? {
+        guard !isBusy else { return nil }
+        isBusy = true
+        requestFailed = false
+        defer { isBusy = false }
+        do {
+            let result = try await operation()
+            try Task.checkCancellation()
+            state = result
+            return result
+        } catch {
+            if !Task.isCancelled {
+                requestFailed = true
+            }
+            return nil
+        }
+    }
+}

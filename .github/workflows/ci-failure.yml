@@ -2,7 +2,7 @@ name: CI incidents
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Mobile CI]
     types: [completed]
 
 permissions:

@@ -1,0 +1,108 @@
+package app.history.core
+
+import io.ktor.client.HttpClient
+import io.ktor.client.HttpClientConfig
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.delete
+import io.ktor.client.request.get
+import io.ktor.client.request.parameter
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.URLBuilder
+import io.ktor.http.URLProtocol
+import io.ktor.http.Url
+import io.ktor.http.contentType
+import io.ktor.http.encodedPath
+import kotlinx.io.IOException
+import kotlinx.serialization.Serializable
+
+private val localHosts = setOf("127.0.0.1", "localhost", "10.0.2.2")
+
+internal fun originFor(input: String, allowLocalHttp: Boolean): String {
+    val address = input.trim()
+    require(address.startsWith("https://", ignoreCase = true) ||
+        address.startsWith("http://", ignoreCase = true))
+    require(address.none { it.isWhitespace() || it.isISOControl() || it in "\\?#" })
+
+    val url = Url(address)
+    require(url.host.isNotEmpty() && url.user == null && url.password == null)
+    require(url.encodedPath.isEmpty() || url.encodedPath == "/")
+    val host = url.host.lowercase()
+    require(url.protocol == URLProtocol.HTTPS ||
+        (url.protocol == URLProtocol.HTTP && allowLocalHttp && host in localHosts))
+    require(url.port in 1..65535)
+
+    return URLBuilder().apply {
+        protocol = url.protocol
+        this.host = host
+        port = url.port
+    }.buildString().removeSuffix("/")
+}
+
+internal fun HttpClientConfig<*>.configureHistoryHttp() {
+    followRedirects = false
+    expectSuccess = false
+    install(HttpTimeout) {
+        requestTimeoutMillis = 15_000
+        connectTimeoutMillis = 5_000
+        socketTimeoutMillis = 10_000
+    }
+}
+
+internal class AuthenticationRequired : Exception()
+internal class SnapshotRequired : Exception()
+
+internal class HistoryApi(private val http: HttpClient) {
+    suspend fun signIn(origin: String, credential: String): IssuedSession {
+        val response = http.post("$origin/v1/auth/sessions") {
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(LoginRequest(credential)))
+        }
+        response.requireStatus(HttpStatusCode.Created)
+        return historyJson.decodeFromString(response.bodyAsText())
+    }
+
+    suspend fun snapshot(session: StoredSession): Snapshot {
+        val response = http.get("${session.origin}/v1/sync/snapshot") {
+            bearerAuth(session.token)
+        }
+        response.requireStatus(HttpStatusCode.OK)
+        return historyJson.decodeFromString(response.bodyAsText())
+    }
+
+    suspend fun changes(session: StoredSession, cursor: String): ChangePage {
+        val response = http.get("${session.origin}/v1/sync/changes") {
+            bearerAuth(session.token)
+            parameter("after", cursor)
+        }
+        if (response.status == HttpStatusCode.Gone) throw SnapshotRequired()
+        response.requireStatus(HttpStatusCode.OK)
+        return historyJson.decodeFromString(response.bodyAsText())
+    }
+
+    suspend fun revoke(session: StoredSession) {
+        val response = http.delete("${session.origin}/v1/auth/session") {
+            bearerAuth(session.token)
+        }
+        response.requireStatus(HttpStatusCode.NoContent)
+    }
+}
+
+private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
+    if (status == HttpStatusCode.Unauthorized) throw AuthenticationRequired()
+    if (status == HttpStatusCode.BadGateway ||
+        status == HttpStatusCode.ServiceUnavailable ||
+        status == HttpStatusCode.GatewayTimeout
+    ) {
+        throw IOException("History API is unavailable")
+    }
+    check(status == expected) { "Unexpected history API response" }
+}
+
+@Serializable
+private data class LoginRequest(val credential: String)
