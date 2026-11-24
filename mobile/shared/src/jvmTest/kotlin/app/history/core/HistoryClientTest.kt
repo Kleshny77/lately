@@ -1,0 +1,220 @@
+package app.history.core
+
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.encodedPath
+import kotlinx.coroutines.test.runTest
+import kotlinx.io.IOException
+import java.nio.file.Files
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class HistoryClientTest {
+    @Test
+    fun loadsOfflineAfterReopenAndContinuesAtLastCommittedPage() = runTest {
+        withDatabase { path ->
+            val requestedCursors = mutableListOf<String>()
+            var dropSecondPage = true
+            val engine = MockEngine { request ->
+                val route = request.url.encodedPath
+                if (route != "/v1/auth/sessions") {
+                    assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                }
+                when (route) {
+                    "/v1/auth/sessions" -> respond(sessionJSON, HttpStatusCode.Created)
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("25", listOf(original))))
+                    "/v1/sync/changes" -> {
+                        val cursor = request.url.parameters["after"]!!
+                        requestedCursors += cursor
+                        when (cursor) {
+                            "25" -> respond(historyJson.encodeToString(
+                                ChangePage("26", listOf(Change("26", "upsert", updated.id, updated)), true),
+                            ))
+                            "26" -> {
+                                if (dropSecondPage) throw IOException("connection interrupted")
+                                respond(historyJson.encodeToString(
+                                    ChangePage("27", listOf(Change("27", "delete", updated.id)), false),
+                                ))
+                            }
+                            "27" -> respond(historyJson.encodeToString(ChangePage("27", emptyList(), false)))
+                            else -> error("Unexpected cursor")
+                        }
+                    }
+                    else -> error("Unexpected request")
+                }
+            }
+            withHttp(engine) { http ->
+                val vault = TestVault()
+                val first = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HistoryState(true, listOf(original), HistoryStatus.READY), first.signIn(origin, "fixture"))
+                assertEquals(HistoryState(true, listOf(updated), HistoryStatus.OFFLINE), first.refresh())
+                assertEquals(listOf("25", "26"), requestedCursors)
+
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HistoryState(true, listOf(updated), HistoryStatus.CACHED), reopened.cached())
+                assertEquals(listOf("25", "26"), requestedCursors)
+                dropSecondPage = false
+                assertEquals(HistoryState(true, emptyList(), HistoryStatus.READY), reopened.refresh())
+                assertEquals(HistoryState(true, emptyList(), HistoryStatus.READY), reopened.refresh())
+                assertEquals(listOf("25", "26", "26", "27"), requestedCursors)
+            }
+        }
+    }
+
+    @Test
+    fun refreshReplacesExpiredSnapshotAndLocalLogoutWorksOffline() = runTest {
+        withDatabase { path ->
+            var snapshotCount = 0
+            var logoutCount = 0
+            val newer = original.copy(id = "other", name = "Чай")
+            val engine = MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/auth/sessions" -> respond(sessionJSON, HttpStatusCode.Created)
+                    "/v1/auth/session" -> {
+                        assertEquals(HttpMethod.Delete, request.method)
+                        logoutCount++
+                        throw IOException("offline")
+                    }
+                    "/v1/sync/snapshot" -> {
+                        snapshotCount++
+                        val snapshot = if (snapshotCount == 1) Snapshot("25", listOf(original))
+                        else Snapshot("9000", listOf(newer))
+                        respond(historyJson.encodeToString(snapshot))
+                    }
+                    "/v1/sync/changes" -> {
+                        assertEquals("25", request.url.parameters["after"])
+                        respond("", HttpStatusCode.Gone)
+                    }
+                    else -> error("Unexpected request")
+                }
+            }
+            withHttp(engine) { http ->
+                val vault = TestVault()
+                val first = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(listOf(original), first.signIn(origin, "fixture").meals)
+                assertEquals(HistoryState(true, listOf(newer), HistoryStatus.READY), first.refresh())
+                assertEquals("9000", HistoryCache(path).cursor(CacheScope(origin, accountID)))
+
+                assertEquals(HistoryStatus.SIGNED_OUT, first.signOut().status)
+                assertEquals(1, logoutCount)
+                assertEquals(null, vault.read())
+                assertEquals(null, HistoryCache(path).cursor(CacheScope(origin, accountID)))
+                assertEquals(emptyList(), HistoryCache(path).meals(CacheScope(origin, accountID)))
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true).cached()
+                assertFalse(reopened.signedIn)
+                assertEquals(emptyList(), reopened.meals)
+            }
+        }
+    }
+
+    @Test
+    fun rollsBackTheEntirePageAndCursorWhenAWriteFails() {
+        withDatabase { path ->
+            val cache = HistoryCache(path)
+            val scope = CacheScope(origin, accountID)
+            cache.replace(scope, null, Snapshot("25", listOf(original)))
+            BundledSQLiteDriver().open(path).use { db ->
+                db.prepare(
+                    """
+                    CREATE TRIGGER reject_fixture
+                    BEFORE INSERT ON synced_meal WHEN NEW.meal_id = 'rejected'
+                    BEGIN SELECT RAISE(ABORT, 'regression fixture'); END
+                    """.trimIndent(),
+                ).use { it.step() }
+            }
+            val rejected = original.copy(id = "rejected")
+            assertFails {
+                cache.apply(scope, "25", ChangePage("27", listOf(
+                    Change("26", "upsert", updated.id, updated),
+                    Change("27", "upsert", rejected.id, rejected),
+                ), false))
+            }
+            assertEquals("25", cache.cursor(scope))
+            assertEquals(listOf(original), cache.meals(scope))
+        }
+    }
+
+    @Test
+    fun opensOnlyHistoryForTheActiveAccountAndApiOrigin() = runTest {
+        withDatabase { path ->
+            val cache = HistoryCache(path)
+            val scope = CacheScope(origin, accountID)
+            val anotherAccount = CacheScope(origin, "another-account")
+            val anotherOrigin = CacheScope("https://example.org", accountID)
+            cache.replace(scope, null, Snapshot("25", listOf(original)))
+            cache.replace(anotherAccount, null, Snapshot("29", listOf(updated)))
+            cache.replace(anotherOrigin, null, Snapshot("31", listOf(updated.copy(name = "Другая запись"))))
+            withHttp(MockEngine { error("Cached data should never use the network") }) { http ->
+                val vault = TestVault()
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(listOf(original), client.cached().meals)
+                vault.write(historyJson.encodeToString(StoredSession(origin, anotherAccount.accountID, token)))
+                assertEquals(listOf(updated), client.cached().meals)
+                vault.write(historyJson.encodeToString(StoredSession(anotherOrigin.origin, accountID, token)))
+                assertEquals("Другая запись", client.cached().meals.single().name)
+                assertTrue(client.cached().signedIn)
+            }
+        }
+    }
+
+    @Test
+    fun developmentHttpIsBoundToTheListedHosts() {
+        assertEquals(origin, originFor("$origin/", allowLocalHttp = true))
+        assertEquals("https://example.org", originFor("https://EXAMPLE.ORG:443/", allowLocalHttp = false))
+        assertFails { originFor(origin, allowLocalHttp = false) }
+        for (invalid in listOf(
+            "file:///tmp/data", "http://localhost.example.org", "https://user@example.org",
+            "https://example.org/private", "https://example.org?", "https://example.org/#",
+        )) {
+            assertFails { originFor(invalid, allowLocalHttp = true) }
+        }
+    }
+}
+
+private class TestVault : SessionVault {
+    private var stored: String? = null
+    override fun read(): String? = stored
+    override fun write(value: String): Boolean {
+        stored = value
+        return true
+    }
+    override fun remove(): Boolean {
+        stored = null
+        return true
+    }
+}
+
+private inline fun withDatabase(block: (String) -> Unit) {
+    val directory = Files.createTempDirectory("history-cache-test")
+    try {
+        block(directory.resolve("history.sqlite").toString())
+    } finally {
+        directory.toFile().deleteRecursively()
+    }
+}
+
+private inline fun withHttp(engine: MockEngine, block: (HttpClient) -> Unit) {
+    val http = HttpClient(engine) { configureHistoryHttp() }
+    try {
+        block(http)
+    } finally {
+        http.close()
+        engine.close()
+    }
+}
+
+private const val origin = "http://127.0.0.1:8080"
+private const val accountID = "fixture-owner"
+private val token = "a".repeat(43)
+private val sessionJSON = """{"account_id":"$accountID","access_token":"$token"}"""
+private val original = MealEntry("first", "Гречка", "2026-11-24", "2026-11-24T09:53:07Z", 56, 12600, 7056, 1)
+private val updated = original.copy(grams = 28, proteinMg = 3528, revision = 2)
