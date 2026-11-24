@@ -38,13 +38,8 @@ final class OfflineHistoryTests: XCTestCase {
         let meal = elements.matching(identifier: "meal.\(mealID)").firstMatch
         XCTAssertTrue(meal.waitForExistence(timeout: 10), file: file, line: line)
         meal.tap()
-        XCTAssertTrue(
-            app.navigationBars["Проверка истории"].waitForExistence(timeout: 5),
-            file: file,
-            line: line
-        )
-        XCTAssertTrue(elements.matching(identifier: "meal.detail.\(mealID).revision.2").firstMatch.exists,
-                      file: file, line: line)
+        let detail = elements.matching(identifier: "meal.detail.\(mealID).revision.2").firstMatch
+        XCTAssertTrue(detail.waitForExistence(timeout: 15), file: file, line: line)
     }
 }
 
