@@ -4,7 +4,7 @@
 
 ## API записи еды и исправления порции
 
-[Тикет 01](docs/tickets/01-meal-api.md) описывает первый коммит по файлам, транзакцию исправления и результаты проверок. В [OpenAPI](api/openapi.yaml) описаны пять маршрутов, единицы измерения, ошибки и примеры HTTP.
+[Тикет 01](docs/tickets/01-meal-api.md) описывает первый коммит по файлам, транзакцию исправления и результаты проверок. В [OpenAPI](api/openapi.yaml) описаны маршруты входа и питания, единицы измерения, ошибки и примеры HTTP.
 
 Сервер на Go хранит приёмы пищи, правки и результаты команд в PostgreSQL. Нутриент в этом сценарии один — белок в целых миллиграммах. Порция задаётся в граммах, дата — явно. Итог за дату возвращает известную сумму и количество записей с рассчитанным белком. `null` означает, что известной суммы пока нет. Нулевое значение можно сохранить явно.
 
@@ -18,18 +18,30 @@
 ./scripts/dev.sh
 ```
 
-Скрипт дожидается PostgreSQL на `127.0.0.1:55438` и запускает Go-сервер на `127.0.0.1:8080`. При первом старте сервер применяет [миграцию 1](internal/nutrition/schema.sql). Токен одного тестового аккаунта хранится в `.build/dev/token` с правами `600`. Можно передать уже выбранный `DAILY_DEV_TOKEN` через окружение.
+Скрипт дожидается PostgreSQL на `127.0.0.1:55438` и запускает Go-сервер на `127.0.0.1:8080`. Сервер применяет недостающие миграции при старте. Ключ входа в тестовый аккаунт хранится в `.build/dev/token` с правами `600`. Можно передать свой ключ через `DAILY_DEV_TOKEN`.
 
 `Ctrl+C` останавливает сервер. `docker compose -f compose.yaml stop postgres` останавливает БД с сохранением её тома. Повторный `./scripts/dev.sh` откроет те же данные. Если порты заняты, можно задать `DAILY_HTTP_ADDR` или `DAILY_DEV_DB_PORT`. Для отдельной уже запущенной базы передайте `DAILY_DATABASE_URL` и запускайте тот же скрипт. Используйте отдельную базу для разработки и вымышленные записи.
 
 ### Проверка через HTTP
 
-Если скрипт создал токен, загрузите его из `.build/dev/token` в терминале с запросами. Сервер вернёт `id`, `revision: 1` и `protein_mg: 7000`.
+Обменяйте ключ из `.build/dev/token` на токен сессии. При использовании своего `DAILY_DEV_TOKEN` подставьте его в переменную `login_key`.
 
 ```sh
-export DAILY_DEV_TOKEN="$(cat .build/dev/token)"
+login_key="$(cat .build/dev/token)"
+session_token=$(
+  printf '%s' "$login_key" |
+    python3 -c 'import json, sys; json.dump({"credential": sys.stdin.read()}, sys.stdout)' |
+    curl -fsS http://127.0.0.1:8080/v1/auth/sessions \
+      -H 'Content-Type: application/json' --data-binary @- |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])'
+)
+```
+
+Сохраните приём пищи. Сервер вернёт `id`, `revision: 1` и `protein_mg: 7000`.
+
+```sh
 curl -fsS http://127.0.0.1:8080/v1/meals \
-  -H "Authorization: Bearer $DAILY_DEV_TOKEN" \
+  -H "Authorization: Bearer $session_token" \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-meal-1' \
   --data '{"name":"Тестовый попкорн","date":"2026-11-24","grams":56,"protein_mg_per_100g":12500}'
 ```
@@ -39,17 +51,31 @@ curl -fsS http://127.0.0.1:8080/v1/meals \
 ```sh
 meal_id='полученный-id'
 curl -fsS -X PATCH "http://127.0.0.1:8080/v1/meals/$meal_id/portion" \
-  -H "Authorization: Bearer $DAILY_DEV_TOKEN" \
+  -H "Authorization: Bearer $session_token" \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-correct-1' \
   --data '{"grams":28,"revision":1}'
 
 curl -fsS "http://127.0.0.1:8080/v1/meals/$meal_id/revisions" \
-  -H "Authorization: Bearer $DAILY_DEV_TOKEN"
+  -H "Authorization: Bearer $session_token"
 curl -fsS http://127.0.0.1:8080/v1/nutrition/days/2026-11-24 \
-  -H "Authorization: Bearer $DAILY_DEV_TOKEN"
+  -H "Authorization: Bearer $session_token"
 ```
 
 Пример рассчитан на свежую базу. История содержит две версии, суточная сводка — один приём пищи и 3500 мг белка.
+
+Второй вход выдаёт другой токен для того же аккаунта. Чтобы отозвать одну сессию, отправьте её токен.
+
+```sh
+curl -fsS -X DELETE http://127.0.0.1:8080/v1/auth/session \
+  -H "Authorization: Bearer $session_token"
+unset session_token login_key
+```
+
+### Вход через OpenID Connect
+
+Для запуска с провайдером задайте `DAILY_AUTH_MODE=oidc`, `DAILY_OIDC_ISSUER` (HTTPS) и `DAILY_OIDC_CLIENT_ID`. Запустите `go run ./cmd/server` с `DAILY_DATABASE_URL`. Слушатель доступен на loopback. Тестовый ключ используется только в режиме `development`, который включает `scripts/dev.sh`.
+
+Клиент получает nonce через `POST /v1/auth/challenges`, передаёт его в запросе входа к провайдеру и обменивает полученный ID-токен через `POST /v1/auth/sessions`. Клиент отвечает за OAuth-переход, проверку состояния (`state`) и PKCE. Все клиенты этой конфигурации используют один зарегистрированный audience провайдера. Устройство хранит полученный токен сессии в защищённом хранилище. Схема входа и границы реализации описаны в [тикете 02](docs/tickets/02-accounts.md).
 
 ### Автоматические проверки
 
@@ -59,4 +85,4 @@ DAILY_TEST_DATABASE_URL='postgresql://development:development@127.0.0.1:55438/la
 
 В примере используется адрес Compose по умолчанию. Для другой базы укажите её URL в `DAILY_TEST_DATABASE_URL`. Скрипт проверяет `gofmt`, запускает `go vet`, собирает сервер и запускает тесты с `-race`. Интеграционные тесты создают отдельную случайную схему на каждый сценарий и удаляют её при завершении. Используйте базу для разработки. Без `DAILY_TEST_DATABASE_URL` при локальном запуске выполняется проверка авторизации и входных данных. В GitHub Actions адрес отдельной базы PostgreSQL обязателен.
 
-В GitHub Actions `Go checks` также валидирует OpenAPI, запускает `scripts/dev.sh` с отдельной Compose-базой и читает ту же запись после перезапуска API. При падении прогона с ветки этого репозитория `CI incidents` открывает задачу с меткой `ci-failure`, ссылкой на прогон и точным коммитом.
+В GitHub Actions `Go checks` также валидирует OpenAPI и проверяет сессии, отзыв и сохранение записи после перезапуска API через `scripts/dev.sh` с отдельной Compose-базой. При падении прогона с ветки этого репозитория `CI incidents` открывает задачу с меткой `ci-failure`, ссылкой на прогон и точным коммитом.

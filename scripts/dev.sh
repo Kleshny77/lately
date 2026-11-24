@@ -3,6 +3,12 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+if [[ "${DAILY_AUTH_MODE:-development}" != development || -n "${DAILY_OIDC_ISSUER:-}" || -n "${DAILY_OIDC_CLIENT_ID:-}" ]]; then
+    printf 'Use the development authentication settings with scripts/dev.sh.\n' >&2
+    exit 1
+fi
+export DAILY_AUTH_MODE=development
+
 if ! command -v go >/dev/null 2>&1; then
     printf 'Install the Go version from go.mod to start the development server.\n' >&2
     exit 1

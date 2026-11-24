@@ -3,13 +3,81 @@ info:
   title: Lately API
   version: '1.0.0'
   description: |
-    Локальный интерфейс питания. Все ответы имеют заголовок `Cache-Control: no-store`.
+    Интерфейс аккаунта и питания. Все ответы имеют заголовок `Cache-Control: no-store`.
 servers:
   - url: http://127.0.0.1:8080
     description: Адрес локальной разработки по умолчанию
 security:
-  - developmentToken: []
+  - sessionToken: []
 paths:
+  /v1/auth/challenges:
+    post:
+      operationId: createLoginChallenge
+      summary: Получить одноразовый nonce для входа
+      description: |
+        Отправьте пустое тело. Передайте `nonce` в запросе аутентификации к OpenID Connect.
+        Сервер принимает подписанное удостоверение с этим nonce один раз в течение 5 минут.
+        Локальный тестовый вход работает без этого шага.
+      security: []
+      responses:
+        '201':
+          description: Одноразовый nonce и срок его действия.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginChallenge'
+        '400':
+          $ref: '#/components/responses/InvalidLoginRequest'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/auth/sessions:
+    post:
+      operationId: createSession
+      summary: Открыть сессию
+      description: |
+        Передайте ID-токен настроенного провайдера с nonce. Сервер связывает аккаунт
+        с парой issuer и subject. Локальный сервер разработки принимает отдельный
+        ключ входа. Каждое успешное обращение создаёт независимую сессию на 24 часа.
+      security: []
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 16 КиБ.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential]
+              additionalProperties: false
+              properties:
+                credential:
+                  type: string
+                  minLength: 1
+                  writeOnly: true
+      responses:
+        '201':
+          description: Токен новой сессии, ID аккаунта и срок действия.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedSession'
+        '400':
+          $ref: '#/components/responses/InvalidLoginRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/auth/session:
+    delete:
+      operationId: revokeCurrentSession
+      summary: Выйти из текущей сессии
+      description: Отзывает только сессию, чей токен передан в запросе.
+      responses:
+        '204':
+          description: Сессия отозвана.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals:
     post:
       operationId: createMeal
@@ -223,10 +291,10 @@ paths:
           $ref: '#/components/responses/StorageError'
 components:
   securitySchemes:
-    developmentToken:
+    sessionToken:
       type: http
       scheme: bearer
-      description: Локальный токен `DAILY_DEV_TOKEN`, привязанный к одному аккаунту.
+      description: Токен из `POST /v1/auth/sessions`. Сервер определяет владельца данных по сессии.
   parameters:
     MealId:
       name: id
@@ -250,6 +318,13 @@ components:
         minLength: 1
         maxLength: 100
   responses:
+    InvalidLoginRequest:
+      description: Некорректное тело запроса или поле credential.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InvalidRequestError'
+          example: {code: invalid_request, field: body}
     InvalidCreateMeal:
       description: Некорректный ключ команды, тело запроса или поле приёма пищи.
       content:
@@ -271,7 +346,7 @@ components:
             $ref: '#/components/schemas/InvalidRequestError'
           example: {code: invalid_request, field: revision}
     Unauthorized:
-      description: Отсутствует допустимый Bearer-токен.
+      description: Удостоверение входа не принято или сессия недействительна.
       headers:
         WWW-Authenticate:
           schema:
@@ -316,6 +391,29 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    LoginChallenge:
+      type: object
+      required: [nonce, expires_at]
+      properties:
+        nonce:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+        expires_at:
+          type: string
+          format: date-time
+    IssuedSession:
+      type: object
+      required: [account_id, access_token, expires_at]
+      properties:
+        account_id:
+          type: string
+          description: Постоянный ID аккаунта. Для локального аккаунта используется local-development.
+        access_token:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+        expires_at:
+          type: string
+          format: date-time
     MealId:
       type: string
       format: uuid

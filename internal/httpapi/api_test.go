@@ -75,9 +75,17 @@ func openStore(t *testing.T, config *pgxpool.Config) (*nutrition.Store, *pgxpool
 }
 
 func request(handler http.Handler, method, path, operation, body string) *httptest.ResponseRecorder {
+	return requestWithToken(handler, token, method, path, operation, body)
+}
+
+func requestWithToken(handler http.Handler, accessToken, method, path, operation, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	r.Header.Set("Authorization", "Bearer "+token)
-	r.Header.Set("Idempotency-Key", operation)
+	if accessToken != "" {
+		r.Header.Set("Authorization", "Bearer "+accessToken)
+	}
+	if operation != "" {
+		r.Header.Set("Idempotency-Key", operation)
+	}
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, r)
 	return w
@@ -101,7 +109,7 @@ func decode[T any](t *testing.T, response *httptest.ResponseRecorder, status int
 }
 
 func TestAuthorizationAndValidation(t *testing.T) {
-	handler := NewDevHandler(nil, owner, token)
+	handler := NewHandler(nil, testSessions{account: owner})
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest("GET", date, nil))
 	expectStatus(t, w, http.StatusUnauthorized)
@@ -114,7 +122,7 @@ func TestAuthorizationAndValidation(t *testing.T) {
 func TestMealLifecycle(t *testing.T) {
 	config := testDatabase(t)
 	store, pool := openStore(t, config)
-	handler := NewDevHandler(store, owner, token)
+	handler := NewHandler(store, testSessions{account: owner})
 	created := request(handler, "POST", "/v1/meals", "create-1", create)
 	meal := decode[nutrition.Meal](t, created, http.StatusCreated)
 	if meal.Revision != 1 || meal.Grams != 56 || meal.ProteinMg == nil || *meal.ProteinMg != 7000 {
@@ -138,7 +146,7 @@ func TestMealLifecycle(t *testing.T) {
 
 	pool.Close()
 	store, _ = openStore(t, config)
-	handler = NewDevHandler(store, owner, token)
+	handler = NewHandler(store, testSessions{account: owner})
 	for _, check := range []struct {
 		request  *httptest.ResponseRecorder
 		original *httptest.ResponseRecorder
@@ -166,7 +174,7 @@ func TestMealLifecycle(t *testing.T) {
 	if summary.MealCount != 2 || summary.ProteinCount != 1 || summary.KnownProtein == nil || *summary.KnownProtein != 3500 {
 		t.Fatalf("summary: %+v", summary)
 	}
-	other := NewDevHandler(store, "other-account", token)
+	other := NewHandler(store, testSessions{account: "other-account"})
 	for _, suffix := range []string{"", "/revisions"} {
 		expectStatus(t, request(other, "GET", path+suffix, "", ""), http.StatusNotFound)
 	}
@@ -179,7 +187,7 @@ func TestMealLifecycle(t *testing.T) {
 
 func TestConcurrentCommands(t *testing.T) {
 	store, _ := openStore(t, testDatabase(t))
-	handler := NewDevHandler(store, owner, token)
+	handler := NewHandler(store, testSessions{account: owner})
 	const attempts = 8
 	results := make(chan *httptest.ResponseRecorder, attempts)
 	for range attempts {
