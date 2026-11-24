@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"lately/internal/accounts"
 	"lately/internal/httpapi"
 	"lately/internal/nutrition"
 )
@@ -24,9 +25,8 @@ func main() {
 
 func run() error {
 	databaseURL := os.Getenv("DAILY_DATABASE_URL")
-	token := os.Getenv("DAILY_DEV_TOKEN")
-	if databaseURL == "" || len(token) < 24 {
-		return errors.New("set DAILY_DATABASE_URL and a DAILY_DEV_TOKEN of at least 24 characters")
+	if databaseURL == "" {
+		return errors.New("set DAILY_DATABASE_URL")
 	}
 	addr := os.Getenv("DAILY_HTTP_ADDR")
 	if addr == "" {
@@ -38,6 +38,10 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	verifier, devAccount, err := accountVerifier(ctx)
+	if err != nil {
+		return err
+	}
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
 		return errors.New("invalid database configuration")
@@ -47,12 +51,13 @@ func run() error {
 	if err := store.Migrate(ctx); err != nil {
 		return errors.New("could not connect to or migrate the development database")
 	}
-	const account = "local-development"
-	if err := store.EnsureAccount(ctx, account); err != nil {
-		return errors.New("could not prepare the development account")
+	if devAccount != "" {
+		if err := store.EnsureAccount(ctx, devAccount); err != nil {
+			return errors.New("could not prepare the development account")
+		}
 	}
 	server := &http.Server{
-		Handler: httpapi.NewDevHandler(store, account, token),
+		Handler: httpapi.NewHandler(store, accounts.NewService(pool, verifier, devAccount)),
 
 		// The local API handles small JSON requests. Bound the time it can
 		// spend reading a request, writing a reply or waiting for the next one.
@@ -74,10 +79,32 @@ func run() error {
 		defer cancel()
 		shutdown <- server.Shutdown(ctx)
 	}()
-	log.Printf("Development API listening on %s", listener.Addr())
+	log.Printf("API listening on %s", listener.Addr())
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
 		return <-shutdown
 	}
 	return err
+}
+
+func accountVerifier(ctx context.Context) (accounts.Verifier, string, error) {
+	devToken := os.Getenv("DAILY_DEV_TOKEN")
+	issuer := os.Getenv("DAILY_OIDC_ISSUER")
+	clientID := os.Getenv("DAILY_OIDC_CLIENT_ID")
+	switch os.Getenv("DAILY_AUTH_MODE") {
+	case "development":
+		if issuer != "" || clientID != "" {
+			return nil, "", errors.New("remove the OIDC settings when using development authentication")
+		}
+		verifier, err := accounts.NewDevVerifier(devToken)
+		return verifier, "local-development", err
+	case "oidc":
+		if devToken != "" {
+			return nil, "", errors.New("remove DAILY_DEV_TOKEN when using OIDC authentication")
+		}
+		verifier, err := accounts.NewOIDCVerifier(ctx, issuer, clientID)
+		return verifier, "", err
+	default:
+		return nil, "", errors.New("set DAILY_AUTH_MODE to development or oidc")
+	}
 }
