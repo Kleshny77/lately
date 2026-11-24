@@ -27,8 +27,8 @@ def available_port():
         return listener.getsockname()[1]
 
 
-def request(env, path, method="GET", payload=None, operation=None):
-    headers = {"Authorization": f"Bearer {env['DAILY_DEV_TOKEN']}"}
+def request(env, path, method="GET", payload=None, operation=None, token=None):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     if payload is not None:
         headers["Content-Type"] = "application/json"
     if operation is not None:
@@ -36,7 +36,14 @@ def request(env, path, method="GET", payload=None, operation=None):
     body = json.dumps(payload).encode() if payload is not None else None
     address = f"http://{env['DAILY_HTTP_ADDR']}{path}"
     with urlopen(Request(address, data=body, headers=headers, method=method), timeout=3) as response:
-        return response.status, json.load(response)
+        return response.status, None if response.status == 204 else json.load(response)
+
+
+def login(env):
+    credential = TOKEN_FILE.read_text().strip()
+    status, session = request(env, "/v1/auth/sessions", "POST", {"credential": credential})
+    assert status == 201
+    return session
 
 
 @contextmanager
@@ -51,9 +58,8 @@ def server(env):
                 try:
                     if TOKEN_FILE.is_symlink():
                         raise RuntimeError("Expected a regular development token file")
-                    env["DAILY_DEV_TOKEN"] = TOKEN_FILE.read_text().strip()
                     assert stat.S_IMODE(TOKEN_FILE.stat().st_mode) == 0o600
-                    request(env, SUMMARY_PATH)
+                    session = login(env)
                     break
                 except HTTPError:
                     raise
@@ -62,7 +68,7 @@ def server(env):
             else:
                 log.seek(0)
                 raise RuntimeError(f"Development server did not start:\n{log.read().decode(errors='replace')}")
-            yield
+            yield session
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -77,19 +83,31 @@ def server(env):
 def smoke(env):
     payload = {"name": "Тестовый попкорн", "date": DATE, "grams": 56, "protein_mg_per_100g": 12500}
     edit = {"revision": 1, "grams": 28}
-    with server(env):
-        status, original = request(env, "/v1/meals", "POST", payload, "smoke-create")
+    with server(env) as first_session:
+        first_token = first_session["access_token"]
+        status, original = request(env, "/v1/meals", "POST", payload, "smoke-create", token=first_token)
         assert (status, original["revision"], original["protein_mg"]) == (201, 1, 7000), original
         meal_path = f"/v1/meals/{original['id']}"
-        status, corrected = request(env, f"{meal_path}/portion", "PATCH", edit, "smoke-edit")
+        status, corrected = request(env, f"{meal_path}/portion", "PATCH", edit, "smoke-edit", token=first_token)
         assert (status, corrected["revision"], corrected["protein_mg"]) == (200, 2, 3500), corrected
 
-    with server(env):
-        assert request(env, f"{meal_path}/portion", "PATCH", edit, "smoke-edit") == (200, corrected)
-        assert request(env, meal_path) == (200, corrected)
-        status, revisions = request(env, f"{meal_path}/revisions")
+    with server(env) as second_session:
+        second_token = second_session["access_token"]
+        assert second_session["account_id"] == first_session["account_id"]
+        assert second_token != first_token
+        assert request(env, meal_path, token=first_token) == (200, corrected)
+        assert request(env, f"{meal_path}/portion", "PATCH", edit, "smoke-edit", token=second_token) == (200, corrected)
+        assert request(env, "/v1/auth/session", "DELETE", token=first_token) == (204, None)
+        try:
+            request(env, meal_path, token=first_token)
+        except HTTPError as error:
+            assert error.code == 401
+        else:
+            raise AssertionError("A revoked session still has access")
+        assert request(env, meal_path, token=second_token) == (200, corrected)
+        status, revisions = request(env, f"{meal_path}/revisions", token=second_token)
         assert (status, [row["grams"] for row in revisions]) == (200, [56, 28]), revisions
-        assert request(env, SUMMARY_PATH) == (200, {
+        assert request(env, SUMMARY_PATH, token=second_token) == (200, {
             "date": DATE, "meal_count": 1, "meals_with_protein": 1, "known_protein_mg": 3500,
         })
 
@@ -110,7 +128,7 @@ def main():
                 ["docker", "compose", "-f", "compose.yaml", "down", "--volumes"],
                 cwd=ROOT, env=env, check=True, timeout=30,
             )
-    print("Development startup and database persistence verified across two server processes.")
+    print("Development sessions, isolated logout and meal persistence verified across two server processes.")
 
 
 if __name__ == "__main__":
