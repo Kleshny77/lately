@@ -1,0 +1,469 @@
+openapi: 3.1.0
+info:
+  title: Lately API
+  version: '1.0.0'
+  description: |
+    Локальный интерфейс питания. Все ответы имеют заголовок `Cache-Control: no-store`.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Адрес локальной разработки по умолчанию
+security:
+  - developmentToken: []
+paths:
+  /v1/meals:
+    post:
+      operationId: createMeal
+      summary: Записать приём пищи
+      description: |
+        Создаёт приём пищи с версией 1. Повтор принятой команды возвращает
+        исходный ответ 201 с тем же `Location`. Для примера подойдёт ключ `demo-meal-1`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMeal'
+            examples:
+              knownProtein:
+                value: {name: Тестовый попкорн, date: '2026-11-24', grams: 56, protein_mg_per_100g: 12500}
+              unknownProtein:
+                value: {name: Тестовый чай, date: '2026-11-24', grams: 200}
+      responses:
+        '201':
+          description: Созданный приём пищи или сохранённый результат той же команды.
+          headers:
+            Location:
+              description: Относительный путь для чтения созданной записи.
+              schema:
+                type: string
+              example: /v1/meals/0e4694f6-7d0a-40f1-95d5-998c720d631d
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meal'
+              examples:
+                withProtein:
+                  $ref: '#/components/examples/CreatedMeal'
+                withoutProtein:
+                  $ref: '#/components/examples/UnknownProteinMeal'
+        '400':
+          $ref: '#/components/responses/InvalidCreateMeal'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/OperationKeyReused'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/meals/{id}:
+    parameters:
+      - $ref: '#/components/parameters/MealId'
+    get:
+      operationId: getMeal
+      summary: Прочитать актуальную версию приёма пищи
+      responses:
+        '200':
+          description: Текущая подтверждённая версия.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meal'
+              examples:
+                corrected:
+                  $ref: '#/components/examples/CorrectedMeal'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/MealNotFound'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/meals/{id}/portion:
+    parameters:
+      - $ref: '#/components/parameters/MealId'
+    patch:
+      operationId: correctMealPortion
+      summary: Исправить массу порции
+      description: |
+        Новая команда требует актуальной `revision`. Сервер сохраняет запись
+        под тем же ID, увеличивает версию на 1 и пересчитывает белок из прежней
+        базы на 100 г. Повтор принятой команды возвращает исходный результат
+        до проверки актуальной версии, даже если со времени правки появились новые версии.
+        Для примера подойдёт ключ `demo-correct-1`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CorrectMealPortion'
+            example: {grams: 28, revision: 1}
+      responses:
+        '200':
+          description: Исправленный приём пищи или сохранённый результат той же команды.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meal'
+              examples:
+                corrected:
+                  $ref: '#/components/examples/CorrectedMeal'
+        '400':
+          $ref: '#/components/responses/InvalidCorrection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/MealNotFound'
+        '409':
+          description: |
+            Ключ уже использован для другой команды либо версия записи изменилась.
+            При конфликте версий сверяйте изменение с `current` и отправляйте
+            новую команду с её текущей версией и новым ключом.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/OperationKeyReusedError'
+                  - $ref: '#/components/schemas/RevisionConflictError'
+              examples:
+                operationKeyReused:
+                  value: {code: operation_id_reused}
+                revisionConflict:
+                  value:
+                    code: revision_conflict
+                    current:
+                      id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+                      name: Тестовый попкорн
+                      date: '2026-11-24'
+                      recorded_at: '2026-11-24T10:00:00Z'
+                      grams: 28
+                      protein_mg_per_100g: 12500
+                      protein_mg: 3500
+                      revision: 2
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/meals/{id}/revisions:
+    parameters:
+      - $ref: '#/components/parameters/MealId'
+    get:
+      operationId: listMealRevisions
+      summary: Прочитать историю версий приёма пищи
+      responses:
+        '200':
+          description: Снимки по возрастанию `revision`, от первой до последней версии.
+          content:
+            application/json:
+              schema:
+                type: array
+                minItems: 1
+                items:
+                  $ref: '#/components/schemas/Meal'
+              example:
+                - id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+                  name: Тестовый попкорн
+                  date: '2026-11-24'
+                  recorded_at: '2026-11-24T10:00:00Z'
+                  grams: 56
+                  protein_mg_per_100g: 12500
+                  protein_mg: 7000
+                  revision: 1
+                - id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+                  name: Тестовый попкорн
+                  date: '2026-11-24'
+                  recorded_at: '2026-11-24T10:00:00Z'
+                  grams: 28
+                  protein_mg_per_100g: 12500
+                  protein_mg: 3500
+                  revision: 2
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/MealNotFound'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/nutrition/days/{date}:
+    parameters:
+      - name: date
+        in: path
+        required: true
+        description: Календарная дата события в формате `YYYY-MM-DD`.
+        schema:
+          $ref: '#/components/schemas/CalendarDate'
+        example: '2026-11-24'
+    get:
+      operationId: getNutritionDay
+      summary: Получить итог питания за календарную дату
+      responses:
+        '200':
+          description: |
+            Сводка по текущим версиям. Белок каждой порции округляется до
+            целого миллиграмма перед суммированием. Пустой день также возвращает 200.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NutritionDay'
+              examples:
+                partialProtein:
+                  value: {date: '2026-11-24', meal_count: 2, meals_with_protein: 1, known_protein_mg: 3500}
+                emptyDay:
+                  value: {date: '2026-11-25', meal_count: 0, meals_with_protein: 0, known_protein_mg: null}
+        '400':
+          description: Некорректная календарная дата.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+components:
+  securitySchemes:
+    developmentToken:
+      type: http
+      scheme: bearer
+      description: Локальный токен `DAILY_DEV_TOKEN`, привязанный к одному аккаунту.
+  parameters:
+    MealId:
+      name: id
+      in: path
+      required: true
+      description: UUID приёма пищи. Регистр букв не влияет на поиск.
+      schema:
+        $ref: '#/components/schemas/MealId'
+      example: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Ключ логической команды в пределах аккаунта. Для сетевого повтора
+        отправляйте тот же запрос с тем же ключом. Сервер сохраняет ответы
+        принятых команд. Используйте новый ключ для другой команды.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]{1,100}$'
+        minLength: 1
+        maxLength: 100
+  responses:
+    InvalidCreateMeal:
+      description: Некорректный ключ команды, тело запроса или поле приёма пищи.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InvalidRequestError'
+          examples:
+            missingKey:
+              value: {code: invalid_request, field: Idempotency-Key}
+            invalidBody:
+              value: {code: invalid_request, field: body}
+            invalidProtein:
+              value: {code: invalid_request, field: protein_mg_per_100g}
+    InvalidCorrection:
+      description: Некорректный ключ команды, тело запроса, масса или версия.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InvalidRequestError'
+          example: {code: invalid_request, field: revision}
+    Unauthorized:
+      description: Отсутствует допустимый Bearer-токен.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            const: Bearer
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: unauthorized}
+          example: {code: unauthorized}
+    MealNotFound:
+      description: UUID некорректен или приём пищи недоступен аккаунту.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: meal_not_found}
+          example: {code: meal_not_found}
+    OperationKeyReused:
+      description: Этот ключ уже использован для другой команды аккаунта.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OperationKeyReusedError'
+          example: {code: operation_id_reused}
+    StorageError:
+      description: Внутренняя ошибка при чтении или записи.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: storage_error}
+          example: {code: storage_error}
+  schemas:
+    MealId:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    CalendarDate:
+      type: string
+      format: date
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+      not:
+        pattern: '^0000-'
+    PortionGrams:
+      type: integer
+      description: Масса порции в граммах.
+      minimum: 1
+      maximum: 100000
+    ProteinPer100Grams:
+      type: [integer, 'null']
+      description: Белок в миллиграммах на 100 г. `null` означает неизвестный состав.
+      minimum: 0
+      maximum: 100000
+    Revision:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 9223372036854775807
+    CreateMeal:
+      type: object
+      required: [name, date, grams]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          pattern: '^[^\u0000]+$'
+          description: Название должно содержать от 1 до 160 символов после удаления пробельных символов по краям.
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        grams:
+          $ref: '#/components/schemas/PortionGrams'
+        protein_mg_per_100g:
+          $ref: '#/components/schemas/ProteinPer100Grams'
+    CorrectMealPortion:
+      type: object
+      required: [grams, revision]
+      additionalProperties: false
+      properties:
+        grams:
+          $ref: '#/components/schemas/PortionGrams'
+        revision:
+          $ref: '#/components/schemas/Revision'
+    Meal:
+      type: object
+      required: [id, name, date, recorded_at, grams, protein_mg_per_100g, protein_mg, revision]
+      additionalProperties: false
+      properties:
+        id:
+          $ref: '#/components/schemas/MealId'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        recorded_at:
+          type: string
+          format: date-time
+          description: Время создания записи в UTC. Исправление массы его не меняет.
+        grams:
+          $ref: '#/components/schemas/PortionGrams'
+        protein_mg_per_100g:
+          $ref: '#/components/schemas/ProteinPer100Grams'
+        protein_mg:
+          type: [integer, 'null']
+          minimum: 0
+          description: Белок порции в миллиграммах. `null` означает неизвестный состав.
+        revision:
+          $ref: '#/components/schemas/Revision'
+    NutritionDay:
+      type: object
+      required: [date, meal_count, meals_with_protein, known_protein_mg]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        meal_count:
+          type: integer
+          format: int64
+          minimum: 0
+        meals_with_protein:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число записей с известным белком, включая нулевые значения.
+        known_protein_mg:
+          type: [integer, 'null']
+          format: int64
+          minimum: 0
+          description: Сумма известного белка в миллиграммах. `null` означает отсутствие известных значений.
+    InvalidRequestError:
+      type: object
+      required: [code, field]
+      additionalProperties: false
+      properties:
+        code: {type: string, const: invalid_request}
+        field:
+          type: string
+          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, revision]
+    OperationKeyReusedError:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: {type: string, const: operation_id_reused}
+    RevisionConflictError:
+      type: object
+      required: [code, current]
+      additionalProperties: false
+      properties:
+        code: {type: string, const: revision_conflict}
+        current:
+          $ref: '#/components/schemas/Meal'
+  examples:
+    CreatedMeal:
+      value:
+        id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+        name: Тестовый попкорн
+        date: '2026-11-24'
+        recorded_at: '2026-11-24T10:00:00Z'
+        grams: 56
+        protein_mg_per_100g: 12500
+        protein_mg: 7000
+        revision: 1
+    CorrectedMeal:
+      value:
+        id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+        name: Тестовый попкорн
+        date: '2026-11-24'
+        recorded_at: '2026-11-24T10:00:00Z'
+        grams: 28
+        protein_mg_per_100g: 12500
+        protein_mg: 3500
+        revision: 2
+    UnknownProteinMeal:
+      value:
+        id: 743ead88-04d8-4324-b56a-0ea589af78cc
+        name: Тестовый чай
+        date: '2026-11-24'
+        recorded_at: '2026-11-24T11:00:00Z'
+        grams: 200
+        protein_mg_per_100g: null
+        protein_mg: null
+        revision: 1

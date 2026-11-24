@@ -43,3 +43,10 @@ jobs:
         env:
           DAILY_TEST_DATABASE_URL: postgresql://ci:ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/lately_test?sslmode=disable
         run: ./scripts/check.sh
+      - name: Validate OpenAPI
+        run: |
+          python3 -m venv .build/openapi-validation
+          .build/openapi-validation/bin/pip --disable-pip-version-check install 'openapi-spec-validator==0.7.2'
+          .build/openapi-validation/bin/openapi-spec-validator api/openapi.yaml
+      - name: Check development startup and restart with Compose
+        run: python3 scripts/smoke_dev.py

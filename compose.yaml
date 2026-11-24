@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: development
+      POSTGRES_PASSWORD: development
+      POSTGRES_DB: lately_dev
+    ports:
+      - "127.0.0.1:${DAILY_DEV_DB_PORT:-55438}:5432"
+    volumes:
+      - dev-postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "development", "-d", "lately_dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  dev-postgres:
