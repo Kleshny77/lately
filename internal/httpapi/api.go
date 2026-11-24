@@ -40,9 +40,12 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("DELETE /v1/auth/session", api.logout)
 	mux.HandleFunc("POST /v1/meals", api.withSession(api.createMeal))
 	mux.HandleFunc("GET /v1/meals/{id}", api.withSession(api.getMeal))
+	mux.HandleFunc("DELETE /v1/meals/{id}", api.withSession(api.deleteMeal))
 	mux.HandleFunc("PATCH /v1/meals/{id}/portion", api.withSession(api.correctPortion))
 	mux.HandleFunc("GET /v1/meals/{id}/revisions", api.withSession(api.getHistory))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
+	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
+	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		mux.ServeHTTP(w, r)
@@ -73,6 +76,8 @@ func writeError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, apiError{Code: "operation_id_reused"})
 	case errors.Is(err, nutrition.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, apiError{Code: "meal_not_found"})
+	case errors.Is(err, nutrition.ErrSnapshotRequired):
+		writeJSON(w, http.StatusGone, apiError{Code: "snapshot_required"})
 	default:
 		writeJSON(w, http.StatusInternalServerError, apiError{Code: "storage_error"})
 	}
@@ -82,13 +87,18 @@ func invalid(w http.ResponseWriter, field string) {
 	writeJSON(w, http.StatusBadRequest, apiError{Code: "invalid_request", Field: field})
 }
 
-func readCommand(w http.ResponseWriter, r *http.Request, input any) (string, bool) {
+func readOperation(w http.ResponseWriter, r *http.Request) (string, bool) {
 	operation := r.Header.Get("Idempotency-Key")
 	if !operationPattern.MatchString(operation) {
 		invalid(w, "Idempotency-Key")
 		return "", false
 	}
-	return operation, readJSON(w, r, input, 4096)
+	return operation, true
+}
+
+func readCommand(w http.ResponseWriter, r *http.Request, input any) (string, bool) {
+	operation, ok := readOperation(w, r)
+	return operation, ok && readJSON(w, r, input, 4096)
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, input any, limit int64) bool {
@@ -162,6 +172,31 @@ func (a api) correctPortion(w http.ResponseWriter, r *http.Request, account stri
 		return
 	}
 	writeJSON(w, http.StatusOK, meal)
+}
+
+func (a api) deleteMeal(w http.ResponseWriter, r *http.Request, account string) {
+	id, ok := readMealID(w, r)
+	if !ok {
+		return
+	}
+	operation, ok := readOperation(w, r)
+	if !ok {
+		return
+	}
+	query, ok := readQuery(w, r)
+	if !ok {
+		return
+	}
+	revision, ok := queryInteger(query, "revision")
+	if !ok || revision == 0 {
+		invalid(w, "revision")
+		return
+	}
+	if err := a.store.Delete(r.Context(), account, operation, id, revision); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func readMealID(w http.ResponseWriter, r *http.Request) (string, bool) {
