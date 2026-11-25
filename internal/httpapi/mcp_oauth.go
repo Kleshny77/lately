@@ -10,14 +10,14 @@ import (
 	"lately/internal/mcpauth"
 )
 
-const (
-	mcpReadScope         = "meals:read"
-	mcpWriteScope        = "meals:write"
-	MCPOAuthMetadataPath = "/.well-known/oauth-protected-resource/mcp"
-)
+const MCPOAuthMetadataPath = "/.well-known/oauth-protected-resource/mcp"
 
 type OAuthMCPTokenVerifier interface {
 	Verify(context.Context, string) (mcpauth.Principal, error)
+}
+
+type OAuthMCPGrantResolver interface {
+	Resolve(context.Context, string, mcpauth.Principal) (mcpauth.Grant, error)
 }
 
 type protectedResourceMetadata struct {
@@ -26,9 +26,8 @@ type protectedResourceMetadata struct {
 	ScopesSupported      []string `json:"scopes_supported"`
 }
 
-// NewOAuthMCPHandler exposes discovery and authenticates the request. A verified
-// token cannot dispatch tools until account grants are available.
-func NewOAuthMCPHandler(resource, issuer string, verifier OAuthMCPTokenVerifier) (http.Handler, error) {
+// NewOAuthMCPHandler exposes discovery and checks the current grant on every MCP request.
+func NewOAuthMCPHandler(resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver) (http.Handler, error) {
 	endpoint, err := mcpauth.ParseResourceURL(resource)
 	if err != nil {
 		return nil, err
@@ -37,13 +36,15 @@ func NewOAuthMCPHandler(resource, issuer string, verifier OAuthMCPTokenVerifier)
 		return nil, errors.New("MCP OAuth token verifier is required")
 	}
 	publicOrigin := endpoint.Scheme + "://" + endpoint.Host
-	challenge := fmt.Sprintf("Bearer resource_metadata=%q, scope=%q", publicOrigin+MCPOAuthMetadataPath, mcpReadScope)
+	resourceChallenge := fmt.Sprintf("Bearer resource_metadata=%q", publicOrigin+MCPOAuthMetadataPath)
+	challenge := fmt.Sprintf("%s, scope=%q", resourceChallenge, mcpauth.ScopeRead)
 	metadata := protectedResourceMetadata{
 		Resource:             resource,
 		AuthorizationServers: []string{issuer},
-		ScopesSupported:      []string{mcpReadScope, mcpWriteScope},
+		ScopesSupported:      []string{mcpauth.ScopeRead, mcpauth.ScopeWrite},
 	}
 
+	transport := streamableMealMCP(newMealMCPServer())
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+MCPOAuthMetadataPath, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, metadata)
@@ -55,14 +56,39 @@ func NewOAuthMCPHandler(resource, issuer string, verifier OAuthMCPTokenVerifier)
 			return
 		}
 		token, ok := bearerToken(r)
-		if ok {
-			if _, err := verifier.Verify(r.Context(), token); err == nil {
-				writeJSON(w, http.StatusForbidden, apiError{Code: "access_denied"})
-				return
-			}
+		if !ok {
+			writeInvalidMCPToken(w, challenge)
+			return
 		}
-		w.Header().Set("WWW-Authenticate", challenge+`, error="invalid_token"`)
-		writeJSON(w, http.StatusUnauthorized, apiError{Code: "invalid_token"})
+		principal, err := verifier.Verify(r.Context(), token)
+		if err != nil {
+			writeInvalidMCPToken(w, challenge)
+			return
+		}
+		if grants == nil {
+			writeJSON(w, http.StatusForbidden, apiError{Code: "access_denied"})
+			return
+		}
+		_, err = grants.Resolve(r.Context(), resource, principal)
+		switch {
+		case err == nil:
+			// The public Host has passed our check. Present the real listener
+			// address to the SDK, which rejects public Hosts on loopback.
+			if local := mcpLoopbackListener(r); local != nil && r.Host != local.String() {
+				r = r.Clone(r.Context())
+				r.Host = local.String()
+			}
+			transport.ServeHTTP(privateMCPResponse{w}, r)
+		case errors.Is(err, mcpauth.ErrGrantDenied):
+			writeJSON(w, http.StatusForbidden, apiError{Code: "access_denied"})
+		case errors.Is(err, mcpauth.ErrGrantRevoked):
+			writeInvalidMCPToken(w, challenge)
+		case errors.Is(err, mcpauth.ErrInsufficientGrantScope):
+			w.Header().Set("WWW-Authenticate", resourceChallenge+`, error="insufficient_scope"`)
+			writeJSON(w, http.StatusForbidden, apiError{Code: "insufficient_scope"})
+		default:
+			writeJSON(w, http.StatusServiceUnavailable, apiError{Code: "storage_unavailable"})
+		}
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -82,6 +108,19 @@ func validOAuthMCPHost(r *http.Request, publicHost string) bool {
 	}
 	// A trusted HTTPS proxy can rewrite Host to the real loopback listener.
 	// Public URLs come from configuration even when the proxy rewrites Host.
-	local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
-	return ok && local != nil && local.IP.IsLoopback() && r.Host == local.String()
+	local := mcpLoopbackListener(r)
+	return local != nil && r.Host == local.String()
+}
+
+func mcpLoopbackListener(r *http.Request) *net.TCPAddr {
+	local, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	if local != nil && local.IP.IsLoopback() {
+		return local
+	}
+	return nil
+}
+
+func writeInvalidMCPToken(w http.ResponseWriter, challenge string) {
+	w.Header().Set("WWW-Authenticate", challenge+`, error="invalid_token"`)
+	writeJSON(w, http.StatusUnauthorized, apiError{Code: "invalid_token"})
 }
