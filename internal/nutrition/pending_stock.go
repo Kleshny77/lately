@@ -69,7 +69,7 @@ func (s *Store) CompleteStockDebit(ctx context.Context, account, mealID string, 
 	}
 	var result StockDebitState
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		if err := lockMealAccount(ctx, tx, account); err != nil {
+		if err := lockAccountWrites(ctx, tx, account); err != nil {
 			return err
 		}
 		record, err := readMealStockDebit(tx.QueryRow(ctx, mealStockDebitQuery, account, mealID))

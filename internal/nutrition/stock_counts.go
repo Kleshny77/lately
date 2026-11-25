@@ -35,7 +35,11 @@ func stockCountName(raw string) (name, key string, err error) {
 	if !validProductName(name) {
 		return "", "", InvalidStockInput{Field: "name"}
 	}
-	return name, strings.Map(foldStockCountRune, strings.Join(strings.Fields(name), " ")), nil
+	return name, stockCountNameKey(name), nil
+}
+
+func stockCountNameKey(name string) string {
+	return strings.Map(foldStockCountRune, strings.Join(strings.Fields(name), " "))
 }
 
 func foldStockCountRune(original rune) rune {
@@ -48,6 +52,10 @@ func foldStockCountRune(original rune) rune {
 }
 
 const stockCountColumns = `id::text, name, quantity_milli, quantity_unit, counted_at`
+
+const latestStockCountQuery = `SELECT ` + stockCountColumns + ` FROM inventory_counts
+	WHERE account_id = $1 AND name_key = $2 AND quantity_unit = $3
+	ORDER BY counted_at DESC LIMIT 1`
 
 func readStockCount(row pgx.Row) (StockCount, error) {
 	var count StockCount
@@ -123,9 +131,7 @@ func (s *Store) LatestStockCount(ctx context.Context, account, rawName, unit str
 	if !validProductUnit(unit) {
 		return StockCount{}, InvalidStockInput{Field: "quantity_unit"}
 	}
-	return readStockCount(s.db.QueryRow(ctx, `SELECT `+stockCountColumns+` FROM inventory_counts
-		WHERE account_id = $1 AND name_key = $2 AND quantity_unit = $3
-		ORDER BY counted_at DESC LIMIT 1`, account, key, unit))
+	return readStockCount(s.db.QueryRow(ctx, latestStockCountQuery, account, key, unit))
 }
 
 func (s *Store) StockCount(ctx context.Context, account, id string) (StockCount, error) {
