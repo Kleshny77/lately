@@ -26,6 +26,22 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    suspend fun enqueuePortionCorrection(command: PortionCorrectionCommand): PortionCorrectionEnqueueResult =
+        serialized(onFailure = { PortionCorrectionEnqueueResult.STORAGE_ERROR }) {
+            val session = readSession() ?: return@serialized PortionCorrectionEnqueueResult.AUTH_REQUIRED
+            val id = canonicalMealId(command.mealId)
+            if (id == null || !isValidOperationKey(command.idempotencyKey) ||
+                command.grams !in 1..MAX_PORTION_GRAMS || command.expectedRevision < 1
+            ) {
+                return@serialized PortionCorrectionEnqueueResult.INVALID_REQUEST
+            }
+            if (cache.enqueuePortionCorrection(session.scope(), command.copy(mealId = id))) {
+                PortionCorrectionEnqueueResult.SAVED
+            } else {
+                PortionCorrectionEnqueueResult.OPERATION_KEY_REUSED
+            }
+        }
+
     suspend fun correctPortion(command: PortionCorrectionCommand): PortionCorrectionResult =
         serialized(onFailure = { PortionCorrectionResult.Unconfirmed }) {
             val session = readSession() ?: return@serialized PortionCorrectionResult.Rejected(
@@ -82,7 +98,7 @@ class HistoryClient internal constructor(
         if (!removed) return@serialized state(session, HistoryStatus.ERROR)
         if (session != null) {
             try {
-                cache.clear(session.scope())
+                cache.clearSyncedHistory(session.scope())
             } finally {
                 revokeIfReachable(session)
             }
@@ -126,8 +142,13 @@ class HistoryClient internal constructor(
     }
 
     private fun state(session: StoredSession?, status: HistoryStatus): HistoryState = try {
-        val meals = session?.let { cache.meals(it.scope()) }.orEmpty()
-        HistoryState(signedIn = session != null, meals = meals, status = status)
+        val history = session?.let { cache.history(it.scope()) }
+        HistoryState(
+            signedIn = session != null,
+            meals = history?.meals.orEmpty(),
+            status = status,
+            pendingPortionCorrections = history?.pendingPortionCorrections.orEmpty(),
+        )
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -185,6 +206,7 @@ internal fun historyClient(
 ): HistoryClient = HistoryClient(HistoryApi(http), HistoryCache(databasePath), vault, allowLocalHttp)
 
 private val bearerToken = Regex("[A-Za-z0-9_-]{43}")
+private const val MAX_PORTION_GRAMS = 100_000
 
 private fun signedOut(): HistoryState =
     HistoryState(signedIn = false, meals = emptyList(), status = HistoryStatus.SIGNED_OUT)
