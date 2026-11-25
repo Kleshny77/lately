@@ -45,6 +45,9 @@ var receiptSchema string
 //go:embed schema_product_identity.sql
 var productIdentitySchema string
 
+//go:embed schema_inventory.sql
+var inventorySchema string
+
 var (
 	ErrNotFound            = errors.New("meal not found")
 	ErrOperationReuse      = errors.New("operation ID was already used for another command")
@@ -68,11 +71,12 @@ type Meal struct {
 }
 
 type CreateMeal struct {
-	Name                 string  `json:"name"`
-	Date                 string  `json:"date"`
-	Grams                int     `json:"grams"`
-	ProteinMgPer100g     *int    `json:"protein_mg_per_100g"`
-	CompositionVersionID *string `json:"composition_version_id,omitempty"`
+	Name                 string      `json:"name"`
+	Date                 string      `json:"date"`
+	Grams                int         `json:"grams"`
+	ProteinMgPer100g     *int        `json:"protein_mg_per_100g"`
+	CompositionVersionID *string     `json:"composition_version_id,omitempty"`
+	StockDebit           *StockDebit `json:"stock_debit,omitempty"`
 }
 
 type CorrectPortion struct {
@@ -106,7 +110,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		migrations := [...]string{
 			initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
-			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema,
+			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -151,6 +155,11 @@ func readMeal(row pgx.Row) (Meal, error) {
 }
 
 func (s *Store) Create(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
+	if input.StockDebit != nil {
+		if err := input.StockDebit.validate(); err != nil {
+			return Meal{}, err
+		}
+	}
 	var version pgtype.UUID
 	if input.CompositionVersionID != nil {
 		if input.ProteinMgPer100g != nil {
@@ -169,10 +178,19 @@ func (s *Store) Create(ctx context.Context, account, operation string, input Cre
 				return Meal{}, err
 			}
 		}
-		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
+		meal, err := readMeal(tx.QueryRow(ctx, `INSERT INTO meals
 			(account_id, name, event_date, grams, protein_mg_per_100g, composition_version_id)
 			VALUES ($1, $2, $3::text::date, $4, $5, $6) RETURNING `+mealColumns,
 			account, input.Name, input.Date, input.Grams, protein, version))
+		if err != nil {
+			return Meal{}, err
+		}
+		if input.StockDebit != nil {
+			if err := recordStockDebit(ctx, tx, account, meal.ID, *input.StockDebit); err != nil {
+				return Meal{}, err
+			}
+		}
+		return meal, nil
 	})
 }
 
@@ -190,7 +208,14 @@ func (s *Store) Delete(ctx context.Context, account, operation, id string, revis
 		row := tx.QueryRow(ctx, `UPDATE meals SET deleted_at=statement_timestamp(), revision=revision+1
 			WHERE account_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+mealColumns,
 			account, id, revision)
-		return readChangedMeal(ctx, tx, account, id, row)
+		meal, err := readChangedMeal(ctx, tx, account, id, row)
+		if err != nil {
+			return Meal{}, err
+		}
+		if err := restoreStockDebit(ctx, tx, account, id); err != nil {
+			return Meal{}, err
+		}
+		return meal, nil
 	})
 	return err
 }
