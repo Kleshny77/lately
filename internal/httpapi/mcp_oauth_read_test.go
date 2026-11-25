@@ -30,7 +30,7 @@ func TestReadOneMealThroughOAuthMCP(t *testing.T) {
 		resource = "https://mcp.example.test/mcp"
 		issuer   = "https://auth.example.test/realms/pilot"
 		pilot    = "other-account"
-		mixed    = "synthetic-oauth-mixed"
+		read     = "synthetic-oauth-read"
 		write    = "synthetic-oauth-write"
 		foreign  = "synthetic-oauth-foreign"
 	)
@@ -58,12 +58,13 @@ func TestReadOneMealThroughOAuthMCP(t *testing.T) {
 	}
 	grants := mcpauth.NewGrantStore(pool)
 	mixedScopes := []string{mcpauth.ScopeRead, mcpauth.ScopeWrite}
+	readScope := []string{mcpauth.ScopeRead}
 	writeScope := []string{mcpauth.ScopeWrite}
 	if _, err := grants.Set(ctx, pilot, binding, mixedScopes); err != nil {
 		t.Fatal(err)
 	}
 	verifier := oauthReadTestVerifier{
-		mixed:   {Issuer: issuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: mixedScopes},
+		read:    {Issuer: issuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: readScope},
 		write:   {Issuer: issuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: writeScope},
 		foreign: {Issuer: issuer, Subject: "foreign-subject", ClientID: binding.ClientID, Scopes: mixedScopes},
 	}
@@ -74,7 +75,7 @@ func TestReadOneMealThroughOAuthMCP(t *testing.T) {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	endpoint := server.URL + "/mcp"
-	client, err := mealMCPClient(ctx, endpoint, mixed)
+	client, err := mealMCPClient(ctx, endpoint, read)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,17 +117,19 @@ func TestReadOneMealThroughOAuthMCP(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = writeClient.Close() })
 	list, err = writeClient.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 0 {
-		t.Fatalf("write-only token could list read tools: %+v (%v)", list, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Tools) != 1 || list.Tools[0].Name != "correct_meal_portion" {
+		t.Fatalf("unexpected write-only tools: %+v", list.Tools)
 	}
 	expectMCPToolUnavailable(t, writeClient, "get_meal", args)
 
 	if _, err := grants.Set(ctx, pilot, binding, writeScope); err != nil {
 		t.Fatal(err)
 	}
-	list, err = client.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 0 {
-		t.Fatalf("existing client kept tools after narrowing: %+v (%v)", list, err)
+	if _, err := client.ListTools(ctx, nil); err == nil {
+		t.Fatal("existing read-only client kept access after narrowing the grant to write-only")
 	}
 	expectMCPToolUnavailable(t, client, "get_meal", args)
 	if err := grants.Revoke(ctx, pilot, binding); err != nil {
@@ -135,7 +138,7 @@ func TestReadOneMealThroughOAuthMCP(t *testing.T) {
 
 	bodyJSON := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_meal","arguments":{"meal_id":"` + meal.ID + `"}}}`
 	req := httptest.NewRequest(http.MethodPost, resource, strings.NewReader(bodyJSON))
-	req.Header.Set("Authorization", "Bearer "+mixed)
+	req.Header.Set("Authorization", "Bearer "+read)
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("MCP-Protocol-Version", "2025-11-25")
