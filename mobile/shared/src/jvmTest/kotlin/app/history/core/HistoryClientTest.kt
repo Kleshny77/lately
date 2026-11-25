@@ -20,6 +20,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -227,12 +229,13 @@ class HistoryClientTest {
                 assertEquals(0, patchCount)
 
                 assertTrue(cache.enqueuePortionCorrection(scope, correction))
-                assertEquals(
-                    PendingPortionCorrectionResult.Attempted(
-                        correction, PortionCorrectionResult.RevisionConflict(mealAfterCorrection), false,
-                    ),
-                    client.sendNextPendingPortionCorrection(),
-                )
+                val attempted = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+                assertEquals(correction, attempted.command)
+                assertEquals(PortionCorrectionResult.RevisionConflict(mealAfterCorrection), attempted.result)
+                assertFalse(attempted.removedFromQueue)
+                val conflict = assertNotNull(attempted.conflict)
+                assertEquals(correction, conflict.command)
+                assertEquals(mealAfterCorrection, conflict.current)
                 assertEquals(
                     PendingPortionCorrectionResult.Attempted(
                         correction, PortionCorrectionResult.Rejected(PortionCorrectionRejection.AUTH_REQUIRED), false,
@@ -241,6 +244,209 @@ class HistoryClientTest {
                 )
                 assertEquals(2, patchCount)
                 assertEquals(listOf(correction), client.cached().pendingPortionCorrections)
+            }
+        }
+    }
+
+    @Test
+    fun takesTheServerPortionAndDiscardsOnlyTheConflictedDraftInTheActiveScope() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val otherAccount = CacheScope(origin, "other-account")
+            val otherServer = CacheScope("https://example.org", accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            val later = correction.copy(idempotencyKey = "later-draft", grams = 16)
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            assertTrue(cache.enqueuePortionCorrection(scope, later))
+            assertTrue(cache.enqueuePortionCorrection(otherAccount, correction))
+            assertTrue(cache.enqueuePortionCorrection(otherServer, correction))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val requests = mutableListOf<HttpMethod>()
+
+            withHttp(MockEngine { request ->
+                requests += request.method
+                when (request.url.encodedPath) {
+                    correctionPath -> respond(conflictBody(serverPortion), HttpStatusCode.Conflict)
+                    "/v1/sync/changes" -> {
+                        assertEquals("25", request.url.parameters["after"])
+                        val page = ChangePage("26", listOf(Change("26", "upsert", correction.mealId, serverPortion)), false)
+                        respond(historyJson.encodeToString(page))
+                    }
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val attempt = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+                val conflict = assertNotNull(attempt.conflict)
+                assertEquals(serverPortion, conflict.current)
+                assertEquals(correction, conflict.command)
+                assertEquals(
+                    HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction, later)),
+                    client.cached(),
+                )
+
+                vault.remove()
+                assertEquals(
+                    PendingPortionConflictResolution.AuthRequired,
+                    client.resolvePendingPortionConflict(conflict, PendingPortionConflictChoice.KEEP_SERVER),
+                )
+                for (otherScope in listOf(otherAccount, otherServer)) {
+                    vault.write(historyJson.encodeToString(StoredSession(otherScope.origin, otherScope.accountID, token)))
+                    assertEquals(
+                        PendingPortionConflictResolution.StaleConflict,
+                        client.resolvePendingPortionConflict(conflict, PendingPortionConflictChoice.KEEP_DRAFT),
+                    )
+                    assertEquals(listOf(correction), client.cached().pendingPortionCorrections)
+                }
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                val kept = client.resolvePendingPortionConflict(conflict, PendingPortionConflictChoice.KEEP_SERVER)
+                assertEquals(
+                    HistoryState(true, listOf(serverPortion), HistoryStatus.READY, listOf(later)),
+                    assertIs<PendingPortionConflictResolution.KeptServer>(kept).history,
+                )
+                assertEquals(
+                    PendingPortionConflictResolution.StaleConflict,
+                    client.resolvePendingPortionConflict(conflict, PendingPortionConflictChoice.KEEP_SERVER),
+                )
+                assertEquals(listOf(HttpMethod.Patch, HttpMethod.Get), requests)
+            }
+        }
+    }
+
+    @Test
+    fun discardsTheDraftWhenKeepingServerEvenIfTheJournalIsOffline() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            HistoryCache(path).replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> respond(conflictBody(serverPortion), HttpStatusCode.Conflict)
+                    "/v1/sync/changes" -> throw IOException("journal is offline")
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(correction))
+                val attempt = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+                val conflict = assertNotNull(attempt.conflict)
+                val kept = client.resolvePendingPortionConflict(conflict, PendingPortionConflictChoice.KEEP_SERVER)
+                assertEquals(
+                    HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.OFFLINE),
+                    assertIs<PendingPortionConflictResolution.KeptServer>(kept).history,
+                )
+                assertEquals(serverPortion, conflict.current)
+                assertEquals(PendingPortionCorrectionResult.NoPending, client.sendNextPendingPortionCorrection())
+            }
+        }
+    }
+
+    @Test
+    fun storesARebasedDraftInPlaceBeforeSendingAndReplaysItAfterReopen() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            val later = correction.copy(idempotencyKey = "later-draft", grams = 16)
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            assertTrue(cache.enqueuePortionCorrection(scope, later))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val patched = mutableListOf<Pair<String, String>>()
+            val accepted = mealAfterCorrection.copy(revision = 3)
+
+            withHttp(MockEngine { request ->
+                assertEquals(correctionPath, request.url.encodedPath)
+                patched += assertNotNull(request.headers["Idempotency-Key"]) to (request.body as TextContent).text
+                if (patched.size == 1) {
+                    respond(conflictBody(serverPortion), HttpStatusCode.Conflict)
+                } else {
+                    val (key, _) = patched.last()
+                    val replacement = correction.copy(expectedRevision = 2, idempotencyKey = key)
+                    assertEquals(listOf(replacement, later), cache.history(scope).pendingPortionCorrections)
+                    throw IOException("rebased correction response lost")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val first = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+                val conflict = assertNotNull(first.conflict)
+                val rebased = client.resolvePendingPortionConflict(conflict, PendingPortionConflictChoice.KEEP_DRAFT)
+                val attempt = assertIs<PendingPortionConflictResolution.Retried>(rebased).attempt
+                val replacement = attempt.command
+                assertNotEquals(correction.idempotencyKey, replacement.idempotencyKey)
+                assertEquals(correction.copy(expectedRevision = 2, idempotencyKey = replacement.idempotencyKey), replacement)
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(replacement, PortionCorrectionResult.Unconfirmed, false),
+                    attempt,
+                )
+            }
+
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        patched += assertNotNull(request.headers["Idempotency-Key"]) to (request.body as TextContent).text
+                        respond(historyJson.encodeToString(accepted))
+                    }
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("27", listOf(accepted))))
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                val replacement = reopened.cached().pendingPortionCorrections.first()
+                val expected = HistoryState(true, listOf(accepted), HistoryStatus.READY, listOf(later))
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(
+                        replacement, PortionCorrectionResult.Accepted(accepted, expected), true,
+                    ),
+                    reopened.sendNextPendingPortionCorrection(),
+                )
+                assertEquals(
+                    listOf(
+                        correction.idempotencyKey to """{"grams":28,"revision":1}""",
+                        replacement.idempotencyKey to """{"grams":28,"revision":2}""",
+                        replacement.idempotencyKey to """{"grams":28,"revision":2}""",
+                    ),
+                    patched,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun returnsANewConflictWhenTheServerChangesAgainAndRejectsThePreviousDecision() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val latest = serverPortion.copy(grams = 48, proteinMg = 6048, revision = 3)
+            val responses = ArrayDeque(listOf(serverPortion, latest))
+            withHttp(MockEngine { request ->
+                assertEquals(correctionPath, request.url.encodedPath)
+                respond(conflictBody(responses.removeFirst()), HttpStatusCode.Conflict)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(correction))
+                val first = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+                val old = assertNotNull(first.conflict)
+                val secondClient = historyClient(http, path, vault, allowLocalHttp = true)
+                val retried = secondClient.resolvePendingPortionConflict(old, PendingPortionConflictChoice.KEEP_DRAFT)
+                val attempt = assertIs<PendingPortionConflictResolution.Retried>(retried).attempt
+                val conflict = assertNotNull(attempt.conflict)
+                assertEquals(latest, conflict.current)
+                assertEquals(2L, conflict.command.expectedRevision)
+                assertEquals(correction.grams, conflict.command.grams)
+                assertEquals(PortionCorrectionResult.RevisionConflict(latest), attempt.result)
+                assertFalse(attempt.removedFromQueue)
+
+                for (choice in PendingPortionConflictChoice.entries) {
+                    assertEquals(
+                        PendingPortionConflictResolution.StaleConflict,
+                        client.resolvePendingPortionConflict(old, choice),
+                    )
+                }
+                assertEquals(listOf(conflict.command), client.cached().pendingPortionCorrections)
+                assertTrue(responses.isEmpty())
             }
         }
     }
@@ -696,4 +902,7 @@ private const val correctionMealId = "0e4694f6-7d0a-40f1-95d5-998c720d631d"
 private const val correctionPath = "/v1/meals/$correctionMealId/portion"
 private val mealBeforeCorrection = original.copy(id = correctionMealId)
 private val mealAfterCorrection = updated.copy(id = correctionMealId)
+private val serverPortion = mealBeforeCorrection.copy(grams = 42, proteinMg = 5292, revision = 2)
 private val correction = PortionCorrectionCommand(correctionMealId, 28, 1, "correct-portion-1")
+private fun conflictBody(meal: MealEntry): String =
+    """{"code":"revision_conflict","current":${historyJson.encodeToString(meal)}}"""
