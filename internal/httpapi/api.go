@@ -200,12 +200,17 @@ func (a api) deleteMeal(w http.ResponseWriter, r *http.Request, account string) 
 }
 
 func readMealID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id := strings.ToLower(r.PathValue("id"))
-	if !mealIDPattern.MatchString(id) {
+	id, valid := normalizeMealID(r.PathValue("id"))
+	if !valid {
 		writeError(w, nutrition.ErrNotFound)
 		return "", false
 	}
 	return id, true
+}
+
+func normalizeMealID(raw string) (string, bool) {
+	id := strings.ToLower(raw)
+	return id, mealIDPattern.MatchString(id)
 }
 
 func (a api) getMeal(w http.ResponseWriter, r *http.Request, account string) {
