@@ -66,8 +66,8 @@ func (s *Store) CreateProduct(ctx context.Context, account, name string) (Produc
 	return product, err
 }
 
-const productNutrientColumns = `id::text, product_id::text, nutrient_code, amount_milli, min_milli, max_milli, unit,
-	basis_milli, basis_unit, source_url, recorded_at`
+const productNutrientColumns = `nutrient.id::text, nutrient.product_id::text, nutrient.nutrient_code,
+	nutrient.amount_milli, nutrient.min_milli, nutrient.max_milli, nutrient.unit, nutrient.basis_milli, nutrient.basis_unit`
 
 func (s *Store) RecordProductNutrient(ctx context.Context, account, productID string, input ProductNutrientInput) (ProductNutrient, error) {
 	if !validProductNutrient(input) {
@@ -77,18 +77,27 @@ func (s *Store) RecordProductNutrient(ctx context.Context, account, productID st
 	if err := productUUID.Scan(productID); err != nil {
 		return ProductNutrient{}, ErrProductNotFound
 	}
+	return insertProductNutrient(ctx, s.db.QueryRow, account, productUUID, pgtype.UUID{}, input)
+}
+
+func insertProductNutrient(ctx context.Context, queryRow func(context.Context, string, ...any) pgx.Row,
+	account string, productID, versionID pgtype.UUID, input ProductNutrientInput,
+) (ProductNutrient, error) {
 	var minMilli, maxMilli *int64
 	if bounds := input.Range; bounds != nil {
 		minMilli, maxMilli = &bounds.MinMilli, &bounds.MaxMilli
 	}
 	// Derive the owner and product from the same row so a different account
 	// cannot attach a record to this product.
-	nutrient, err := readProductNutrient(s.db.QueryRow(ctx, `INSERT INTO food_product_nutrients
-		(account_id, product_id, nutrient_code, amount_milli, min_milli, max_milli, unit, basis_milli, basis_unit, source_url)
-		SELECT account_id, id, $3, $4, $5, $6, $7, $8, $9, $10
+	nutrient, err := readProductNutrient(queryRow(ctx, `INSERT INTO food_product_nutrients AS nutrient
+		(account_id, product_id, nutrient_code, amount_milli, min_milli, max_milli, unit, basis_milli, basis_unit,
+			source_url, composition_version_id)
+		SELECT account_id, id, $3, $4, $5, $6, $7, $8, $9,
+			CASE WHEN $11::uuid IS NULL THEN $10::text END, $11::uuid
 		FROM food_products WHERE account_id=$1 AND id=$2
-		RETURNING `+productNutrientColumns, account, productUUID, input.NutrientCode, input.AmountMilli, minMilli, maxMilli,
-		input.Unit, input.BasisMilli, input.BasisUnit, input.SourceURL))
+		RETURNING `+productNutrientColumns+`, $10::text, nutrient.recorded_at`,
+		account, productID, input.NutrientCode, input.AmountMilli, minMilli, maxMilli,
+		input.Unit, input.BasisMilli, input.BasisUnit, input.SourceURL, versionID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProductNutrient{}, ErrProductNotFound
 	}
@@ -100,8 +109,14 @@ func (s *Store) ProductNutrient(ctx context.Context, account, productID, id stri
 	if productUUID.Scan(productID) != nil || nutrientUUID.Scan(id) != nil {
 		return ProductNutrient{}, ErrProductNutrientNotFound
 	}
-	nutrient, err := readProductNutrient(s.db.QueryRow(ctx, `SELECT `+productNutrientColumns+`
-		FROM food_product_nutrients WHERE account_id=$1 AND product_id=$2 AND id=$3`, account, productUUID, nutrientUUID))
+	nutrient, err := readProductNutrient(s.db.QueryRow(ctx, `SELECT `+productNutrientColumns+`,
+			COALESCE(nutrient.source_url, version.source_url), nutrient.recorded_at
+		FROM food_product_nutrients AS nutrient
+		LEFT JOIN food_product_composition_versions AS version ON
+			version.account_id=nutrient.account_id AND version.product_id=nutrient.product_id
+			AND version.id=nutrient.composition_version_id
+		WHERE nutrient.account_id=$1 AND nutrient.product_id=$2 AND nutrient.id=$3`,
+		account, productUUID, nutrientUUID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProductNutrient{}, ErrProductNutrientNotFound
 	}
@@ -124,6 +139,10 @@ func readProductNutrient(row pgx.Row) (ProductNutrient, error) {
 }
 
 func validProductNutrient(input ProductNutrientInput) bool {
+	return validProductNutrientValue(input) && validProductNutrientSource(input.SourceURL)
+}
+
+func validProductNutrientValue(input ProductNutrientInput) bool {
 	if !nutrientCodePattern.MatchString(input.NutrientCode) || input.BasisMilli <= 0 ||
 		(input.AmountMilli != nil && *input.AmountMilli < 0) {
 		return false
@@ -139,14 +158,18 @@ func validProductNutrient(input ProductNutrientInput) bool {
 	}
 	switch input.BasisUnit {
 	case "g", "ml", "piece", "serving":
+		return true
 	default:
 		return false
 	}
-	if !utf8.ValidString(input.SourceURL) || strings.IndexFunc(input.SourceURL, func(r rune) bool {
+}
+
+func validProductNutrientSource(sourceURL string) bool {
+	if !utf8.ValidString(sourceURL) || strings.IndexFunc(sourceURL, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r)
 	}) >= 0 {
 		return false
 	}
-	source, err := url.Parse(input.SourceURL)
+	source, err := url.Parse(sourceURL)
 	return err == nil && (source.Scheme == "http" || source.Scheme == "https") && source.Hostname() != "" && source.User == nil
 }
