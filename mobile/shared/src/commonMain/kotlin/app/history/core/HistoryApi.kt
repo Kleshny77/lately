@@ -24,8 +24,6 @@ import kotlinx.io.IOException
 import kotlinx.serialization.Serializable
 
 private val localHosts = setOf("127.0.0.1", "localhost", "10.0.2.2")
-private val mealIdFormat = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-private val operationKeyFormat = Regex("[A-Za-z0-9._-]{1,100}")
 
 internal fun originFor(input: String, allowLocalHttp: Boolean): String {
     val address = input.trim()
@@ -92,9 +90,8 @@ internal class HistoryApi(private val http: HttpClient) {
     }
 
     suspend fun correctPortion(session: StoredSession, command: PortionCorrectionCommand): MealEntry {
-        val id = command.mealId.lowercase()
-        if (!mealIdFormat.matches(id)) throw CorrectionRejected(PortionCorrectionRejection.MEAL_NOT_FOUND)
-        if (!operationKeyFormat.matches(command.idempotencyKey)) {
+        val id = canonicalMealId(command.mealId) ?: throw CorrectionRejected(PortionCorrectionRejection.MEAL_NOT_FOUND)
+        if (!isValidOperationKey(command.idempotencyKey)) {
             throw CorrectionRejected(PortionCorrectionRejection.INVALID_REQUEST)
         }
 

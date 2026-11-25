@@ -21,6 +21,108 @@ import kotlin.test.assertTrue
 
 class HistoryClientTest {
     @Test
+    fun restoresOfflineCorrectionWithoutChangingConfirmedHistory() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            BundledSQLiteDriver().open(path).use { db ->
+                db.prepare("DROP TABLE pending_portion_correction").use { it.step() }
+            }
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+
+            withHttp(MockEngine { throw AssertionError("Saving a draft should not use the network") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(correction))
+            }
+            withHttp(MockEngine { throw AssertionError("Restoring a draft should not use the network") }) { http ->
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(
+                    HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction)),
+                    reopened.cached(),
+                )
+                assertEquals("25", cache.cursor(scope))
+            }
+        }
+    }
+
+    @Test
+    fun keepsTheFirstDraftForAnOperationKeyAndReturnsDraftsInInsertionOrder() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            withHttp(MockEngine { throw AssertionError("Saving a draft should not use the network") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val first = correction.copy(idempotencyKey = "Z-first")
+                val second = correction.copy(idempotencyKey = "A-second", grams = 20)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(first))
+                assertEquals(
+                    PortionCorrectionEnqueueResult.SAVED,
+                    client.enqueuePortionCorrection(first.copy(mealId = first.mealId.uppercase())),
+                )
+                assertEquals(
+                    PortionCorrectionEnqueueResult.OPERATION_KEY_REUSED,
+                    client.enqueuePortionCorrection(first.copy(expectedRevision = 2)),
+                )
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(second))
+                for (invalid in listOf(
+                    correction.copy(grams = 0), correction.copy(grams = 100_001),
+                    correction.copy(expectedRevision = 0), correction.copy(mealId = "unknown"),
+                    correction.copy(idempotencyKey = "invalid key"),
+                )) {
+                    assertEquals(PortionCorrectionEnqueueResult.INVALID_REQUEST, client.enqueuePortionCorrection(invalid))
+                }
+                assertEquals(listOf(first, second), client.cached().pendingPortionCorrections)
+            }
+        }
+    }
+
+    @Test
+    fun recoversDraftsOnlyForTheirAccountAndOriginAfterSignOutAndRefresh() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            HistoryCache(path).replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            val engine = MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/auth/sessions" -> respond(sessionJSON, HttpStatusCode.Created)
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("26", listOf(mealAfterCorrection))))
+                    "/v1/sync/changes" -> throw IOException("offline")
+                    "/v1/auth/session" -> respond("", HttpStatusCode.NoContent)
+                    else -> error("Unexpected request")
+                }
+            }
+            withHttp(engine) { http ->
+                val vault = TestVault()
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(correction))
+                assertEquals(
+                    HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.OFFLINE, listOf(correction)),
+                    client.refresh(),
+                )
+                assertEquals(HistoryState(false, emptyList(), HistoryStatus.SIGNED_OUT), client.signOut())
+                assertEquals(PortionCorrectionEnqueueResult.AUTH_REQUIRED, client.enqueuePortionCorrection(correction))
+
+                val anotherAccount = StoredSession(origin, "another-account", token)
+                val anotherOrigin = StoredSession("https://example.org", accountID, token)
+                for (session in listOf(anotherAccount, anotherOrigin)) {
+                    vault.write(historyJson.encodeToString(session))
+                    assertTrue(client.cached().pendingPortionCorrections.isEmpty())
+                    val sameKeyInAnotherScope = correction.copy(grams = 10)
+                    assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(sameKeyInAnotherScope))
+                    assertEquals(listOf(sameKeyInAnotherScope), client.cached().pendingPortionCorrections)
+                }
+
+                assertEquals(
+                    HistoryState(true, listOf(mealAfterCorrection), HistoryStatus.READY, listOf(correction)),
+                    client.signIn(origin, "fixture"),
+                )
+            }
+        }
+    }
+
+    @Test
     fun repeatsTheSameCorrectionAndKeepsNewerSynchronizedHistory() = runTest {
         withDatabase { path ->
             val requests = mutableListOf<Pair<String, String>>()
@@ -235,7 +337,7 @@ class HistoryClientTest {
                 assertEquals(1, logoutCount)
                 assertEquals(null, vault.read())
                 assertEquals(null, HistoryCache(path).cursor(CacheScope(origin, accountID)))
-                assertEquals(emptyList(), HistoryCache(path).meals(CacheScope(origin, accountID)))
+                assertEquals(emptyList(), HistoryCache(path).history(CacheScope(origin, accountID)).meals)
                 val reopened = historyClient(http, path, vault, allowLocalHttp = true).cached()
                 assertFalse(reopened.signedIn)
                 assertEquals(emptyList(), reopened.meals)
@@ -266,7 +368,7 @@ class HistoryClientTest {
                 ), false))
             }
             assertEquals("25", cache.cursor(scope))
-            assertEquals(listOf(original), cache.meals(scope))
+            assertEquals(listOf(original), cache.history(scope).meals)
         }
     }
 
