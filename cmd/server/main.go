@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -17,6 +18,11 @@ import (
 	"lately/internal/accounts"
 	"lately/internal/httpapi"
 	"lately/internal/nutrition"
+)
+
+const (
+	mcpReadHashSetting  = "DAILY_MCP_READ_TOKEN_SHA256"
+	mcpWriteHashSetting = "DAILY_MCP_WRITE_TOKEN_SHA256"
 )
 
 func main() {
@@ -38,7 +44,12 @@ func run() error {
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("DAILY_HTTP_ADDR must be a loopback address with a port")
 	}
-	mcpHash, err := localMCPReadHash(os.Getenv("DAILY_AUTH_MODE"), os.Getenv("DAILY_MCP_READ_TOKEN_SHA256"))
+	authMode := os.Getenv("DAILY_AUTH_MODE")
+	mcpReadHash, err := localMCPTokenHash(authMode, mcpReadHashSetting, os.Getenv(mcpReadHashSetting))
+	if err != nil {
+		return err
+	}
+	mcpWriteHash, err := localMCPTokenHash(authMode, mcpWriteHashSetting, os.Getenv(mcpWriteHashSetting))
 	if err != nil {
 		return err
 	}
@@ -64,8 +75,8 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", httpapi.NewHandler(store, accounts.NewService(pool, verifier, devAccount)))
-	if mcpHash != nil {
-		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, *mcpHash))
+	if mcpReadHash != nil || mcpWriteHash != nil {
+		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, mcpReadHash, mcpWriteHash))
 	}
 	server := &http.Server{
 		Handler: mux,
@@ -98,19 +109,19 @@ func run() error {
 	return err
 }
 
-func localMCPReadHash(authMode, encoded string) (*[sha256.Size]byte, error) {
+func localMCPTokenHash(authMode, setting, encoded string) (*[sha256.Size]byte, error) {
 	if encoded == "" {
 		return nil, nil
 	}
 	if authMode != "development" {
-		return nil, errors.New("DAILY_MCP_READ_TOKEN_SHA256 requires development authentication")
+		return nil, fmt.Errorf("%s requires development authentication", setting)
 	}
 	var hash [sha256.Size]byte
 	if len(encoded) != 2*len(hash) {
-		return nil, errors.New("DAILY_MCP_READ_TOKEN_SHA256 must be a 64-character hex digest")
+		return nil, fmt.Errorf("%s must be a 64-character hex digest", setting)
 	}
 	if _, err := hex.Decode(hash[:], []byte(encoded)); err != nil {
-		return nil, errors.New("DAILY_MCP_READ_TOKEN_SHA256 must be a 64-character hex digest")
+		return nil, fmt.Errorf("%s must be a 64-character hex digest", setting)
 	}
 	return &hash, nil
 }
