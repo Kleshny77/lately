@@ -27,26 +27,34 @@ func (a api) createStockCount(w http.ResponseWriter, r *http.Request, account st
 }
 
 func (a api) getLatestStockCount(w http.ResponseWriter, r *http.Request, account string) {
-	query, ok := readQuery(w, r)
+	name, unit, ok := readStockGroup(w, r)
 	if !ok {
 		return
 	}
-	names := query["name"]
-	if len(names) != 1 {
-		invalid(w, "name")
-		return
-	}
-	units := query["quantity_unit"]
-	if len(units) != 1 {
-		invalid(w, "quantity_unit")
-		return
-	}
-	count, err := a.store.LatestStockCount(r.Context(), account, names[0], units[0])
+	count, err := a.store.LatestStockCount(r.Context(), account, name, unit)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, count)
+}
+
+func readStockGroup(w http.ResponseWriter, r *http.Request) (name, unit string, ok bool) {
+	query, ok := readQuery(w, r)
+	if !ok {
+		return "", "", false
+	}
+	names := query["name"]
+	if len(names) != 1 {
+		invalid(w, "name")
+		return "", "", false
+	}
+	units := query["quantity_unit"]
+	if len(units) != 1 {
+		invalid(w, "quantity_unit")
+		return "", "", false
+	}
+	return names[0], units[0], true
 }
 
 func (a api) getStockCount(w http.ResponseWriter, r *http.Request, account string) {

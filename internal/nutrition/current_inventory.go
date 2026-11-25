@@ -1,0 +1,147 @@
+package nutrition
+
+import (
+	"context"
+	"errors"
+	"math/big"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type CurrentInventory struct {
+	Status               string      `json:"status"`
+	Name                 string      `json:"name"`
+	QuantityUnit         string      `json:"quantity_unit"`
+	MinQuantityMilli     *int64      `json:"min_quantity_milli,omitempty"`
+	MaxQuantityMilli     *int64      `json:"max_quantity_milli,omitempty"`
+	RecipeAvailableMilli *int64      `json:"recipe_available_milli,omitempty"`
+	LastCount            *StockCount `json:"last_count,omitempty"`
+}
+
+// Group debits in PostgreSQL so a lot contributes one row regardless of the size of its history.
+// The aggregates are numeric rather than bigint, so intermediate sums do not overflow.
+const inventoryLotsQuery = `WITH lots AS (
+	SELECT l.id, i.name, r.purchased_at, l.received_at, l.remaining_quantity_milli
+	FROM inventory_lots l
+	JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
+	JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
+	WHERE l.account_id = $1 AND l.quantity_unit = $2
+), meal_debits AS (
+	SELECT d.lot_id, sum(d.quantity_milli) AS quantity
+	FROM meal_stock_debits d JOIN lots l ON l.id = d.lot_id
+	WHERE d.account_id = $1 AND d.debited_at > $3::timestamptz AND d.restored_at IS NULL
+	GROUP BY d.lot_id
+), adjustments AS (
+	SELECT a.lot_id, sum(a.quantity_milli) AS quantity
+	FROM inventory_lot_adjustments a JOIN lots l ON l.id = a.lot_id
+	WHERE a.account_id = $1 AND a.adjusted_at > $3::timestamptz
+	GROUP BY a.lot_id
+)
+SELECT l.name, l.purchased_at, l.received_at, l.remaining_quantity_milli,
+	COALESCE(d.quantity, 0)::text, COALESCE(a.quantity, 0)::text
+FROM lots l LEFT JOIN meal_debits d ON d.lot_id = l.id LEFT JOIN adjustments a ON a.lot_id = l.id`
+
+func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit string) (CurrentInventory, error) {
+	name, key, err := stockCountName(rawName)
+	if err != nil {
+		return CurrentInventory{}, err
+	}
+	if !validProductUnit(unit) {
+		return CurrentInventory{}, InvalidStockInput{Field: "quantity_unit"}
+	}
+
+	result := CurrentInventory{Status: "unknown", Name: name, QuantityUnit: unit}
+	// Read the count and all movements from the same snapshot, including concurrent restorations.
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var countedAt *time.Time
+		var lower, upper big.Int
+		count, err := readStockCount(tx.QueryRow(ctx, latestStockCountQuery, account, key, unit))
+		switch {
+		case err == nil:
+			result.LastCount = &count
+			countedAt = &count.CountedAt
+			lower.SetInt64(count.QuantityMilli)
+			upper.SetInt64(count.QuantityMilli)
+		case !errors.Is(err, ErrStockCountNotFound):
+			return err
+		}
+		rows, err := tx.Query(ctx, inventoryLotsQuery, account, unit, countedAt)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		hasLot, adjusted := false, false
+		for rows.Next() {
+			var lotName, mealSum, adjustmentSum string
+			var purchasedAt, receivedAt time.Time
+			var remaining int64
+			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &mealSum, &adjustmentSum); err != nil {
+				return err
+			}
+			if stockCountNameKey(lotName) != key {
+				continue
+			}
+			hasLot = true
+			switch {
+			case countedAt == nil:
+				lower.Add(&lower, big.NewInt(remaining))
+				upper.Add(&upper, big.NewInt(remaining))
+			case receivedAt.After(*countedAt) && purchasedAt.After(*countedAt):
+				lower.Add(&lower, big.NewInt(remaining))
+				upper.Add(&upper, big.NewInt(remaining))
+				adjusted = true
+			default:
+				var mealDebits, adjustments big.Int
+				if _, ok := mealDebits.SetString(mealSum, 10); !ok {
+					return errors.New("invalid meal debit total")
+				}
+				if _, ok := adjustments.SetString(adjustmentSum, 10); !ok {
+					return errors.New("invalid stock adjustment total")
+				}
+				lower.Sub(&lower, &mealDebits)
+				lower.Sub(&lower, &adjustments)
+				if receivedAt.After(*countedAt) {
+					// A late confirmation can have been counted manually or have arrived afterwards.
+					upper.Add(&upper, big.NewInt(remaining))
+					adjusted = true
+				} else {
+					upper.Sub(&upper, &adjustments)
+					adjusted = adjusted || mealDebits.Sign() != 0 || adjustments.Sign() != 0
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if countedAt == nil && !hasLot {
+			return nil
+		}
+		if lower.Sign() < 0 {
+			lower.SetInt64(0)
+		}
+		if upper.Sign() < 0 || !upper.IsInt64() || !lower.IsInt64() {
+			return nil
+		}
+		minimum, maximum := lower.Int64(), upper.Int64()
+		result.MinQuantityMilli = &minimum
+		result.MaxQuantityMilli = &maximum
+		if minimum > 0 {
+			result.RecipeAvailableMilli = &minimum
+		}
+		switch {
+		case maximum == 0:
+			result.Status = "empty"
+		case countedAt != nil && !adjusted:
+			result.Status = "confirmed"
+		default:
+			result.Status = "calculated"
+		}
+		return nil
+	})
+	if err != nil {
+		return CurrentInventory{}, err
+	}
+	return result, nil
+}

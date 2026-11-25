@@ -489,6 +489,121 @@ paths:
                 $ref: '#/components/schemas/StockLotNotFoundError'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/inventory/lots/{id}/adjustments:
+    post:
+      operationId: adjustStockLot
+      summary: Отметить физический расход партии
+      description: |
+        Списывает указанное количество в исходной единице партии на текущий момент.
+        Остаток в ответе сохранён на момент списания. Идентичный повтор возвращает первоначальную отметку.
+        Ключ действует в пределах складских отметок аккаунта.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdjustStockLot'
+            example: {quantity_milli: 500, quantity_unit: piece}
+      responses:
+        '200':
+          description: Повтор принятой команды. Возвращается исходная отметка.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLotAdjustment'
+        '201':
+          description: Физический расход записан.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLotAdjustment'
+        '400':
+          description: Некорректный ключ, тело запроса, количество или единица.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: quantity_milli}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или партия недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLotNotFoundError'
+        '409':
+          description: Другая отметка с тем же ключом, другая единица партии или недостаточный остаток.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, enum: [operation_id_reused, stock_unit_mismatch, insufficient_stock]}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/inventory/current:
+    get:
+      operationId: getCurrentInventory
+      summary: Прочитать актуальные запасы по подписи и единице
+      description: |
+        Возвращает остаток по точной подписи и исходной единице. Для сопоставления
+        подписи регистр и пробельные различия игнорируются.
+        Последний фактический подсчёт хранится отдельно и возвращается в `last_count` при наличии.
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/StockCountName'
+        - name: quantity_unit
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/StockQuantityUnit'
+      responses:
+        '200':
+          description: Остаток в исходной единице и последний подсчёт при наличии.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentInventory'
+              examples:
+                confirmed:
+                  value:
+                    name: Яйца
+                    quantity_unit: piece
+                    status: confirmed
+                    min_quantity_milli: 3000
+                    max_quantity_milli: 3000
+                    recipe_available_milli: 3000
+                    last_count: {id: 0e4694f6-7d0a-40f1-95d5-998c720d631d, name: Яйца, quantity_milli: 3000, quantity_unit: piece, counted_at: '2026-11-24T15:30:00Z'}
+                calculated:
+                  value: {name: Яйца, quantity_unit: piece, status: calculated, min_quantity_milli: 1000, max_quantity_milli: 2000, recipe_available_milli: 1000}
+                unknown:
+                  value: {name: Яйца, quantity_unit: piece, status: unknown}
+                empty:
+                  value: {name: Яйца, quantity_unit: piece, status: empty, min_quantity_milli: 0, max_quantity_milli: 0}
+        '400':
+          description: Некорректная строка запроса, подпись или единица.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: quantity_unit}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/inventory/counts:
     post:
       operationId: createStockCount
@@ -1464,6 +1579,95 @@ components:
           properties:
             id: {type: string, format: uuid}
       unevaluatedProperties: false
+    AdjustStockLot:
+      type: object
+      required: [quantity_milli, quantity_unit]
+      additionalProperties: false
+      properties:
+        quantity_milli:
+          $ref: '#/components/schemas/StockQuantityMilli'
+        quantity_unit:
+          $ref: '#/components/schemas/StockQuantityUnit'
+    StockLotAdjustment:
+      type: object
+      required: [lot_id, quantity_milli, quantity_unit, adjusted_at, remaining_quantity_milli]
+      additionalProperties: false
+      properties:
+        lot_id: {type: string, format: uuid}
+        quantity_milli:
+          $ref: '#/components/schemas/StockQuantityMilli'
+        quantity_unit:
+          $ref: '#/components/schemas/StockQuantityUnit'
+        adjusted_at: {type: string, format: date-time}
+        remaining_quantity_milli:
+          $ref: '#/components/schemas/StockBalanceMilli'
+          description: Остаток в тысячных долях единицы на момент принятия отметки.
+    CurrentInventory:
+      type: object
+      required: [name, quantity_unit, status]
+      additionalProperties: false
+      properties:
+        name:
+          $ref: '#/components/schemas/StockCountName'
+        quantity_unit:
+          $ref: '#/components/schemas/StockQuantityUnit'
+        status:
+          type: string
+          enum: [confirmed, calculated, unknown, empty]
+          description: Подсчёт, рассчитанное количество или диапазон, неизвестный остаток либо точный ноль.
+        min_quantity_milli:
+          $ref: '#/components/schemas/StockBalanceMilli'
+        max_quantity_milli:
+          $ref: '#/components/schemas/StockBalanceMilli'
+        recipe_available_milli:
+          $ref: '#/components/schemas/StockQuantityMilli'
+          description: Положительная нижняя граница в тысячных долях единицы.
+        last_count:
+          $ref: '#/components/schemas/StockCount'
+      allOf:
+        - if:
+            properties:
+              status: {const: unknown}
+          then:
+            properties:
+              min_quantity_milli: false
+              max_quantity_milli: false
+          else:
+            required: [min_quantity_milli, max_quantity_milli]
+        - if:
+            properties:
+              status: {const: empty}
+          then:
+            properties:
+              min_quantity_milli: {const: 0}
+              max_quantity_milli: {const: 0}
+        - if:
+            properties:
+              status: {const: confirmed}
+          then:
+            required: [last_count]
+            properties:
+              min_quantity_milli: {minimum: 1}
+        - if:
+            properties:
+              status: {enum: [confirmed, calculated]}
+          then:
+            properties:
+              max_quantity_milli: {minimum: 1}
+        - if:
+            required: [min_quantity_milli]
+            properties:
+              min_quantity_milli: {minimum: 1}
+          then:
+            required: [recipe_available_milli]
+          else:
+            properties:
+              recipe_available_milli: false
+    StockBalanceMilli:
+      type: integer
+      format: int64
+      minimum: 0
+      maximum: 9223372036854775807
     ReceiveStockLot:
       type: object
       required: [receipt_id, item_position]
@@ -1482,10 +1686,7 @@ components:
         received_quantity_milli:
           $ref: '#/components/schemas/StockQuantityMilli'
         remaining_quantity_milli:
-          type: integer
-          format: int64
-          minimum: 0
-          maximum: 9223372036854775807
+          $ref: '#/components/schemas/StockBalanceMilli'
           description: Текущий остаток в тысячных долях единицы.
         quantity_unit:
           $ref: '#/components/schemas/StockQuantityUnit'
