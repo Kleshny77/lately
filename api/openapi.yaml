@@ -399,6 +399,96 @@ paths:
                   code: {type: string, const: receipt_not_found}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/inventory/lots:
+    post:
+      operationId: receiveStockLot
+      summary: Подтвердить поступление позиции чека
+      description: |
+        Создаёт партию на всё количество позиции чека текущего аккаунта.
+        Повтор подтверждения возвращает ту же партию с её текущим остатком.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReceiveStockLot'
+      responses:
+        '200':
+          description: Позиция уже подтверждена. Возвращается её текущий остаток.
+          headers:
+            Location:
+              $ref: '#/components/headers/StockLotLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLot'
+        '201':
+          description: Поступление подтверждено в полном объёме.
+          headers:
+            Location:
+              $ref: '#/components/headers/StockLotLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLot'
+        '400':
+          description: Некорректное тело запроса, UUID чека или номер позиции.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: item_position}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Позиция отсутствует или недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: receipt_item_not_found}
+        '409':
+          description: Время покупки ещё не наступило.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: receipt_in_future}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/inventory/lots/{id}:
+    get:
+      operationId: getStockLot
+      summary: Прочитать остаток партии
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Количество при поступлении и текущий остаток.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или партия недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLotNotFoundError'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals:
     post:
       operationId: createMeal
@@ -407,6 +497,8 @@ paths:
         Создаёт приём пищи с версией 1. Повтор принятой команды возвращает
         исходный ответ 201 с тем же `Location`. Для примера подойдёт ключ `demo-meal-1`.
         При переданном `composition_version_id` белок берётся из выбранной версии состава.
+        При переданном `stock_debit` списывает указанное количество из выбранной партии.
+        Масса порции и количество списания задаются независимо.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -446,9 +538,25 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/CompositionVersionNotFound'
+          description: Версия состава или партия недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/CompositionVersionNotFoundError'
+                  - $ref: '#/components/schemas/StockLotNotFoundError'
         '409':
-          $ref: '#/components/responses/OperationKeyReused'
+          description: Ключ уже использован, единица не совпала с партией или остатка не хватило.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/OperationKeyReusedError'
+                  - type: object
+                    required: [code]
+                    additionalProperties: false
+                    properties:
+                      code: {type: string, enum: [stock_unit_mismatch, insufficient_stock]}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/meals/{id}:
@@ -479,6 +587,7 @@ paths:
       description: |
         Запись исчезает из истории и сводки владельца. В журнале появляется
         событие `delete`. Повтор той же команды возвращает исходный `204`.
+        Если при записи приёма пищи было списание, удаление возвращает его количество в партию.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - name: revision
@@ -651,6 +760,12 @@ paths:
         '500':
           $ref: '#/components/responses/StorageError'
 components:
+  headers:
+    StockLotLocation:
+      description: Относительный путь для чтения партии.
+      schema:
+        type: string
+      example: /v1/inventory/lots/0e4694f6-7d0a-40f1-95d5-998c720d631d
   securitySchemes:
     sessionToken:
       type: http
@@ -707,6 +822,8 @@ components:
               value: {code: invalid_request, field: protein_mg_per_100g}
             invalidCompositionVersion:
               value: {code: invalid_request, field: composition_version_id}
+            invalidStockDebit:
+              value: {code: invalid_request, field: stock_debit.quantity_milli}
     InvalidCorrection:
       description: Некорректный ключ команды, тело запроса, масса или версия.
       content:
@@ -763,17 +880,6 @@ components:
             properties:
               code: {type: string, const: meal_not_found}
           example: {code: meal_not_found}
-    CompositionVersionNotFound:
-      description: Версия состава недоступна аккаунту.
-      content:
-        application/json:
-          schema:
-            type: object
-            required: [code]
-            additionalProperties: false
-            properties:
-              code: {type: string, const: composition_version_not_found}
-          example: {code: composition_version_not_found}
     OperationKeyReused:
       description: Этот ключ уже использован для другой команды аккаунта.
       content:
@@ -793,6 +899,18 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    CompositionVersionNotFoundError:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: {type: string, const: composition_version_not_found}
+    StockLotNotFoundError:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: {type: string, const: stock_lot_not_found}
     MCPGrantScopes:
       type: object
       required: [scopes]
@@ -1090,6 +1208,51 @@ components:
           maxItems: 100
           items:
             $ref: '#/components/schemas/SavedReceiptItem'
+    ReceiveStockLot:
+      type: object
+      required: [receipt_id, item_position]
+      additionalProperties: false
+      properties:
+        receipt_id: {type: string, format: uuid}
+        item_position: {type: integer, minimum: 1, maximum: 100}
+    StockLot:
+      type: object
+      required: [id, receipt_id, item_position, received_quantity_milli, remaining_quantity_milli, quantity_unit, received_at]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        receipt_id: {type: string, format: uuid}
+        item_position: {type: integer, minimum: 1, maximum: 100}
+        received_quantity_milli:
+          $ref: '#/components/schemas/StockQuantityMilli'
+        remaining_quantity_milli:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9223372036854775807
+          description: Текущий остаток в тысячных долях единицы.
+        quantity_unit:
+          $ref: '#/components/schemas/StockQuantityUnit'
+        received_at: {type: string, format: date-time}
+    StockQuantityMilli:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 9223372036854775807
+      description: Количество в тысячных долях единицы. 1500 означает полторы единицы.
+    StockQuantityUnit:
+      type: string
+      enum: [piece, g, ml]
+    StockDebit:
+      type: object
+      required: [lot_id, quantity_milli, quantity_unit]
+      additionalProperties: false
+      properties:
+        lot_id: {type: string, format: uuid}
+        quantity_milli:
+          $ref: '#/components/schemas/StockQuantityMilli'
+        quantity_unit:
+          $ref: '#/components/schemas/StockQuantityUnit'
     CreateMeal:
       type: object
       required: [name, date, grams]
@@ -1115,6 +1278,11 @@ components:
             Белок берётся из точечного значения в граммах или миллиграммах на 100 г
             и округляется до целого миллиграмма на 100 г. Если подходящего значения нет,
             порция сохраняется с неизвестным белком.
+        stock_debit:
+          oneOf:
+            - $ref: '#/components/schemas/StockDebit'
+            - type: 'null'
+          description: Явное списание из партии в её исходной единице. При отсутствии списания остаток сохраняется.
     CorrectMealPortion:
       type: object
       required: [grams, revision]

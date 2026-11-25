@@ -48,6 +48,8 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("GET /v1/products/{id}", api.withSession(api.getProduct))
 	mux.HandleFunc("POST /v1/receipts", api.withSession(api.createReceipt))
 	mux.HandleFunc("GET /v1/receipts/{id}", api.withSession(api.getReceipt))
+	mux.HandleFunc("POST /v1/inventory/lots", api.withSession(api.receiveStockLot))
+	mux.HandleFunc("GET /v1/inventory/lots/{id}", api.withSession(api.getStockLot))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
@@ -82,6 +84,7 @@ func apiErrorResponse(err error) (int, apiError) {
 	var conflict nutrition.VersionConflict
 	var receiptConflict nutrition.ReceiptConflict
 	var invalidReceipt nutrition.InvalidReceipt
+	var invalidStock nutrition.InvalidStockInput
 	switch {
 	case errors.Is(err, accounts.ErrUnauthorized):
 		return http.StatusUnauthorized, apiError{Code: "unauthorized"}
@@ -91,12 +94,24 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "receipt_payload_conflict", ReceiptID: receiptConflict.ReceiptID}
 	case errors.As(err, &invalidReceipt):
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: invalidReceipt.Field}
+	case errors.As(err, &invalidStock):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: invalidStock.Field}
 	case errors.Is(err, nutrition.ErrOperationReuse):
 		return http.StatusConflict, apiError{Code: "operation_id_reused"}
 	case errors.Is(err, nutrition.ErrNotFound):
 		return http.StatusNotFound, apiError{Code: "meal_not_found"}
 	case errors.Is(err, nutrition.ErrReceiptNotFound):
 		return http.StatusNotFound, apiError{Code: "receipt_not_found"}
+	case errors.Is(err, nutrition.ErrReceiptItemNotFound):
+		return http.StatusNotFound, apiError{Code: "receipt_item_not_found"}
+	case errors.Is(err, nutrition.ErrReceiptInFuture):
+		return http.StatusConflict, apiError{Code: "receipt_in_future"}
+	case errors.Is(err, nutrition.ErrStockLotNotFound):
+		return http.StatusNotFound, apiError{Code: "stock_lot_not_found"}
+	case errors.Is(err, nutrition.ErrStockUnitMismatch):
+		return http.StatusConflict, apiError{Code: "stock_unit_mismatch"}
+	case errors.Is(err, nutrition.ErrInsufficientStock):
+		return http.StatusConflict, apiError{Code: "insufficient_stock"}
 	case errors.Is(err, nutrition.ErrProductNotFound):
 		return http.StatusNotFound, apiError{Code: "product_not_found"}
 	case errors.Is(err, nutrition.ErrProductGTINConflict):
@@ -181,6 +196,14 @@ func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) 
 			return
 		}
 		input.CompositionVersionID = &versionID
+	}
+	if input.StockDebit != nil {
+		lotID, valid := normalizeUUID(input.StockDebit.LotID)
+		if !valid {
+			invalid(w, "stock_debit.lot_id")
+			return
+		}
+		input.StockDebit.LotID = lotID
 	}
 	meal, err := a.store.Create(r.Context(), account, operation, input)
 	if err != nil {
