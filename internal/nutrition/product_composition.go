@@ -106,6 +106,37 @@ func (s *Store) ProductComposition(ctx context.Context, account, productID, vers
 	return composition, nil
 }
 
+func mealCompositionProtein(ctx context.Context, tx pgx.Tx, account string, versionID pgtype.UUID) (*int, error) {
+	const basisMilliGrams = 100_000
+	var amountMilli *int64
+	var unit string
+	// The version can be valid even when it contains no usable point value for protein.
+	err := tx.QueryRow(ctx, `SELECT nutrient.amount_milli, COALESCE(nutrient.unit, '')
+		FROM food_product_composition_versions AS version
+		LEFT JOIN food_product_nutrients AS nutrient
+			ON (nutrient.account_id, nutrient.product_id, nutrient.composition_version_id) = (version.account_id, version.product_id, version.id)
+			AND nutrient.nutrient_code='protein' AND nutrient.basis_unit='g' AND nutrient.basis_milli=$3
+			AND nutrient.unit IN ('g', 'mg')
+		WHERE version.account_id=$1 AND version.id=$2`, account, versionID, basisMilliGrams).
+		Scan(&amountMilli, &unit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrProductCompositionNotFound
+	}
+	if err != nil || amountMilli == nil {
+		return nil, err
+	}
+	var denominator int64 = 1
+	if unit == "mg" {
+		denominator = 1000
+	}
+	// Check the physical limit before rounding or adding to the input amount.
+	if *amountMilli > basisMilliGrams*denominator {
+		return nil, nil
+	}
+	protein := int((*amountMilli + denominator/2) / denominator)
+	return &protein, nil
+}
+
 func validProductComposition(input ProductCompositionInput) bool {
 	if len(input.Nutrients) == 0 || !validProductNutrientSource(input.SourceURL) {
 		return false

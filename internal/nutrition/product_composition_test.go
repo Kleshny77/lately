@@ -2,11 +2,79 @@ package nutrition
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"reflect"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+func TestMealCompositionProteinCoverage(t *testing.T) {
+	ctx := t.Context()
+	store := NewStore(openNutritionTestPool(t, ctx))
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const account = "composition-meal-owner"
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	product, err := store.CreateProduct(ctx, account, "Test yogurt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, inMilligrams, outOfRange := int64(0), int64(12_000_500), int64(math.MaxInt64)
+	for index, scenario := range []struct {
+		name       string
+		code       string
+		unit       string
+		basisUnit  string
+		amount     *int64
+		bounds     *ProductNutrientRange
+		wantKnown  bool
+		wantAmount int
+	}{
+		{name: "known zero", code: "protein", unit: "g", basisUnit: "g", amount: &zero, wantKnown: true},
+		{name: "milligrams", code: "protein", unit: "mg", basisUnit: "g", amount: &inMilligrams, wantKnown: true, wantAmount: 12_001},
+		{name: "unknown", code: "protein", unit: "g", basisUnit: "g"},
+		{name: "range", code: "protein", unit: "g", basisUnit: "g", bounds: &ProductNutrientRange{MinMilli: 11_000, MaxMilli: 13_000}},
+		{name: "different nutrient", code: "fiber", unit: "g", basisUnit: "g", amount: &zero},
+		{name: "non-mass basis", code: "protein", unit: "g", basisUnit: "ml", amount: &zero},
+		{name: "unsupported unit", code: "protein", unit: "ug", basisUnit: "g", amount: &zero},
+		{name: "unphysical amount", code: "protein", unit: "mg", basisUnit: "g", amount: &outOfRange},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			version, err := store.RecordProductComposition(ctx, account, product.ID, ProductCompositionInput{
+				SourceURL: "https://example.test/yogurt",
+				Nutrients: []ProductNutrientInput{{NutrientCode: scenario.code, Unit: scenario.unit,
+					BasisMilli: 100_000, BasisUnit: scenario.basisUnit, AmountMilli: scenario.amount, Range: scenario.bounds}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			date := fmt.Sprintf("2026-11-%02d", index+1)
+			meal, err := store.Create(ctx, account, date, CreateMeal{
+				Name: product.Name, Date: date, Grams: 100, CompositionVersionID: &version.ID,
+			})
+			if err != nil || meal.CompositionVersionID == nil || *meal.CompositionVersionID != version.ID {
+				t.Fatalf("meal = %+v, error = %v", meal, err)
+			}
+			day, err := store.Summary(ctx, account, date)
+			if err != nil || day.MealCount != 1 {
+				t.Fatalf("day = %+v, error = %v", day, err)
+			}
+			if scenario.wantKnown {
+				if meal.ProteinMg == nil || *meal.ProteinMg != scenario.wantAmount ||
+					day.KnownProtein == nil || *day.KnownProtein != int64(scenario.wantAmount) || day.ProteinCount != 1 {
+					t.Fatalf("meal and day do not contain %d mg: %+v, %+v", scenario.wantAmount, meal, day)
+				}
+			} else if meal.ProteinMg != nil || day.KnownProtein != nil || day.ProteinCount != 0 {
+				t.Fatalf("unknown protein was counted: %+v, %+v", meal, day)
+			}
+		})
+	}
+}
 
 func TestProductCompositionVersionsAndRollback(t *testing.T) {
 	ctx := t.Context()

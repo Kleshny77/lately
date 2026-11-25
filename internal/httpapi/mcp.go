@@ -79,7 +79,7 @@ func registerMealReadTool(server *mcp.Server, store *nutrition.Store, authorized
 		Description: "Read an existing meal by its ID, including its portion, protein and revision.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input getMealInput) (*mcp.CallToolResult, nutrition.Meal, error) {
-		id, valid := normalizeMealID(input.MealID)
+		id, valid := normalizeUUID(input.MealID)
 		if !valid {
 			return nil, nutrition.Meal{}, errors.New("meal_not_found")
 		}
@@ -114,7 +114,7 @@ func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorize
 			}
 			return nil, nutrition.Meal{}, mcpInvalidField("")
 		}
-		id, valid := normalizeMealID(input.MealID)
+		id, valid := normalizeUUID(input.MealID)
 		if !valid {
 			return nil, nutrition.Meal{}, mcpToolError(apiError{Code: "meal_not_found"})
 		}
