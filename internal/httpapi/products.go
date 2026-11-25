@@ -35,3 +35,21 @@ func (a api) getProduct(w http.ResponseWriter, r *http.Request, account string) 
 	}
 	writeJSON(w, http.StatusOK, product)
 }
+
+func (a api) resolvePurchasedProduct(w http.ResponseWriter, r *http.Request, account string) {
+	query, ok := readQuery(w, r)
+	if !ok {
+		return
+	}
+	values := query["q"]
+	if len(values) != 1 {
+		invalid(w, "q")
+		return
+	}
+	result, err := a.store.ResolvePurchasedProduct(r.Context(), account, values[0])
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}

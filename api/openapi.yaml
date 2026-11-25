@@ -247,6 +247,38 @@ paths:
                   code: {type: string, const: product_gtin_conflict}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/products/from-purchases:
+    get:
+      operationId: resolvePurchasedProduct
+      summary: Найти карточку товара по покупкам аккаунта
+      description: |
+        Сопоставляет целые слова с карточкой и подтверждёнными строками чеков на момент запроса.
+        Фасовку в конце запроса сопоставляет с подтверждённым размером и единицей упаковки.
+        Повторные покупки одного товара дают одну карточку. Разные подходящие карточки
+        требуют уточнения. Ответ сообщает о найденном товаре по истории покупок.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Название или признаки товара, например «мой обычный зефир 300 г».
+          schema: {type: string, minLength: 1, maxLength: 160}
+      responses:
+        '200':
+          description: Найденная карточка, варианты для выбора или пустой результат.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PurchasedProductResolution'
+        '400':
+          description: Параметр q отсутствует, повторён или не содержит допустимых слов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/products/{id}:
     get:
       operationId: getProduct
@@ -944,6 +976,42 @@ components:
         name: {type: string, maxLength: 160}
         identity:
           $ref: '#/components/schemas/ProductIdentity'
+    PurchasedProductResolution:
+      type: object
+      required: [status, candidates]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum: [matched, ambiguous, no_match]
+        candidates:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/PurchasedProductCandidate'
+        product_id:
+          type: string
+          format: uuid
+          description: ID выбранной карточки. Присутствует при matched.
+        question:
+          type: string
+          description: Один вопрос для выбора. Присутствует при ambiguous.
+        has_more:
+          type: boolean
+          description: Присутствует, когда подходящих карточек больше пяти.
+    PurchasedProductCandidate:
+      type: object
+      required: [product, receipt_name]
+      additionalProperties: false
+      properties:
+        product:
+          $ref: '#/components/schemas/Product'
+        receipt_name:
+          type: string
+          description: Сохранённое название из подходящей строки своего чека.
+        receipt_variant:
+          description: Вариант из той же строки чека, если он отсутствует в карточке.
+          $ref: '#/components/schemas/ProductVariant'
     ReceiptItemFields:
       type: object
       required: [name, quantity_milli, quantity_unit]
