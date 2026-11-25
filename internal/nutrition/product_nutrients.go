@@ -30,11 +30,18 @@ type Product struct {
 	Name string
 }
 
-// ProductNutrientInput expresses both quantities in thousandths of their units.
-// A nil amount records that the source does not provide the nutrient value.
+type ProductNutrientRange struct {
+	MinMilli int64
+	MaxMilli int64
+}
+
+// ProductNutrientInput expresses quantities in thousandths of their units.
+// Set AmountMilli for a point value or Range for an interval. If both are nil,
+// the source does not provide a value. A present zero is a known value.
 type ProductNutrientInput struct {
 	NutrientCode string
 	AmountMilli  *int64
+	Range        *ProductNutrientRange
 	Unit         string
 	BasisMilli   int64
 	BasisUnit    string
@@ -59,7 +66,7 @@ func (s *Store) CreateProduct(ctx context.Context, account, name string) (Produc
 	return product, err
 }
 
-const productNutrientColumns = `id::text, product_id::text, nutrient_code, amount_milli, unit,
+const productNutrientColumns = `id::text, product_id::text, nutrient_code, amount_milli, min_milli, max_milli, unit,
 	basis_milli, basis_unit, source_url, recorded_at`
 
 func (s *Store) RecordProductNutrient(ctx context.Context, account, productID string, input ProductNutrientInput) (ProductNutrient, error) {
@@ -70,14 +77,18 @@ func (s *Store) RecordProductNutrient(ctx context.Context, account, productID st
 	if err := productUUID.Scan(productID); err != nil {
 		return ProductNutrient{}, ErrProductNotFound
 	}
+	var minMilli, maxMilli *int64
+	if bounds := input.Range; bounds != nil {
+		minMilli, maxMilli = &bounds.MinMilli, &bounds.MaxMilli
+	}
 	// Derive the owner and product from the same row so a different account
 	// cannot attach a record to this product.
 	nutrient, err := readProductNutrient(s.db.QueryRow(ctx, `INSERT INTO food_product_nutrients
-		(account_id, product_id, nutrient_code, amount_milli, unit, basis_milli, basis_unit, source_url)
-		SELECT account_id, id, $3, $4, $5, $6, $7, $8
+		(account_id, product_id, nutrient_code, amount_milli, min_milli, max_milli, unit, basis_milli, basis_unit, source_url)
+		SELECT account_id, id, $3, $4, $5, $6, $7, $8, $9, $10
 		FROM food_products WHERE account_id=$1 AND id=$2
-		RETURNING `+productNutrientColumns, account, productUUID, input.NutrientCode, input.AmountMilli, input.Unit,
-		input.BasisMilli, input.BasisUnit, input.SourceURL))
+		RETURNING `+productNutrientColumns, account, productUUID, input.NutrientCode, input.AmountMilli, minMilli, maxMilli,
+		input.Unit, input.BasisMilli, input.BasisUnit, input.SourceURL))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProductNutrient{}, ErrProductNotFound
 	}
@@ -99,10 +110,14 @@ func (s *Store) ProductNutrient(ctx context.Context, account, productID, id stri
 
 func readProductNutrient(row pgx.Row) (ProductNutrient, error) {
 	var nutrient ProductNutrient
-	err := row.Scan(&nutrient.ID, &nutrient.ProductID, &nutrient.NutrientCode, &nutrient.AmountMilli, &nutrient.Unit,
-		&nutrient.BasisMilli, &nutrient.BasisUnit, &nutrient.SourceURL, &nutrient.RecordedAt)
+	var minMilli, maxMilli *int64
+	err := row.Scan(&nutrient.ID, &nutrient.ProductID, &nutrient.NutrientCode, &nutrient.AmountMilli, &minMilli, &maxMilli,
+		&nutrient.Unit, &nutrient.BasisMilli, &nutrient.BasisUnit, &nutrient.SourceURL, &nutrient.RecordedAt)
 	if err != nil {
 		return ProductNutrient{}, err
+	}
+	if minMilli != nil && maxMilli != nil {
+		nutrient.Range = &ProductNutrientRange{MinMilli: *minMilli, MaxMilli: *maxMilli}
 	}
 	nutrient.RecordedAt = nutrient.RecordedAt.UTC()
 	return nutrient, nil
@@ -111,6 +126,10 @@ func readProductNutrient(row pgx.Row) (ProductNutrient, error) {
 func validProductNutrient(input ProductNutrientInput) bool {
 	if !nutrientCodePattern.MatchString(input.NutrientCode) || input.BasisMilli <= 0 ||
 		(input.AmountMilli != nil && *input.AmountMilli < 0) {
+		return false
+	}
+	if bounds := input.Range; bounds != nil &&
+		(input.AmountMilli != nil || bounds.MinMilli < 0 || bounds.MaxMilli < bounds.MinMilli) {
 		return false
 	}
 	switch input.Unit {
