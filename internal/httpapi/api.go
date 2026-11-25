@@ -43,6 +43,8 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("DELETE /v1/meals/{id}", api.withSession(api.deleteMeal))
 	mux.HandleFunc("PATCH /v1/meals/{id}/portion", api.withSession(api.correctPortion))
 	mux.HandleFunc("GET /v1/meals/{id}/revisions", api.withSession(api.getHistory))
+	mux.HandleFunc("POST /v1/products", api.withSession(api.createProduct))
+	mux.HandleFunc("GET /v1/products/{id}", api.withSession(api.getProduct))
 	mux.HandleFunc("POST /v1/receipts", api.withSession(api.createReceipt))
 	mux.HandleFunc("GET /v1/receipts/{id}", api.withSession(api.getReceipt))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
@@ -94,6 +96,14 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusNotFound, apiError{Code: "meal_not_found"}
 	case errors.Is(err, nutrition.ErrReceiptNotFound):
 		return http.StatusNotFound, apiError{Code: "receipt_not_found"}
+	case errors.Is(err, nutrition.ErrProductNotFound):
+		return http.StatusNotFound, apiError{Code: "product_not_found"}
+	case errors.Is(err, nutrition.ErrProductGTINConflict):
+		return http.StatusConflict, apiError{Code: "product_gtin_conflict"}
+	case errors.Is(err, nutrition.ErrInvalidProduct):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "name"}
+	case errors.Is(err, nutrition.ErrInvalidProductIdentity):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "identity"}
 	case errors.Is(err, nutrition.ErrProductCompositionNotFound):
 		return http.StatusNotFound, apiError{Code: "composition_version_not_found"}
 	case errors.Is(err, nutrition.ErrMealProteinConflict):

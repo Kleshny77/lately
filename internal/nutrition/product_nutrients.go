@@ -21,14 +21,7 @@ var (
 	ErrInvalidProductNutrient  = errors.New("invalid product nutrient")
 )
 
-const maxProductNameLength = 160
-
 var nutrientCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
-
-type Product struct {
-	ID   string
-	Name string
-}
 
 type ProductNutrientRange struct {
 	MinMilli int64
@@ -53,17 +46,6 @@ type ProductNutrient struct {
 	ProductID  string
 	RecordedAt time.Time
 	ProductNutrientInput
-}
-
-func (s *Store) CreateProduct(ctx context.Context, account, name string) (Product, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || !utf8.ValidString(name) || strings.ContainsRune(name, 0) || utf8.RuneCountInString(name) > maxProductNameLength {
-		return Product{}, ErrInvalidProduct
-	}
-	var product Product
-	err := s.db.QueryRow(ctx, `INSERT INTO food_products (account_id, name)
-		VALUES ($1, $2) RETURNING id::text, name`, account, name).Scan(&product.ID, &product.Name)
-	return product, err
 }
 
 const productNutrientColumns = `nutrient.id::text, nutrient.product_id::text, nutrient.nutrient_code,
