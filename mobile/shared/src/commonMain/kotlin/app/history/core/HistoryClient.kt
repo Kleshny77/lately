@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.IOException
+import kotlin.uuid.Uuid
 
 class HistoryClient internal constructor(
     private val api: HistoryApi,
@@ -60,25 +61,45 @@ class HistoryClient internal constructor(
     suspend fun sendNextPendingPortionCorrection(): PendingPortionCorrectionResult =
         serialized(onFailure = { PendingPortionCorrectionResult.StorageError }) {
             val session = readSession() ?: return@serialized PendingPortionCorrectionResult.AuthRequired
+            val queued = cache.nextPortionCorrection(session.scope())
+                ?: return@serialized PendingPortionCorrectionResult.NoPending
+            sendPendingPortionCorrection(session, queued)
+        }
+
+    /**
+     * Resolves the draft from an earlier send attempt. A retry is persisted before sending so a
+     * lost response or cancellation can be retried with the same new operation key.
+     */
+    suspend fun resolvePendingPortionConflict(
+        conflict: PendingPortionConflict,
+        choice: PendingPortionConflictChoice,
+    ): PendingPortionConflictResolution =
+        serialized(onFailure = { PendingPortionConflictResolution.StorageError }) {
+            val session = readSession() ?: return@serialized PendingPortionConflictResolution.AuthRequired
             val scope = session.scope()
-            val queued = cache.nextPortionCorrection(scope) ?: return@serialized PendingPortionCorrectionResult.NoPending
-            val command = queued.command
-            var removed = false
-            val result = submitPortionCorrection(session, command) { receipt ->
-                check(
-                    receipt.grams == command.grams && receipt.revision > 0 &&
-                        receipt.revision - 1 == command.expectedRevision,
-                )
-                try {
-                    cache.removePortionCorrection(scope, queued)
-                    removed = true
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // Retry with the same operation key if the acknowledged command is still queued.
+            if (scope != conflict.scope) return@serialized PendingPortionConflictResolution.StaleConflict
+            val queued = conflict.queued
+            currentCoroutineContext().ensureActive()
+            when (choice) {
+                PendingPortionConflictChoice.KEEP_SERVER -> {
+                    if (!cache.removePortionCorrection(scope, queued)) {
+                        return@serialized PendingPortionConflictResolution.StaleConflict
+                    }
+                    PendingPortionConflictResolution.KeptServer(synchronize(session))
+                }
+                PendingPortionConflictChoice.KEEP_DRAFT -> {
+                    val replacement = queued.command.copy(
+                        expectedRevision = conflict.current.revision,
+                        idempotencyKey = Uuid.random().toString(),
+                    )
+                    if (!cache.replacePortionCorrection(scope, queued, replacement)) {
+                        return@serialized PendingPortionConflictResolution.StaleConflict
+                    }
+                    PendingPortionConflictResolution.Retried(
+                        sendPendingPortionCorrection(session, queued.copy(command = replacement)),
+                    )
                 }
             }
-            PendingPortionCorrectionResult.Attempted(command, result, removed)
         }
 
     suspend fun signIn(baseUrl: String, credential: String): HistoryState = serialized {
@@ -126,6 +147,38 @@ class HistoryClient internal constructor(
             }
         }
         signedOut()
+    }
+
+    private suspend fun sendPendingPortionCorrection(
+        session: StoredSession,
+        queued: QueuedPortionCorrection,
+    ): PendingPortionCorrectionResult.Attempted {
+        val scope = session.scope()
+        val command = queued.command
+        var removed = false
+        val result = submitPortionCorrection(session, command) { receipt ->
+            check(
+                receipt.grams == command.grams && receipt.revision > 0 &&
+                    receipt.revision - 1 == command.expectedRevision,
+            )
+            try {
+                cache.removePortionCorrection(scope, queued)
+                removed = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Retry with the same operation key if the acknowledged command is still queued.
+            }
+        }
+        // The old command must no longer be able to apply before replacing it with a new key.
+        val conflict = if (result is PortionCorrectionResult.RevisionConflict &&
+            result.current.revision > command.expectedRevision
+        ) {
+            PendingPortionConflict(scope, queued, result.current)
+        } else {
+            null
+        }
+        return PendingPortionCorrectionResult.Attempted(command, result, removed, conflict)
     }
 
     private suspend fun submitPortionCorrection(
