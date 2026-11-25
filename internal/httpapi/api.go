@@ -52,6 +52,8 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("GET /v1/receipts/{id}", api.withSession(api.getReceipt))
 	mux.HandleFunc("POST /v1/inventory/lots", api.withSession(api.receiveStockLot))
 	mux.HandleFunc("GET /v1/inventory/lots/{id}", api.withSession(api.getStockLot))
+	mux.HandleFunc("POST /v1/inventory/lots/{id}/adjustments", api.withSession(api.adjustStockLot))
+	mux.HandleFunc("GET /v1/inventory/current", api.withSession(api.getCurrentInventory))
 	mux.HandleFunc("POST "+stockCountsPath, api.withSession(api.createStockCount))
 	mux.HandleFunc("GET "+stockCountsPath, api.withSession(api.getLatestStockCount))
 	mux.HandleFunc("GET "+stockCountsPath+"/{id}", api.withSession(api.getStockCount))
