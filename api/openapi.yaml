@@ -212,6 +212,7 @@ paths:
       description: |
         Создаёт приём пищи с версией 1. Повтор принятой команды возвращает
         исходный ответ 201 с тем же `Location`. Для примера подойдёт ключ `demo-meal-1`.
+        При переданном `composition_version_id` белок берётся из выбранной версии состава.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -226,6 +227,8 @@ paths:
                 value: {name: Тестовый попкорн, date: '2026-11-24', grams: 56, protein_mg_per_100g: 12500}
               unknownProtein:
                 value: {name: Тестовый чай, date: '2026-11-24', grams: 200}
+              fromComposition:
+                value: {name: Тестовый йогурт, date: '2026-11-24', grams: 150, composition_version_id: '9d625080-e84a-4d42-9233-39e75da43b90'}
       responses:
         '201':
           description: Созданный приём пищи или сохранённый результат той же команды.
@@ -248,6 +251,8 @@ paths:
           $ref: '#/components/responses/InvalidCreateMeal'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/CompositionVersionNotFound'
         '409':
           $ref: '#/components/responses/OperationKeyReused'
         '500':
@@ -506,6 +511,8 @@ components:
               value: {code: invalid_request, field: body}
             invalidProtein:
               value: {code: invalid_request, field: protein_mg_per_100g}
+            invalidCompositionVersion:
+              value: {code: invalid_request, field: composition_version_id}
     InvalidCorrection:
       description: Некорректный ключ команды, тело запроса, масса или версия.
       content:
@@ -562,6 +569,17 @@ components:
             properties:
               code: {type: string, const: meal_not_found}
           example: {code: meal_not_found}
+    CompositionVersionNotFound:
+      description: Версия состава недоступна аккаунту.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: composition_version_not_found}
+          example: {code: composition_version_not_found}
     OperationKeyReused:
       description: Этот ключ уже использован для другой команды аккаунта.
       content:
@@ -708,6 +726,16 @@ components:
           $ref: '#/components/schemas/PortionGrams'
         protein_mg_per_100g:
           $ref: '#/components/schemas/ProteinPer100Grams'
+        composition_version_id:
+          type: [string, 'null']
+          format: uuid
+          pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          description: |
+            Версия состава из аккаунта владельца. При указанной версии поле
+            `protein_mg_per_100g` может отсутствовать или иметь значение `null`.
+            Белок берётся из точечного значения в граммах или миллиграммах на 100 г
+            и округляется до целого миллиграмма на 100 г. Если подходящего значения нет,
+            порция сохраняется с неизвестным белком.
     CorrectMealPortion:
       type: object
       required: [grams, revision]
@@ -744,6 +772,10 @@ components:
           description: Белок порции в миллиграммах. `null` означает неизвестный состав.
         revision:
           $ref: '#/components/schemas/Revision'
+        composition_version_id:
+          allOf:
+            - $ref: '#/components/schemas/MealId'
+          description: Версия состава, использованная при записи. При исправлении массы сохраняется.
     NutritionDay:
       type: object
       required: [date, meal_count, meals_with_protein, known_protein_mg]
@@ -773,7 +805,7 @@ components:
         code: {type: string, const: invalid_request}
         field:
           type: string
-          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, revision, scopes]
+          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, composition_version_id, revision, scopes]
     OperationKeyReusedError:
       type: object
       required: [code]
