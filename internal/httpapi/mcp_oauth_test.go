@@ -15,13 +15,14 @@ import (
 )
 
 type oauthMCPVerifierStub struct {
-	calls []string
+	calls     []string
+	principal mcpauth.Principal
 }
 
 func (v *oauthMCPVerifierStub) Verify(_ context.Context, token string) (mcpauth.Principal, error) {
 	v.calls = append(v.calls, token)
 	if token == "synthetic-verified" {
-		return mcpauth.Principal{}, nil
+		return v.principal, nil
 	}
 	return mcpauth.Principal{}, errors.New("private verifier diagnostics")
 }
@@ -29,9 +30,10 @@ func (v *oauthMCPVerifierStub) Verify(_ context.Context, token string) (mcpauth.
 func TestOAuthMCPMetadataAndChallenge(t *testing.T) {
 	const origin = "https://mcp.example.test"
 	const issuer = "https://auth.example.test/realms/pilot"
-	const challenge = `Bearer resource_metadata="https://mcp.example.test/.well-known/oauth-protected-resource/mcp", scope="meals:read"`
+	const metadataChallenge = `Bearer resource_metadata="https://mcp.example.test/.well-known/oauth-protected-resource/mcp"`
+	const challenge = metadataChallenge + `, scope="meals:read"`
 	verifier := &oauthMCPVerifierStub{}
-	handler, err := NewOAuthMCPHandler(origin+"/mcp", issuer, verifier)
+	handler, err := NewOAuthMCPHandler(origin+"/mcp", issuer, verifier, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +97,7 @@ func TestOAuthMCPMetadataAndChallenge(t *testing.T) {
 func TestOAuthMCPBoundary(t *testing.T) {
 	const origin = "https://mcp.example.test"
 	verifier := &oauthMCPVerifierStub{}
-	handler, err := NewOAuthMCPHandler(origin+"/mcp", "https://auth.example.test", verifier)
+	handler, err := NewOAuthMCPHandler(origin+"/mcp", "https://auth.example.test", verifier, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,5 +134,94 @@ func TestOAuthMCPBoundary(t *testing.T) {
 				t.Fatalf("status = %d, want %d", response.Code, tt.status)
 			}
 		})
+	}
+}
+
+type oauthGrantResolverFunc func(context.Context, string, mcpauth.Principal) (mcpauth.Grant, error)
+
+func (resolve oauthGrantResolverFunc) Resolve(ctx context.Context, resource string, principal mcpauth.Principal) (mcpauth.Grant, error) {
+	return resolve(ctx, resource, principal)
+}
+
+func TestOAuthMCPResolvesGrantForEachRequest(t *testing.T) {
+	const origin = "https://mcp.example.test"
+	const resource = origin + "/mcp"
+	const issuer = "https://auth.example.test/realms/pilot"
+	const metadataChallenge = `Bearer resource_metadata="https://mcp.example.test/.well-known/oauth-protected-resource/mcp"`
+	const challenge = metadataChallenge + `, scope="meals:read"`
+	principal := mcpauth.Principal{
+		Issuer: issuer, Subject: "synthetic-owner", ClientID: "synthetic-client",
+		Scopes: []string{mcpauth.ScopeRead},
+	}
+	verifier := &oauthMCPVerifierStub{principal: principal}
+	var grantErr error
+	var resolves int
+	resolver := oauthGrantResolverFunc(func(_ context.Context, gotResource string, gotPrincipal mcpauth.Principal) (mcpauth.Grant, error) {
+		resolves++
+		if gotResource != resource || !reflect.DeepEqual(gotPrincipal, principal) {
+			t.Fatalf("resolved resource %q and principal %+v", gotResource, gotPrincipal)
+		}
+		return mcpauth.Grant{AccountID: "private-account-id", Scopes: []string{mcpauth.ScopeRead}}, grantErr
+	})
+	handler, err := NewOAuthMCPHandler(resource, issuer, verifier, resolver)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	send := func(host, token, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, resource, strings.NewReader(body))
+		request.Host = host
+		local := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4140}
+		request = request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, local))
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("Origin", origin)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if !strings.Contains(response.Header().Get("Cache-Control"), "no-store") ||
+			strings.Contains(response.Body.String(), "private-") {
+			t.Fatalf("unexpected cache header or private details: %q %q",
+				response.Header().Get("Cache-Control"), response.Body.String())
+		}
+		return response
+	}
+
+	if response := send("mcp.example.test", "synthetic-invalid", initializeMCP); response.Code != http.StatusUnauthorized || resolves != 0 {
+		t.Fatalf("invalid token status %d, resolves %d", response.Code, resolves)
+	}
+	if response := send("mcp.example.test", "synthetic-verified", initializeMCP); response.Code != http.StatusOK ||
+		!strings.Contains(response.Body.String(), `"protocolVersion"`) || resolves != 1 {
+		t.Fatalf("initialization status %d, body %q, resolves %d", response.Code, response.Body.String(), resolves)
+	}
+
+	const listTools = `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
+	response := send("127.0.0.1:4140", "synthetic-verified", listTools)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"tools":[]`) || resolves != 2 {
+		t.Fatalf("tools status %d, body %q, resolves %d", response.Code, response.Body.String(), resolves)
+	}
+
+	for _, tt := range []struct {
+		name, code, challenge string
+		err                   error
+		status                int
+	}{
+		{"revoked after initialization", "invalid_token", challenge + `, error="invalid_token"`, mcpauth.ErrGrantRevoked, http.StatusUnauthorized},
+		{"missing or unrelated grant", "access_denied", "", mcpauth.ErrGrantDenied, http.StatusForbidden},
+		{"empty scope intersection", "insufficient_scope", metadataChallenge + `, error="insufficient_scope"`, mcpauth.ErrInsufficientGrantScope, http.StatusForbidden},
+		{"storage unavailable", "storage_unavailable", "", errors.New("private-database-diagnostics"), http.StatusServiceUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			grantErr = tt.err
+			response := send("mcp.example.test", "synthetic-verified", listTools)
+			if response.Code != tt.status || response.Header().Get("WWW-Authenticate") != tt.challenge ||
+				response.Body.String() != `{"code":"`+tt.code+"\"}\n" {
+				t.Fatalf("status %d, challenge %q, body %q", response.Code,
+					response.Header().Get("WWW-Authenticate"), response.Body.String())
+			}
+		})
+	}
+	if resolves != 6 {
+		t.Fatalf("resolved %d requests, want 6", resolves)
 	}
 }

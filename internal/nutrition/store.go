@@ -23,6 +23,9 @@ var accountsSchema string
 //go:embed schema_sync.sql
 var syncSchema string
 
+//go:embed schema_mcp_grants.sql
+var mcpGrantsSchema string
+
 var (
 	ErrNotFound       = errors.New("meal not found")
 	ErrOperationReuse = errors.New("operation ID was already used for another command")
@@ -79,7 +82,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := tx.QueryRow(ctx, `SELECT COALESCE(max(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
 			return err
 		}
-		migrations := [...]string{initialSchema, accountsSchema, syncSchema}
+		migrations := [...]string{initialSchema, accountsSchema, syncSchema, mcpGrantsSchema}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
 		}
