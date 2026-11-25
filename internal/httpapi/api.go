@@ -43,6 +43,8 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("DELETE /v1/meals/{id}", api.withSession(api.deleteMeal))
 	mux.HandleFunc("PATCH /v1/meals/{id}/portion", api.withSession(api.correctPortion))
 	mux.HandleFunc("GET /v1/meals/{id}/revisions", api.withSession(api.getHistory))
+	mux.HandleFunc("POST /v1/receipts", api.withSession(api.createReceipt))
+	mux.HandleFunc("GET /v1/receipts/{id}", api.withSession(api.getReceipt))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
@@ -53,9 +55,10 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 }
 
 type apiError struct {
-	Code    string          `json:"code"`
-	Field   string          `json:"field,omitempty"`
-	Current *nutrition.Meal `json:"current,omitempty"`
+	Code      string          `json:"code"`
+	Field     string          `json:"field,omitempty"`
+	Current   *nutrition.Meal `json:"current,omitempty"`
+	ReceiptID string          `json:"receipt_id,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -74,15 +77,23 @@ func writeError(w http.ResponseWriter, err error) {
 
 func apiErrorResponse(err error) (int, apiError) {
 	var conflict nutrition.VersionConflict
+	var receiptConflict nutrition.ReceiptConflict
+	var invalidReceipt nutrition.InvalidReceipt
 	switch {
 	case errors.Is(err, accounts.ErrUnauthorized):
 		return http.StatusUnauthorized, apiError{Code: "unauthorized"}
 	case errors.As(err, &conflict):
 		return http.StatusConflict, apiError{Code: "revision_conflict", Current: &conflict.Current}
+	case errors.As(err, &receiptConflict):
+		return http.StatusConflict, apiError{Code: "receipt_payload_conflict", ReceiptID: receiptConflict.ReceiptID}
+	case errors.As(err, &invalidReceipt):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: invalidReceipt.Field}
 	case errors.Is(err, nutrition.ErrOperationReuse):
 		return http.StatusConflict, apiError{Code: "operation_id_reused"}
 	case errors.Is(err, nutrition.ErrNotFound):
 		return http.StatusNotFound, apiError{Code: "meal_not_found"}
+	case errors.Is(err, nutrition.ErrReceiptNotFound):
+		return http.StatusNotFound, apiError{Code: "receipt_not_found"}
 	case errors.Is(err, nutrition.ErrProductCompositionNotFound):
 		return http.StatusNotFound, apiError{Code: "composition_version_not_found"}
 	case errors.Is(err, nutrition.ErrMealProteinConflict):
