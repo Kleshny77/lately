@@ -489,6 +489,109 @@ paths:
                 $ref: '#/components/schemas/StockLotNotFoundError'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/inventory/counts:
+    post:
+      operationId: createStockCount
+      summary: Записать фактический подсчёт
+      description: |
+        Сохраняет наблюдение для подписи, единицы и времени фактического подсчёта.
+        Для сопоставления подписи регистр и пробельные различия игнорируются.
+        Новое наблюдение возвращает 201. Повтор с тем же количеством возвращает первую запись и 200.
+        Подсчёт хранится отдельно от партий и расходов.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateStockCount'
+            example:
+              name: Яйца
+              quantity_milli: 3000
+              quantity_unit: piece
+              counted_at: '2026-11-24T18:30:00+03:00'
+      responses:
+        '200':
+          $ref: '#/components/responses/RecordedStockCount'
+        '201':
+          $ref: '#/components/responses/RecordedStockCount'
+        '400':
+          description: Некорректные данные подсчёта или будущее время.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: counted_at}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Для этого момента уже сохранено другое количество.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: stock_count_conflict}
+        '500':
+          $ref: '#/components/responses/StorageError'
+    get:
+      operationId: getLatestStockCount
+      summary: Прочитать последний подсчёт
+      description: Выбирает самый свежий подсчёт по времени наблюдения для одной подписи и единицы.
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/StockCountName'
+        - name: quantity_unit
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/StockQuantityUnit'
+      responses:
+        '200':
+          description: Последний подсчёт группы по фактическому времени.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockCount'
+        '400':
+          description: Некорректная строка запроса, подпись или единица.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/StockCountNotFound'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/inventory/counts/{id}:
+    get:
+      operationId: getStockCount
+      summary: Прочитать конкретный подсчёт
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Сохранённый подсчёт, в том числе исторический.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockCount'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/StockCountNotFound'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals:
     post:
       operationId: createMeal
@@ -868,6 +971,28 @@ components:
         minLength: 1
         maxLength: 100
   responses:
+    RecordedStockCount:
+      description: Сохранённый подсчёт.
+      headers:
+        Location:
+          description: Относительный путь для чтения этого подсчёта.
+          schema:
+            type: string
+          example: /v1/inventory/counts/0e4694f6-7d0a-40f1-95d5-998c720d631d
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/StockCount'
+    StockCountNotFound:
+      description: Подсчёт отсутствует или недоступен аккаунту.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: stock_count_not_found}
     InvalidSyncRequest:
       description: Некорректные параметры запроса или ключ команды.
       content:
@@ -1305,6 +1430,40 @@ components:
           maxItems: 100
           items:
             $ref: '#/components/schemas/SavedReceiptItem'
+    StockCountName:
+      type: string
+      minLength: 1
+      pattern: '^[^\u0000]+$'
+      description: Подпись длиной от 1 до 160 символов после удаления пробелов по краям.
+    StockCountFields:
+      type: object
+      required: [name, quantity_milli, quantity_unit, counted_at]
+      properties:
+        name:
+          $ref: '#/components/schemas/StockCountName'
+        quantity_milli:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9223372036854775807
+          description: Количество в тысячных долях единицы. Ноль означает, что при подсчёте ничего не осталось.
+        quantity_unit:
+          $ref: '#/components/schemas/StockQuantityUnit'
+        counted_at:
+          type: string
+          format: date-time
+          description: Время фактического подсчёта с часовым поясом. Сервер хранит его в UTC с точностью до микросекунд.
+    CreateStockCount:
+      $ref: '#/components/schemas/StockCountFields'
+      unevaluatedProperties: false
+    StockCount:
+      allOf:
+        - $ref: '#/components/schemas/StockCountFields'
+        - type: object
+          required: [id]
+          properties:
+            id: {type: string, format: uuid}
+      unevaluatedProperties: false
     ReceiveStockLot:
       type: object
       required: [receipt_id, item_position]
@@ -1474,6 +1633,7 @@ components:
           enum:
             - Idempotency-Key
             - body
+            - query
             - name
             - date
             - grams
@@ -1487,6 +1647,7 @@ components:
             - items
             - quantity_milli
             - quantity_unit
+            - counted_at
             - line_total_kopecks
             - identity
             - receipt_id

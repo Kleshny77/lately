@@ -52,6 +52,9 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("GET /v1/receipts/{id}", api.withSession(api.getReceipt))
 	mux.HandleFunc("POST /v1/inventory/lots", api.withSession(api.receiveStockLot))
 	mux.HandleFunc("GET /v1/inventory/lots/{id}", api.withSession(api.getStockLot))
+	mux.HandleFunc("POST "+stockCountsPath, api.withSession(api.createStockCount))
+	mux.HandleFunc("GET "+stockCountsPath, api.withSession(api.getLatestStockCount))
+	mux.HandleFunc("GET "+stockCountsPath+"/{id}", api.withSession(api.getStockCount))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
@@ -110,6 +113,10 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "receipt_in_future"}
 	case errors.Is(err, nutrition.ErrStockLotNotFound):
 		return http.StatusNotFound, apiError{Code: "stock_lot_not_found"}
+	case errors.Is(err, nutrition.ErrStockCountNotFound):
+		return http.StatusNotFound, apiError{Code: "stock_count_not_found"}
+	case errors.Is(err, nutrition.ErrStockCountConflict):
+		return http.StatusConflict, apiError{Code: "stock_count_conflict"}
 	case errors.Is(err, nutrition.ErrStockUnitMismatch):
 		return http.StatusConflict, apiError{Code: "stock_unit_mismatch"}
 	case errors.Is(err, nutrition.ErrInsufficientStock):
