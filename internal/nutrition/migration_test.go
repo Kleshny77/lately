@@ -145,8 +145,8 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		}
 	}
 	err = pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version)
-	if err != nil || version != 6 {
-		t.Fatalf("migration did not reach v6: version=%d error=%v", version, err)
+	if err != nil || version != 7 {
+		t.Fatalf("migration did not reach v7: version=%d error=%v", version, err)
 	}
 	var grantCount int
 	err = pool.QueryRow(ctx, `SELECT count(*) FROM mcp_grants`).Scan(&grantCount)
