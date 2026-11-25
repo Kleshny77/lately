@@ -9,6 +9,10 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.encodedPath
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
 import java.nio.file.Files
@@ -118,6 +122,246 @@ class HistoryClientTest {
                     HistoryState(true, listOf(mealAfterCorrection), HistoryStatus.READY, listOf(correction)),
                     client.signIn(origin, "fixture"),
                 )
+            }
+        }
+    }
+
+    @Test
+    fun replaysTheOldestDraftAfterReopenAndRemovesItOnlyWhenAcknowledged() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            val anotherScope = CacheScope(origin, "other-account")
+            assertTrue(cache.enqueuePortionCorrection(anotherScope, correction.copy(grams = 12)))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val second = correction.copy(idempotencyKey = "a-second", grams = 16)
+            val requests = mutableListOf<Pair<String, String>>()
+            val newer = mealAfterCorrection.copy(grams = 20, proteinMg = 2520, revision = 3)
+
+            withHttp(MockEngine { request ->
+                assertEquals(correctionPath, request.url.encodedPath)
+                assertEquals(HttpMethod.Patch, request.method)
+                val key = assertNotNull(request.headers["Idempotency-Key"])
+                requests += key to (request.body as TextContent).text
+                throw IOException("correction response lost")
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(correction))
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(second))
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(correction, PortionCorrectionResult.Unconfirmed, false),
+                    client.sendNextPendingPortionCorrection(),
+                )
+            }
+
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        assertEquals(HttpMethod.Patch, request.method)
+                        assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                        val key = assertNotNull(request.headers["Idempotency-Key"])
+                        requests += key to (request.body as TextContent).text
+                        respond(historyJson.encodeToString(mealAfterCorrection))
+                    }
+                    "/v1/sync/changes" -> {
+                        assertEquals("25", request.url.parameters["after"])
+                        val page = ChangePage(
+                            "27",
+                            listOf(
+                                Change("26", "upsert", correction.mealId, mealAfterCorrection),
+                                Change("27", "upsert", correction.mealId, newer),
+                            ),
+                            false,
+                        )
+                        respond(historyJson.encodeToString(page))
+                    }
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(
+                    HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction, second)),
+                    reopened.cached(),
+                )
+                val synchronized = HistoryState(true, listOf(newer), HistoryStatus.READY, listOf(second))
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(
+                        correction, PortionCorrectionResult.Accepted(mealAfterCorrection, synchronized), true,
+                    ),
+                    reopened.sendNextPendingPortionCorrection(),
+                )
+                assertEquals(synchronized.copy(status = HistoryStatus.CACHED), reopened.cached())
+            }
+            assertEquals(List(2) { correction.idempotencyKey to """{"grams":28,"revision":1}""" }, requests)
+            assertEquals("27", cache.cursor(scope))
+            assertEquals(listOf(correction.copy(grams = 12)), cache.history(anotherScope).pendingPortionCorrections)
+        }
+    }
+
+    @Test
+    fun sendsNothingWithoutAnActiveDraftAndRetainsAnUnacceptedDraft() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            assertTrue(cache.enqueuePortionCorrection(CacheScope("https://example.org", accountID), correction))
+            var patchCount = 0
+            withHttp(MockEngine { request ->
+                assertEquals(correctionPath, request.url.encodedPath)
+                assertEquals(HttpMethod.Patch, request.method)
+                when (++patchCount) {
+                    1 -> respond(
+                        """{"code":"revision_conflict","current":${historyJson.encodeToString(mealAfterCorrection)}}""",
+                        HttpStatusCode.Conflict,
+                    )
+                    2 -> respond("", HttpStatusCode.Unauthorized)
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PendingPortionCorrectionResult.AuthRequired, client.sendNextPendingPortionCorrection())
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                assertEquals(PendingPortionCorrectionResult.NoPending, client.sendNextPendingPortionCorrection())
+                assertEquals(0, patchCount)
+
+                assertTrue(cache.enqueuePortionCorrection(scope, correction))
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(
+                        correction, PortionCorrectionResult.RevisionConflict(mealAfterCorrection), false,
+                    ),
+                    client.sendNextPendingPortionCorrection(),
+                )
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(
+                        correction, PortionCorrectionResult.Rejected(PortionCorrectionRejection.AUTH_REQUIRED), false,
+                    ),
+                    client.sendNextPendingPortionCorrection(),
+                )
+                assertEquals(2, patchCount)
+                assertEquals(listOf(correction), client.cached().pendingPortionCorrections)
+            }
+        }
+    }
+
+    @Test
+    fun keepsTheQueuedDraftWhenASuccessResponseDoesNotMatchTheCommand() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val wrongReceipts = listOf(
+                mealAfterCorrection.copy(grams = 16),
+                mealAfterCorrection.copy(revision = 1),
+            )
+            var next = 0
+            withHttp(MockEngine { request ->
+                assertEquals(correctionPath, request.url.encodedPath)
+                assertEquals(HttpMethod.Patch, request.method)
+                respond(historyJson.encodeToString(wrongReceipts[next++]))
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(correction))
+                repeat(wrongReceipts.size) {
+                    assertEquals(
+                        PendingPortionCorrectionResult.Attempted(correction, PortionCorrectionResult.Unconfirmed, false),
+                        client.sendNextPendingPortionCorrection(),
+                    )
+                    assertEquals(listOf(correction), client.cached().pendingPortionCorrections)
+                }
+            }
+            assertEquals(wrongReceipts.size, next)
+        }
+    }
+
+    @Test
+    fun retainsTheDraftWhenCancelledBeforeReceivingAReceipt() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val sending = CompletableDeferred<Unit>()
+            withHttp(MockEngine { request ->
+                assertEquals(correctionPath, request.url.encodedPath)
+                sending.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(correction))
+                val job = launch { client.sendNextPendingPortionCorrection() }
+                sending.await()
+                job.cancelAndJoin()
+                assertEquals(listOf(correction), client.cached().pendingPortionCorrections)
+            }
+        }
+    }
+
+    @Test
+    fun reportsAReceiptEvenWhenRemovingTheDraftAndRefreshingHistoryFail() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            BundledSQLiteDriver().open(path).use { db ->
+                db.prepare(
+                    """
+                    CREATE TRIGGER block_draft_delete BEFORE DELETE ON pending_portion_correction
+                    BEGIN SELECT RAISE(ABORT, 'test: cannot remove draft'); END
+                    """.trimIndent(),
+                ).use { it.step() }
+            }
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> respond(historyJson.encodeToString(mealAfterCorrection))
+                    "/v1/sync/changes" -> throw IOException("history unavailable")
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val stale = HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.OFFLINE, listOf(correction))
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(
+                        correction, PortionCorrectionResult.Accepted(mealAfterCorrection, stale), false,
+                    ),
+                    client.sendNextPendingPortionCorrection(),
+                )
+                assertEquals(listOf(correction), client.cached().pendingPortionCorrections)
+                assertEquals("25", cache.cursor(scope))
+            }
+        }
+    }
+
+    @Test
+    fun successfulReceiptDoesNotDeleteAReplacedDraft() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val replacement = correction.copy(grams = 32, expectedRevision = 2)
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        cache.removePortionCorrection(scope, checkNotNull(cache.nextPortionCorrection(scope)))
+                        assertTrue(cache.enqueuePortionCorrection(scope, replacement))
+                        respond(historyJson.encodeToString(mealAfterCorrection))
+                    }
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("26", listOf(mealAfterCorrection))))
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val synchronized = HistoryState(true, listOf(mealAfterCorrection), HistoryStatus.READY, listOf(replacement))
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(
+                        correction, PortionCorrectionResult.Accepted(mealAfterCorrection, synchronized), true,
+                    ),
+                    client.sendNextPendingPortionCorrection(),
+                )
+                assertEquals(listOf(replacement), client.cached().pendingPortionCorrections)
             }
         }
     }
