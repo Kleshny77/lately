@@ -25,6 +25,30 @@ data class HistoryState(
     val status: HistoryStatus,
 )
 
+data class PortionCorrectionCommand(
+    val mealId: String,
+    val grams: Int,
+    val expectedRevision: Long,
+    val idempotencyKey: String,
+)
+
+sealed class PortionCorrectionResult {
+    // A replay can return an earlier receipt than the version in the synchronized history.
+    data class Accepted(val receipt: MealEntry, val history: HistoryState) : PortionCorrectionResult()
+    data class RevisionConflict(val current: MealEntry) : PortionCorrectionResult()
+    data class Rejected(val reason: PortionCorrectionRejection) : PortionCorrectionResult()
+
+    // Reuse the same command and key when the server might already have applied it.
+    data object Unconfirmed : PortionCorrectionResult()
+}
+
+enum class PortionCorrectionRejection {
+    INVALID_REQUEST,
+    AUTH_REQUIRED,
+    MEAL_NOT_FOUND,
+    OPERATION_KEY_REUSED,
+}
+
 @Serializable
 data class MealEntry(
     val id: String,
