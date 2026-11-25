@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 
 	"lately/internal/mcpauth"
+	"lately/internal/nutrition"
 )
 
 const MCPOAuthMetadataPath = "/.well-known/oauth-protected-resource/mcp"
@@ -20,6 +22,8 @@ type OAuthMCPGrantResolver interface {
 	Resolve(context.Context, string, mcpauth.Principal) (mcpauth.Grant, error)
 }
 
+type mcpOAuthAccountKey struct{}
+
 type protectedResourceMetadata struct {
 	Resource             string   `json:"resource"`
 	AuthorizationServers []string `json:"authorization_servers"`
@@ -27,7 +31,7 @@ type protectedResourceMetadata struct {
 }
 
 // NewOAuthMCPHandler exposes discovery and checks the current grant on every MCP request.
-func NewOAuthMCPHandler(resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver) (http.Handler, error) {
+func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver) (http.Handler, error) {
 	endpoint, err := mcpauth.ParseResourceURL(resource)
 	if err != nil {
 		return nil, err
@@ -44,7 +48,11 @@ func NewOAuthMCPHandler(resource, issuer string, verifier OAuthMCPTokenVerifier,
 		ScopesSupported:      []string{mcpauth.ScopeRead, mcpauth.ScopeWrite},
 	}
 
-	transport := streamableMealMCP(newMealMCPServer())
+	emptyTransport := streamableMealMCP(newMealMCPServer())
+	readTransport := newMealReadMCPTransport(store, func(ctx context.Context) string {
+		account, _ := ctx.Value(mcpOAuthAccountKey{}).(string)
+		return account
+	})
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+MCPOAuthMetadataPath, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, metadata)
@@ -69,9 +77,14 @@ func NewOAuthMCPHandler(resource, issuer string, verifier OAuthMCPTokenVerifier,
 			writeJSON(w, http.StatusForbidden, apiError{Code: "access_denied"})
 			return
 		}
-		_, err = grants.Resolve(r.Context(), resource, principal)
+		grant, err := grants.Resolve(r.Context(), resource, principal)
 		switch {
 		case err == nil:
+			transport := emptyTransport
+			if slices.Contains(grant.Scopes, mcpauth.ScopeRead) {
+				transport = readTransport
+				r = r.WithContext(context.WithValue(r.Context(), mcpOAuthAccountKey{}, grant.AccountID))
+			}
 			// The public Host has passed our check. Present the real listener
 			// address to the SDK, which rejects public Hosts on loopback.
 			if local := mcpLoopbackListener(r); local != nil && r.Host != local.String() {

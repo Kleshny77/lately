@@ -33,7 +33,7 @@ func TestOAuthMCPMetadataAndChallenge(t *testing.T) {
 	const metadataChallenge = `Bearer resource_metadata="https://mcp.example.test/.well-known/oauth-protected-resource/mcp"`
 	const challenge = metadataChallenge + `, scope="meals:read"`
 	verifier := &oauthMCPVerifierStub{}
-	handler, err := NewOAuthMCPHandler(origin+"/mcp", issuer, verifier, nil)
+	handler, err := NewOAuthMCPHandler(nil, origin+"/mcp", issuer, verifier, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestOAuthMCPMetadataAndChallenge(t *testing.T) {
 func TestOAuthMCPBoundary(t *testing.T) {
 	const origin = "https://mcp.example.test"
 	verifier := &oauthMCPVerifierStub{}
-	handler, err := NewOAuthMCPHandler(origin+"/mcp", "https://auth.example.test", verifier, nil)
+	handler, err := NewOAuthMCPHandler(nil, origin+"/mcp", "https://auth.example.test", verifier, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestOAuthMCPResolvesGrantForEachRequest(t *testing.T) {
 		}
 		return mcpauth.Grant{AccountID: "private-account-id", Scopes: []string{mcpauth.ScopeRead}}, grantErr
 	})
-	handler, err := NewOAuthMCPHandler(resource, issuer, verifier, resolver)
+	handler, err := NewOAuthMCPHandler(nil, resource, issuer, verifier, resolver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestOAuthMCPResolvesGrantForEachRequest(t *testing.T) {
 
 	const listTools = `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
 	response := send("127.0.0.1:4140", "synthetic-verified", listTools)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"tools":[]`) || resolves != 2 {
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"name":"get_meal"`) || resolves != 2 {
 		t.Fatalf("tools status %d, body %q, resolves %d", response.Code, response.Body.String(), resolves)
 	}
 
