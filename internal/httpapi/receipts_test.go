@@ -47,9 +47,9 @@ func TestReceiptLifecycle(t *testing.T) {
 		original.FiscalIdentity.FN != "0000000000001234" || original.StoreName != "Тестовый магазин" || len(original.Items) != 2 {
 		t.Fatalf("unexpected receipt: %+v", original)
 	}
-	wantItems := []nutrition.ReceiptItem{
-		{Name: "Тестовый йогурт", QuantityMilli: 2000, QuantityUnit: "piece", LineTotalKopecks: new(int64(8699))},
-		{Name: "Тестовый образец", QuantityMilli: 1500, QuantityUnit: "g", LineTotalKopecks: new(int64(0))},
+	wantItems := []nutrition.SavedReceiptItem{
+		{ReceiptItem: nutrition.ReceiptItem{Name: "Тестовый йогурт", QuantityMilli: 2000, QuantityUnit: "piece", LineTotalKopecks: new(int64(8699))}},
+		{ReceiptItem: nutrition.ReceiptItem{Name: "Тестовый образец", QuantityMilli: 1500, QuantityUnit: "g", LineTotalKopecks: new(int64(0))}},
 	}
 	if !reflect.DeepEqual(original.Items, wantItems) {
 		t.Fatalf("unexpected receipt items: %+v", original.Items)

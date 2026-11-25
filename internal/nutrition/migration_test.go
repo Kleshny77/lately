@@ -53,6 +53,60 @@ func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	return pool
 }
 
+func TestUpgradeReceiptAndProductIdentity(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPool(t, ctx)
+	for _, schema := range []string{
+		initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema,
+		productNutrientRangeSchema, productCompositionSchema, mealCompositionSchema, receiptSchema,
+		`CREATE TABLE schema_migrations (version integer PRIMARY KEY);
+		 INSERT INTO schema_migrations (version) SELECT generate_series(1, 9)`,
+	} {
+		if _, err := pool.Exec(ctx, schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const account = "existing-owner"
+	store := NewStore(pool)
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	var productID, receiptID string
+	if err := pool.QueryRow(ctx, `INSERT INTO food_products (account_id, name)
+		VALUES ($1, 'Тестовый товар') RETURNING id::text`, account).Scan(&productID); err != nil {
+		t.Fatal(err)
+	}
+	purchasedAt := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	if err := pool.QueryRow(ctx, `INSERT INTO food_receipts (account_id, fn, fd, fp, purchased_at, store_name)
+		VALUES ($1, '1', '2', '3', $2, '') RETURNING id::text`, account, purchasedAt).Scan(&receiptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO food_receipt_items (account_id, receipt_id, position, name, quantity_milli, quantity_unit)
+		VALUES ($1, $2, 1, 'Тестовый товар', 1000, 'piece')`, account, receiptID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	product, err := store.Product(ctx, account, productID)
+	if err != nil || product.Name != "Тестовый товар" || product.Identity != nil {
+		t.Fatalf("unexpected old product: %+v, %v", product, err)
+	}
+	receipt, err := store.Receipt(ctx, account, receiptID)
+	if err != nil || len(receipt.Items) != 1 || receipt.Items[0].Name != product.Name || receipt.Items[0].Identity != nil || receipt.Items[0].ProductID != nil {
+		t.Fatalf("unexpected old receipt: %+v, %v", receipt, err)
+	}
+	input := CreateReceipt{
+		FiscalIdentity: FiscalReceiptIdentity{FN: "1", FD: "2", FP: "3"},
+		PurchasedAt:    purchasedAt,
+		Items:          []ReceiptItem{{Name: "Тестовый товар", QuantityMilli: 1000, QuantityUnit: "piece"}},
+	}
+	replayed, created, err := store.CreateReceipt(ctx, account, input)
+	if err != nil || created || !reflect.DeepEqual(replayed, receipt) {
+		t.Fatalf("unexpected old receipt replay: %+v, created=%t, %v", replayed, created, err)
+	}
+}
+
 func TestUpgradeFromInitialSchema(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -142,8 +196,8 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		}
 	}
 	err = pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version)
-	if err != nil || version != 9 {
-		t.Fatalf("migration version = %d, want 9 (error: %v)", version, err)
+	if err != nil || version != 10 {
+		t.Fatalf("migration version = %d, want 10 (error: %v)", version, err)
 	}
 	var grantCount int
 	err = pool.QueryRow(ctx, `SELECT count(*) FROM mcp_grants`).Scan(&grantCount)
