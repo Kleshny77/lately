@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -75,21 +74,19 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 	protein := 12500
 	input := CreateMeal{Name: "Test meal", Date: "2026-11-24", Grams: 56, ProteinMgPer100g: &protein}
 	// Seed the schema the old binary actually used, including its saved command.
-	original, err := readMeal(pool.QueryRow(ctx, `INSERT INTO meals (account_id, name, event_date, grams, protein_mg_per_100g)
-		VALUES ($1, $2, $3::text::date, $4, $5) RETURNING `+mealColumns,
-		account, input.Name, input.Date, input.Grams, input.ProteinMgPer100g))
+	original := Meal{Name: input.Name, Date: input.Date, Grams: input.Grams, ProteinMgPer100g: &protein, Revision: 1}
+	portionProtein := 7000
+	original.ProteinMg = &portionProtein
+	err := pool.QueryRow(ctx, `INSERT INTO meals (account_id, name, event_date, grams, protein_mg_per_100g)
+		VALUES ($1, $2, $3::text::date, $4, $5) RETURNING id::text, recorded_at`,
+		account, input.Name, input.Date, input.Grams, input.ProteinMgPer100g).Scan(&original.ID, &original.RecordedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := json.Marshal(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fingerprint := sha256.Sum256(append([]byte("create_meal\n"), body...))
-	representation, err := json.Marshal(original)
-	if err != nil {
-		t.Fatal(err)
-	}
+	original.RecordedAt = original.RecordedAt.UTC()
+	fingerprint := sha256.Sum256([]byte("create_meal\n" + `{"name":"Test meal","date":"2026-11-24","grams":56,"protein_mg_per_100g":12500}`))
+	representation := fmt.Sprintf(`{"id":%q,"name":"Test meal","date":"2026-11-24","recorded_at":%q,"grams":56,"protein_mg_per_100g":12500,"protein_mg":7000,"revision":1}`,
+		original.ID, original.RecordedAt.Format(time.RFC3339Nano))
 	if _, err := pool.Exec(ctx, `INSERT INTO meal_revisions (account_id, meal_id, revision, snapshot)
 		VALUES ($1, $2, 1, $3)`, account, original.ID, representation); err != nil {
 		t.Fatal(err)
@@ -145,8 +142,8 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		}
 	}
 	err = pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version)
-	if err != nil || version != 7 {
-		t.Fatalf("migration did not reach v7: version=%d error=%v", version, err)
+	if err != nil || version != 8 {
+		t.Fatalf("migration did not reach v8: version=%d error=%v", version, err)
 	}
 	var grantCount int
 	err = pool.QueryRow(ctx, `SELECT count(*) FROM mcp_grants`).Scan(&grantCount)

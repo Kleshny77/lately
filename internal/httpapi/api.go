@@ -29,7 +29,7 @@ type api struct {
 
 var (
 	operationPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
-	mealIDPattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	uuidPattern      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
 func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
@@ -83,6 +83,10 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "operation_id_reused"}
 	case errors.Is(err, nutrition.ErrNotFound):
 		return http.StatusNotFound, apiError{Code: "meal_not_found"}
+	case errors.Is(err, nutrition.ErrProductCompositionNotFound):
+		return http.StatusNotFound, apiError{Code: "composition_version_not_found"}
+	case errors.Is(err, nutrition.ErrMealProteinConflict):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "protein_mg_per_100g"}
 	case errors.Is(err, nutrition.ErrSnapshotRequired):
 		return http.StatusGone, apiError{Code: "snapshot_required"}
 	default:
@@ -145,6 +149,14 @@ func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) 
 	case input.ProteinMgPer100g != nil && (*input.ProteinMgPer100g < 0 || *input.ProteinMgPer100g > 100000):
 		invalid(w, "protein_mg_per_100g")
 		return
+	}
+	if input.CompositionVersionID != nil {
+		versionID, valid := normalizeUUID(*input.CompositionVersionID)
+		if !valid {
+			invalid(w, "composition_version_id")
+			return
+		}
+		input.CompositionVersionID = &versionID
 	}
 	meal, err := a.store.Create(r.Context(), account, operation, input)
 	if err != nil {
@@ -214,7 +226,7 @@ func (a api) deleteMeal(w http.ResponseWriter, r *http.Request, account string) 
 }
 
 func readMealID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id, valid := normalizeMealID(r.PathValue("id"))
+	id, valid := normalizeUUID(r.PathValue("id"))
 	if !valid {
 		writeError(w, nutrition.ErrNotFound)
 		return "", false
@@ -222,9 +234,9 @@ func readMealID(w http.ResponseWriter, r *http.Request) (string, bool) {
 	return id, true
 }
 
-func normalizeMealID(raw string) (string, bool) {
+func normalizeUUID(raw string) (string, bool) {
 	id := strings.ToLower(raw)
-	return id, mealIDPattern.MatchString(id)
+	return id, uuidPattern.MatchString(id)
 }
 
 func (a api) getMeal(w http.ResponseWriter, r *http.Request, account string) {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -35,9 +36,13 @@ var productNutrientRangeSchema string
 //go:embed schema_product_composition.sql
 var productCompositionSchema string
 
+//go:embed schema_meal_composition.sql
+var mealCompositionSchema string
+
 var (
-	ErrNotFound       = errors.New("meal not found")
-	ErrOperationReuse = errors.New("operation ID was already used for another command")
+	ErrNotFound            = errors.New("meal not found")
+	ErrOperationReuse      = errors.New("operation ID was already used for another command")
+	ErrMealProteinConflict = errors.New("composition version and manual protein cannot both be set")
 )
 
 type VersionConflict struct{ Current Meal }
@@ -45,21 +50,23 @@ type VersionConflict struct{ Current Meal }
 func (VersionConflict) Error() string { return "meal version has changed" }
 
 type Meal struct {
-	ID               string    `json:"id"`
-	Name             string    `json:"name"`
-	Date             string    `json:"date"`
-	RecordedAt       time.Time `json:"recorded_at"`
-	Grams            int       `json:"grams"`
-	ProteinMgPer100g *int      `json:"protein_mg_per_100g"`
-	ProteinMg        *int      `json:"protein_mg"`
-	Revision         int64     `json:"revision"`
+	ID                   string    `json:"id"`
+	Name                 string    `json:"name"`
+	Date                 string    `json:"date"`
+	RecordedAt           time.Time `json:"recorded_at"`
+	Grams                int       `json:"grams"`
+	ProteinMgPer100g     *int      `json:"protein_mg_per_100g"`
+	ProteinMg            *int      `json:"protein_mg"`
+	Revision             int64     `json:"revision"`
+	CompositionVersionID *string   `json:"composition_version_id,omitempty"`
 }
 
 type CreateMeal struct {
-	Name             string `json:"name"`
-	Date             string `json:"date"`
-	Grams            int    `json:"grams"`
-	ProteinMgPer100g *int   `json:"protein_mg_per_100g"`
+	Name                 string  `json:"name"`
+	Date                 string  `json:"date"`
+	Grams                int     `json:"grams"`
+	ProteinMgPer100g     *int    `json:"protein_mg_per_100g"`
+	CompositionVersionID *string `json:"composition_version_id,omitempty"`
 }
 
 type CorrectPortion struct {
@@ -93,7 +100,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		migrations := [...]string{
 			initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
-			productCompositionSchema,
+			productCompositionSchema, mealCompositionSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -116,11 +123,12 @@ func (s *Store) EnsureAccount(ctx context.Context, account string) error {
 	return err
 }
 
-const mealColumns = `id::text, name, to_char(event_date, 'YYYY-MM-DD'), recorded_at, grams, protein_mg_per_100g, revision`
+const mealColumns = `id::text, name, to_char(event_date, 'YYYY-MM-DD'), recorded_at, grams, protein_mg_per_100g, revision, composition_version_id::text`
 
 func readMeal(row pgx.Row) (Meal, error) {
 	var meal Meal
-	err := row.Scan(&meal.ID, &meal.Name, &meal.Date, &meal.RecordedAt, &meal.Grams, &meal.ProteinMgPer100g, &meal.Revision)
+	err := row.Scan(&meal.ID, &meal.Name, &meal.Date, &meal.RecordedAt, &meal.Grams, &meal.ProteinMgPer100g, &meal.Revision,
+		&meal.CompositionVersionID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meal{}, ErrNotFound
 	}
@@ -137,10 +145,28 @@ func readMeal(row pgx.Row) (Meal, error) {
 }
 
 func (s *Store) Create(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
+	var version pgtype.UUID
+	if input.CompositionVersionID != nil {
+		if input.ProteinMgPer100g != nil {
+			return Meal{}, ErrMealProteinConflict
+		}
+		if err := version.Scan(*input.CompositionVersionID); err != nil {
+			return Meal{}, ErrProductCompositionNotFound
+		}
+	}
 	return s.apply(ctx, account, operation, "create_meal", input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
-		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals (account_id, name, event_date, grams, protein_mg_per_100g)
-			VALUES ($1, $2, $3::text::date, $4, $5) RETURNING `+mealColumns,
-			account, input.Name, input.Date, input.Grams, input.ProteinMgPer100g))
+		protein := input.ProteinMgPer100g
+		if version.Valid {
+			var err error
+			protein, err = mealCompositionProtein(ctx, tx, account, version)
+			if err != nil {
+				return Meal{}, err
+			}
+		}
+		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
+			(account_id, name, event_date, grams, protein_mg_per_100g, composition_version_id)
+			VALUES ($1, $2, $3::text::date, $4, $5, $6) RETURNING `+mealColumns,
+			account, input.Name, input.Date, input.Grams, protein, version))
 	})
 }
 
