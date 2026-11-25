@@ -2,6 +2,7 @@ package mcpauth
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -196,12 +197,33 @@ func TestVerifyKeycloakAccessToken(t *testing.T) {
 	requireInvalidToken(t, verifier, "mcp_read_synthetic")
 	requireInvalidToken(t, verifier, strings.Repeat("a", maxAccessTokenBytes+1))
 
+	requestsBeforeRotation := keyRequests.Load()
 	published.Store(nextKey)
 	valid["scope"] = "meals:read"
-	principal, err = verifier.Verify(t.Context(), nextKey.jwt(t, valid, "RS256"))
+	rotatedToken := nextKey.jwt(t, valid, "RS256")
+	rotationCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	retry := time.NewTicker(10 * time.Millisecond)
+	defer retry.Stop()
+	// The verifier can briefly share the preceding fetch after it has returned
+	// old keys, while the dependency is still updating its in-flight state.
+	for {
+		principal, err = verifier.Verify(rotationCtx, rotatedToken)
+		if err == nil {
+			break
+		}
+		select {
+		case <-rotationCtx.Done():
+			t.Fatalf("valid token after signing key rotation: principal=%+v err=%v wait=%v", principal, err, rotationCtx.Err())
+		case <-retry.C:
+		}
+	}
 	want.Scopes = []string{"meals:read"}
-	if err != nil || !reflect.DeepEqual(principal, want) {
-		t.Fatalf("valid token after signing key rotation: principal=%+v err=%v", principal, err)
+	if !reflect.DeepEqual(principal, want) {
+		t.Fatalf("valid token after signing key rotation: principal=%+v want=%+v", principal, want)
+	}
+	if count := keyRequests.Load(); count <= requestsBeforeRotation {
+		t.Fatalf("expected a new JWKS fetch after signing key rotation: before=%d after=%d", requestsBeforeRotation, count)
 	}
 }
 
