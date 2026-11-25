@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log"
 	"net"
@@ -36,6 +38,10 @@ func run() error {
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("DAILY_HTTP_ADDR must be a loopback address with a port")
 	}
+	mcpHash, err := localMCPReadHash(os.Getenv("DAILY_AUTH_MODE"), os.Getenv("DAILY_MCP_READ_TOKEN_SHA256"))
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	verifier, devAccount, err := accountVerifier(ctx)
@@ -56,8 +62,13 @@ func run() error {
 			return errors.New("could not prepare the development account")
 		}
 	}
+	mux := http.NewServeMux()
+	mux.Handle("/", httpapi.NewHandler(store, accounts.NewService(pool, verifier, devAccount)))
+	if mcpHash != nil {
+		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, *mcpHash))
+	}
 	server := &http.Server{
-		Handler: httpapi.NewHandler(store, accounts.NewService(pool, verifier, devAccount)),
+		Handler: mux,
 
 		// The local API handles small JSON requests. Bound the time it can
 		// spend reading a request, writing a reply or waiting for the next one.
@@ -85,6 +96,23 @@ func run() error {
 		return <-shutdown
 	}
 	return err
+}
+
+func localMCPReadHash(authMode, encoded string) (*[sha256.Size]byte, error) {
+	if encoded == "" {
+		return nil, nil
+	}
+	if authMode != "development" {
+		return nil, errors.New("DAILY_MCP_READ_TOKEN_SHA256 requires development authentication")
+	}
+	var hash [sha256.Size]byte
+	if len(encoded) != 2*len(hash) {
+		return nil, errors.New("DAILY_MCP_READ_TOKEN_SHA256 must be a 64-character hex digest")
+	}
+	if _, err := hex.Decode(hash[:], []byte(encoded)); err != nil {
+		return nil, errors.New("DAILY_MCP_READ_TOKEN_SHA256 must be a 64-character hex digest")
+	}
+	return &hash, nil
 }
 
 func accountVerifier(ctx context.Context) (accounts.Verifier, string, error) {
