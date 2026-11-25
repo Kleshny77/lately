@@ -145,8 +145,13 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		}
 	}
 	err = pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version)
-	if err != nil || version != 3 {
-		t.Fatalf("migration did not reach v3: version=%d error=%v", version, err)
+	if err != nil || version != 4 {
+		t.Fatalf("migration did not reach v4: version=%d error=%v", version, err)
+	}
+	var grantCount int
+	err = pool.QueryRow(ctx, `SELECT count(*) FROM mcp_grants`).Scan(&grantCount)
+	if err != nil || grantCount != 0 {
+		t.Fatalf("existing accounts received unsolicited grants: count=%d error=%v", grantCount, err)
 	}
 	var sessionOwner string
 	err = pool.QueryRow(ctx, `SELECT account_id FROM account_sessions WHERE token_hash=decode(repeat('01', 32), 'hex')`).Scan(&sessionOwner)

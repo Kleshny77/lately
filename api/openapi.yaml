@@ -3,7 +3,7 @@ info:
   title: Lately API
   version: '1.0.0'
   description: |
-    Интерфейс аккаунта, питания и синхронизации. Все ответы имеют заголовок `Cache-Control: no-store`.
+    Интерфейс аккаунта, питания, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
 servers:
   - url: http://127.0.0.1:8080
     description: Адрес локальной разработки по умолчанию
@@ -78,6 +78,67 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/mcp/grant:
+    description: Доступен, когда для OAuth-профиля MCP настроен владелец.
+    put:
+      operationId: setMCPGrant
+      summary: Назначить или сузить доступ MCP
+      description: |
+        Владелец входит через сессию приложения. Первый запрос назначает доступ,
+        последующие могут оставить те же права или сузить их.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 1 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPGrantScopes'
+      responses:
+        '200':
+          description: Назначенные права.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPGrantScopes'
+        '400':
+          description: Некорректный JSON, лишние поля или недопустимые права.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: scopes}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
+    delete:
+      operationId: revokeMCPGrant
+      summary: Отозвать доступ MCP
+      description: |
+        Отзыв действует сразу. Повторный отзыв того же разрешения допустим.
+        Для повторной выдачи понадобится новый OAuth client ID. Отправьте пустое тело.
+      responses:
+        '204':
+          description: Доступ отозван.
+        '400':
+          description: Запрос содержит тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: body}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
   /v1/sync/snapshot:
     get:
       operationId: getMealSnapshot
@@ -468,6 +529,28 @@ components:
             properties:
               code: {type: string, const: unauthorized}
           example: {code: unauthorized}
+    MCPGrantDenied:
+      description: Действие недоступно для этой сессии или текущего состояния разрешения.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: access_denied}
+          example: {code: access_denied}
+    MCPGrantUnavailable:
+      description: Проверка сессии или изменение разрешения временно недоступно.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: storage_unavailable}
+          example: {code: storage_unavailable}
     MealNotFound:
       description: UUID некорректен или приём пищи недоступен аккаунту.
       content:
@@ -498,6 +581,20 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    MCPGrantScopes:
+      type: object
+      required: [scopes]
+      additionalProperties: false
+      properties:
+        scopes:
+          type: array
+          minItems: 1
+          maxItems: 2
+          uniqueItems: true
+          items:
+            type: string
+            enum: ['meals:read', 'meals:write']
+          example: ['meals:read']
     SyncCursor:
       type: string
       description: Неотрицательный курсор аккаунта от 0 до 9223372036854775807. Передаётся строкой без ведущих нулей.
@@ -676,7 +773,7 @@ components:
         code: {type: string, const: invalid_request}
         field:
           type: string
-          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, revision]
+          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, revision, scopes]
     OperationKeyReusedError:
       type: object
       required: [code]

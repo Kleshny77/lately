@@ -3,8 +3,11 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
+
+	"lately/internal/mcpauth"
 )
 
 func TestLocalMCPTokenHash(t *testing.T) {
@@ -40,26 +43,39 @@ func TestValidateMCPOAuthSettings(t *testing.T) {
 	const oauthClient = "lately-claude"
 
 	for _, tt := range []struct {
-		name, mode, resource, clientID string
-		wantError                      bool
+		name, mode, resource, clientID, subject string
+		wantError                               bool
 	}{
-		{"disabled in development", "development", "", "", false},
-		{"disabled in oidc", "oidc", "", "", false},
-		{"enabled in oidc", "oidc", resource, oauthClient, false},
-		{"development disallowed", "development", resource, oauthClient, true},
-		{"client missing", "oidc", resource, "", true},
-		{"resource missing", "oidc", "", oauthClient, true},
-		{"wrong path", "oidc", "https://mcp.example.test/rest", oauthClient, true},
-		{"insecure scheme", "oidc", "http://mcp.example.test/mcp", oauthClient, true},
-		{"query disallowed", "oidc", resource + "?unexpected=yes", oauthClient, true},
-		{"first-party client disallowed", "oidc", resource, appClient, true},
-		{"whitespace disallowed", "oidc", resource, " " + oauthClient, true},
+		{"disabled in development", "development", "", "", "", false},
+		{"disabled in oidc", "oidc", "", "", "", false},
+		{"enabled in oidc", "oidc", resource, oauthClient, "", false},
+		{"owner in oidc", "oidc", resource, oauthClient, "synthetic-owner", false},
+		{"owner without oauth profile", "oidc", "", "", "synthetic-owner", true},
+		{"owner in development", "development", resource, oauthClient, "synthetic-owner", true},
+		{"owner with space", "oidc", resource, oauthClient, "owner name", true},
+		{"development disallowed", "development", resource, oauthClient, "", true},
+		{"client missing", "oidc", resource, "", "", true},
+		{"resource missing", "oidc", "", oauthClient, "", true},
+		{"wrong path", "oidc", "https://mcp.example.test/rest", oauthClient, "", true},
+		{"insecure scheme", "oidc", "http://mcp.example.test/mcp", oauthClient, "", true},
+		{"query disallowed", "oidc", resource + "?unexpected=yes", oauthClient, "", true},
+		{"first-party client disallowed", "oidc", resource, appClient, "", true},
+		{"whitespace disallowed", "oidc", resource, " " + oauthClient, "", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateMCPOAuthSettings(tt.mode, tt.resource, tt.clientID, appClient)
+			err := validateMCPOAuthSettings(tt.mode, tt.resource, tt.clientID, appClient, tt.subject)
 			if (err != nil) != tt.wantError {
 				t.Fatalf("validateMCPOAuthSettings() error = %v, want error = %t", err, tt.wantError)
 			}
 		})
+	}
+}
+
+func TestOwnerGrantResolverDeniesPreviousOwner(t *testing.T) {
+	resolver := ownerGrantResolver{subject: "configured-owner"}
+	principal := mcpauth.Principal{Subject: "previous-owner"}
+	// A persisted grant cannot bring the previous owner past the configured pin.
+	if _, err := resolver.Resolve(t.Context(), "https://mcp.example.test/mcp", principal); !errors.Is(err, mcpauth.ErrGrantDenied) {
+		t.Fatalf("previous owner lookup returned %v", err)
 	}
 }
