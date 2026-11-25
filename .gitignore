@@ -1,3 +1,7 @@
 .build/
+/mobile/.gradle/
+/mobile/.kotlin/
+/mobile/**/build/
+/mobile/local.properties
 .env
 *.local
