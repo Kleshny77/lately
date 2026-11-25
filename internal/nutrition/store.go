@@ -51,6 +51,9 @@ var inventorySchema string
 //go:embed schema_pending_stock.sql
 var pendingStockSchema string
 
+//go:embed schema_stock_counts.sql
+var stockCountsSchema string
+
 var (
 	ErrNotFound            = errors.New("meal not found")
 	ErrOperationReuse      = errors.New("operation ID was already used for another command")
@@ -115,7 +118,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		migrations := [...]string{
 			initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
 			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
-			pendingStockSchema,
+			pendingStockSchema, stockCountsSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
