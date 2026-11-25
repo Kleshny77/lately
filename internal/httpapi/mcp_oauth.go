@@ -49,10 +49,13 @@ func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifie
 	}
 
 	emptyTransport := streamableMealMCP(newMealMCPServer())
-	readTransport := newMealReadMCPTransport(store, func(ctx context.Context) string {
+	authorizedAccount := func(ctx context.Context) string {
 		account, _ := ctx.Value(mcpOAuthAccountKey{}).(string)
 		return account
-	})
+	}
+	readTransport := newMealMCPTransport(store, authorizedAccount, true, false)
+	writeTransport := newMealMCPTransport(store, authorizedAccount, false, true)
+	readWriteTransport := newMealMCPTransport(store, authorizedAccount, true, true)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+MCPOAuthMetadataPath, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, metadata)
@@ -79,12 +82,19 @@ func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifie
 		}
 		grant, err := grants.Resolve(r.Context(), resource, principal)
 		switch {
-		case err == nil:
+		case err == nil && grant.AccountID != "":
 			transport := emptyTransport
-			if slices.Contains(grant.Scopes, mcpauth.ScopeRead) {
+			canRead := slices.Contains(grant.Scopes, mcpauth.ScopeRead)
+			canWrite := slices.Contains(grant.Scopes, mcpauth.ScopeWrite)
+			switch {
+			case canRead && canWrite:
+				transport = readWriteTransport
+			case canRead:
 				transport = readTransport
-				r = r.WithContext(context.WithValue(r.Context(), mcpOAuthAccountKey{}, grant.AccountID))
+			case canWrite:
+				transport = writeTransport
 			}
+			r = r.WithContext(context.WithValue(r.Context(), mcpOAuthAccountKey{}, grant.AccountID))
 			// The public Host has passed our check. Present the real listener
 			// address to the SDK, which rejects public Hosts on loopback.
 			if local := mcpLoopbackListener(r); local != nil && r.Host != local.String() {
