@@ -164,7 +164,7 @@ func TestUpgradeConfirmedStockFromVersionTen(t *testing.T) {
 	var version, lots, debits int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM inventory_lots), (SELECT count(*) FROM meal_stock_debits)`).Scan(&version, &lots, &debits)
-	if err != nil || version != 11 || lots != 0 || debits != 0 {
+	if err != nil || version != 12 || lots != 0 || debits != 0 {
 		t.Fatalf("upgrade yielded version=%d, lots=%d, debits=%d, error=%v", version, lots, debits, err)
 	}
 	replay, err := store.Create(ctx, account, operation, input)
@@ -182,6 +182,83 @@ func TestUpgradeConfirmedStockFromVersionTen(t *testing.T) {
 	lot, created, err := store.ReceiveStockLot(ctx, account, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
 	if err != nil || !created || lot.ReceivedQuantityMilli != 1000 || lot.RemainingQuantityMilli != 1000 {
 		t.Fatalf("v10 receipt could not be explicitly confirmed: %+v created=%t, error=%v", lot, created, err)
+	}
+}
+
+func TestUpgradeDeferredStockFromVersionEleven(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPool(t, ctx)
+	for _, schema := range []string{
+		initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
+		productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
+		`CREATE TABLE schema_migrations (version integer PRIMARY KEY);
+		 INSERT INTO schema_migrations (version) SELECT generate_series(1, 11)`,
+	} {
+		if _, err := pool.Exec(ctx, schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const account = "existing-owner"
+	const operation = "confirmed-stock-before-upgrade"
+	store := NewStore(pool)
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	receipt, created, err := store.CreateReceipt(ctx, account, CreateReceipt{
+		FiscalIdentity: FiscalReceiptIdentity{FN: "1", FD: "2", FP: "3"},
+		PurchasedAt:    time.Now().Add(-time.Hour),
+		Items:          []ReceiptItem{{Name: "Тестовый творог", QuantityMilli: 1000, QuantityUnit: "piece"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("cannot seed receipt = %+v created=%t: %v", receipt, created, err)
+	}
+	lot, created, err := store.ReceiveStockLot(ctx, account, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
+	if err != nil || !created {
+		t.Fatalf("cannot seed lot = %+v created=%t: %v", lot, created, err)
+	}
+	debit := StockDebit{LotID: lot.ID, QuantityMilli: 1000, QuantityUnit: "piece"}
+	input := CreateMeal{Name: "Test meal", Date: "2026-11-24", Grams: 180, StockDebit: &debit}
+	meal, err := store.Create(ctx, account, operation, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Snapshot(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writtenBeforeUpgrade := fmt.Sprintf(`{"name":"Test meal","date":"2026-11-24","grams":180,"protein_mg_per_100g":null,"stock_debit":{"lot_id":%q,"quantity_milli":1000,"quantity_unit":"piece"}}`, lot.ID)
+	wantFingerprint := sha256.Sum256([]byte("create_meal\n" + writtenBeforeUpgrade))
+	var fingerprint []byte
+	err = pool.QueryRow(ctx, `SELECT fingerprint FROM meal_operations WHERE account_id=$1 AND operation_id=$2`, account, operation).
+		Scan(&fingerprint)
+	if err != nil || !reflect.DeepEqual(fingerprint, wantFingerprint[:]) {
+		t.Fatalf("v11 fingerprint = %x, want %x: %v", fingerprint, wantFingerprint, err)
+	}
+
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := store.Create(ctx, account, operation, input)
+	if err != nil || !reflect.DeepEqual(replay, meal) {
+		t.Fatalf("v11 command replay changed from %+v to %+v: %v", meal, replay, err)
+	}
+	after, err := store.Snapshot(ctx, account)
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatalf("v11 snapshot changed from %+v to %+v: %v", before, after, err)
+	}
+	state, err := store.MealStockDebit(ctx, account, meal.ID)
+	if err != nil || state.Status != "completed" || state.Reason != "" || state.Debit == nil || *state.Debit != debit {
+		t.Fatalf("v11 debit state = %+v: %v", state, err)
+	}
+	saved, err := store.StockLot(ctx, account, lot.ID)
+	if err != nil || saved.ReceivedQuantityMilli != 1000 || saved.RemainingQuantityMilli != 0 {
+		t.Fatalf("v11 lot changed after replay: %+v: %v", saved, err)
+	}
+	var version, pending int
+	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
+		(SELECT count(*) FROM meal_pending_stock_debits)`).Scan(&version, &pending)
+	if err != nil || version != 12 || pending != 0 {
+		t.Fatalf("upgrade yielded version=%d pending=%d: %v", version, pending, err)
 	}
 }
 
@@ -274,8 +351,8 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		}
 	}
 	err = pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version)
-	if err != nil || version != 11 {
-		t.Fatalf("migration version = %d, want 11 (error: %v)", version, err)
+	if err != nil || version != 12 {
+		t.Fatalf("migration version = %d, want 12 (error: %v)", version, err)
 	}
 	var grantCount int
 	err = pool.QueryRow(ctx, `SELECT count(*) FROM mcp_grants`).Scan(&grantCount)

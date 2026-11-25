@@ -41,12 +41,12 @@ type StockDebit struct {
 	QuantityUnit  string `json:"quantity_unit"`
 }
 
-func (debit StockDebit) validate() error {
+func (debit StockDebit) validate(fieldPrefix string) error {
 	if debit.QuantityMilli < 1 {
-		return InvalidStockInput{Field: "stock_debit.quantity_milli"}
+		return InvalidStockInput{Field: fieldPrefix + "quantity_milli"}
 	}
 	if !validProductUnit(debit.QuantityUnit) {
-		return InvalidStockInput{Field: "stock_debit.quantity_unit"}
+		return InvalidStockInput{Field: fieldPrefix + "quantity_unit"}
 	}
 	return nil
 }
