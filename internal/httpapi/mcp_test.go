@@ -17,13 +17,14 @@ import (
 
 const initializeMCP = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0.1.0"}}}`
 
-func syntheticMCPToken() string {
-	return mcpReadTokenPrefix + base64.RawURLEncoding.EncodeToString(make([]byte, mcpReadCredentialSize))
+func syntheticMCPToken(prefix string) string {
+	return prefix + base64.RawURLEncoding.EncodeToString(make([]byte, mcpCredentialSize))
 }
 
 func TestMealMCPHTTPBoundary(t *testing.T) {
-	key := syntheticMCPToken()
-	server := httptest.NewServer(NewMealMCPHandler(nil, owner, sha256.Sum256([]byte(key))))
+	key := syntheticMCPToken(mcpReadTokenPrefix)
+	hash := sha256.Sum256([]byte(key))
+	server := httptest.NewServer(NewMealMCPHandler(nil, owner, &hash, nil))
 	t.Cleanup(server.Close)
 
 	for _, tc := range []struct {
@@ -75,9 +76,9 @@ func TestMealMCPHTTPBoundary(t *testing.T) {
 	}
 }
 
-type mcpReadTransport struct{ key string }
+type mcpCredentialTransport struct{ key string }
 
-func (transport mcpReadTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+func (transport mcpCredentialTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	copy := request.Clone(request.Context())
 	copy.Header.Set("Authorization", "Bearer "+transport.key)
 	return http.DefaultTransport.RoundTrip(copy)
@@ -95,8 +96,9 @@ func TestReadOneMealThroughMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := syntheticMCPToken()
-	handler := NewMealMCPHandler(store, owner, sha256.Sum256([]byte(key)))
+	key := syntheticMCPToken(mcpReadTokenPrefix)
+	hash := sha256.Sum256([]byte(key))
+	handler := NewMealMCPHandler(store, owner, &hash, nil)
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	if _, err := mealMCPClient(t.Context(), server.URL, session.AccessToken); err == nil {
@@ -136,7 +138,7 @@ func TestReadOneMealThroughMCP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result := callMealMCP(t, client, map[string]any{"meal_id": strings.ToUpper(meal.ID)})
+			result := callMCPTool(t, client, "get_meal", map[string]any{"meal_id": strings.ToUpper(meal.ID)})
 			want := decode[map[string]any](t, requestWithToken(rest, session.AccessToken, http.MethodGet, "/v1/meals/"+meal.ID, "", ""), http.StatusOK)
 			if result.IsError || !reflect.DeepEqual(result.StructuredContent, want) {
 				t.Fatalf("MCP result %+v differs from REST result %+v", result, want)
@@ -161,7 +163,7 @@ func TestReadOneMealThroughMCP(t *testing.T) {
 	if err := store.Delete(t.Context(), owner, "mcp-delete", deletedMeal.ID, deletedMeal.Revision); err != nil {
 		t.Fatal(err)
 	}
-	missing := callMealMCP(t, client, map[string]any{"meal_id": "00000000-0000-0000-0000-000000000001"})
+	missing := callMCPTool(t, client, "get_meal", map[string]any{"meal_id": "00000000-0000-0000-0000-000000000001"})
 	if !missing.IsError || missing.StructuredContent != nil ||
 		len(missing.Content) != 1 {
 		t.Fatalf("unexpected missing-record result: %+v", missing)
@@ -170,12 +172,12 @@ func TestReadOneMealThroughMCP(t *testing.T) {
 		t.Fatalf("unexpected missing-record detail: %+v", missing.Content[0])
 	}
 	for _, id := range []string{otherMeal.ID, deletedMeal.ID, "not-a-uuid"} {
-		if result := callMealMCP(t, client, map[string]any{"meal_id": id}); !reflect.DeepEqual(result, missing) {
+		if result := callMCPTool(t, client, "get_meal", map[string]any{"meal_id": id}); !reflect.DeepEqual(result, missing) {
 			t.Fatalf("different result for inaccessible record %q: %+v", id, result)
 		}
 	}
 	args := map[string]any{"meal_id": otherMeal.ID, "account_id": "other-account"}
-	if result := callMealMCP(t, client, args); !result.IsError || result.StructuredContent != nil {
+	if result := callMCPTool(t, client, "get_meal", args); !result.IsError || result.StructuredContent != nil {
 		t.Fatalf("unexpected result with an account argument: %+v", result)
 	}
 }
@@ -184,14 +186,14 @@ func mealMCPClient(ctx context.Context, endpoint, key string) (*mcp.ClientSessio
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0.1.0"}, nil)
 	return client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             endpoint,
-		HTTPClient:           &http.Client{Transport: mcpReadTransport{key}},
+		HTTPClient:           &http.Client{Transport: mcpCredentialTransport{key}},
 		DisableStandaloneSSE: true,
 	}, nil)
 }
 
-func callMealMCP(t *testing.T, client *mcp.ClientSession, arguments map[string]any) *mcp.CallToolResult {
+func callMCPTool(t *testing.T, client *mcp.ClientSession, name string, arguments map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	result, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_meal", Arguments: arguments})
+	result, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: arguments})
 	if err != nil {
 		t.Fatal(err)
 	}
