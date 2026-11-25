@@ -42,6 +42,9 @@ var mealCompositionSchema string
 //go:embed schema_receipts.sql
 var receiptSchema string
 
+//go:embed schema_product_identity.sql
+var productIdentitySchema string
+
 var (
 	ErrNotFound            = errors.New("meal not found")
 	ErrOperationReuse      = errors.New("operation ID was already used for another command")
@@ -103,7 +106,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		migrations := [...]string{
 			initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
-			productCompositionSchema, mealCompositionSchema, receiptSchema,
+			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)

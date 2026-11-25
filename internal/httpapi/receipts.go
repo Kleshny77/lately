@@ -6,8 +6,8 @@ import (
 	"lately/internal/nutrition"
 )
 
-// The limit covers a full receipt even when JSON escapes non-ASCII names.
-const maxReceiptJSONBytes = 256 * 1024
+// Each position can contain three names even when JSON escapes non-ASCII text.
+const maxReceiptJSONBytes = 640 * 1024
 
 func (a api) createReceipt(w http.ResponseWriter, r *http.Request, account string) {
 	var input nutrition.CreateReceipt

@@ -205,6 +205,78 @@ paths:
               example: {code: snapshot_required}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/products:
+    post:
+      operationId: createProduct
+      summary: Сохранить карточку товара в каталоге аккаунта
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 8 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProduct'
+      responses:
+        '201':
+          description: Карточка товара сохранена.
+          headers:
+            Location:
+              description: Относительный путь сохранённой карточки.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '400':
+          description: Некорректное тело запроса или поле карточки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: В аккаунте уже есть карточка с таким штрихкодом.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: product_gtin_conflict}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/products/{id}:
+    get:
+      operationId: getProduct
+      summary: Прочитать сохранённую карточку товара
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Карточка товара.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или карточка недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: product_not_found}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/receipts:
     post:
       operationId: createReceipt
@@ -213,9 +285,12 @@ paths:
         Принимает уже распознанные данные с проверенными фискальными реквизитами.
         Сервер определяет повтор по сочетанию fn, fd и fp внутри аккаунта.
         Совпадающее содержимое возвращает сохранённый чек.
+        Строка нового чека связывается с карточкой при совпадении штрихкода
+        без противоречия известному варианту или при единственном совпадении полного варианта,
+        когда штрихкод неизвестен. Остальные позиции сохраняются без ссылки на карточку.
       requestBody:
         required: true
-        description: Один объект JSON размером до 256 КиБ.
+        description: Один объект JSON размером до 640 КиБ.
         content:
           application/json:
             schema:
@@ -815,10 +890,63 @@ components:
           type: string
           pattern: '^[0-9]{1,20}$'
           description: Фискальный признак документа.
-    ReceiptItem:
+    ProductName:
+      type: string
+      pattern: '^[^\u0000]+$'
+      description: От 1 до 160 символов после удаления пробельных символов по краям.
+    ProductVariant:
+      type: object
+      required: [brand, name, package_quantity_milli, package_unit]
+      additionalProperties: false
+      properties:
+        brand:
+          $ref: '#/components/schemas/ProductName'
+        name:
+          $ref: '#/components/schemas/ProductName'
+          description: Конкретный товар и вариант, например «Йогурт натуральный».
+        package_quantity_milli:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9223372036854775807
+          description: Размер одной упаковки в тысячных долях указанной единицы.
+        package_unit:
+          type: string
+          enum: [piece, g, ml]
+    ProductIdentity:
+      type: object
+      additionalProperties: false
+      anyOf:
+        - required: [gtin]
+        - required: [variant]
+      properties:
+        gtin:
+          type: string
+          pattern: '^(?:[0-9]{8}|[0-9]{12,14})$'
+          description: GTIN с контрольной цифрой. В ответе приводится к 14 цифрам.
+        variant:
+          $ref: '#/components/schemas/ProductVariant'
+    CreateProduct:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name:
+          $ref: '#/components/schemas/ProductName'
+        identity:
+          $ref: '#/components/schemas/ProductIdentity'
+    Product:
+      type: object
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, maxLength: 160}
+        identity:
+          $ref: '#/components/schemas/ProductIdentity'
+    ReceiptItemFields:
       type: object
       required: [name, quantity_milli, quantity_unit]
-      additionalProperties: false
       properties:
         name:
           type: string
@@ -840,6 +968,21 @@ components:
           minimum: 0
           maximum: 9223372036854775807
           description: Итоговая цена всей позиции в копейках. Неизвестную цену можно опустить или передать как null.
+        identity:
+          $ref: '#/components/schemas/ProductIdentity'
+    ReceiptItem:
+      $ref: '#/components/schemas/ReceiptItemFields'
+      unevaluatedProperties: false
+    SavedReceiptItem:
+      allOf:
+        - $ref: '#/components/schemas/ReceiptItemFields'
+        - type: object
+          properties:
+            product_id:
+              type: string
+              format: uuid
+              description: Карточка, однозначно найденная в каталоге на момент записи чека.
+      unevaluatedProperties: false
     ReceiptItemList:
       type: array
       minItems: 1
@@ -874,7 +1017,11 @@ components:
         purchased_at: {type: string, format: date-time}
         store_name: {type: string, maxLength: 160}
         items:
-          $ref: '#/components/schemas/ReceiptItemList'
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/SavedReceiptItem'
     CreateMeal:
       type: object
       required: [name, date, grams]
@@ -969,7 +1116,7 @@ components:
         code: {type: string, const: invalid_request}
         field:
           type: string
-          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, composition_version_id, revision, scopes, fiscal_identity, purchased_at, store_name, items, quantity_milli, quantity_unit, line_total_kopecks]
+          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, composition_version_id, revision, scopes, fiscal_identity, purchased_at, store_name, items, quantity_milli, quantity_unit, line_total_kopecks, identity]
     OperationKeyReusedError:
       type: object
       required: [code]
