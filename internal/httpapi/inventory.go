@@ -43,3 +43,39 @@ func (a api) getStockLot(w http.ResponseWriter, r *http.Request, account string)
 	}
 	writeJSON(w, http.StatusOK, lot)
 }
+
+func (a api) getMealStockDebit(w http.ResponseWriter, r *http.Request, account string) {
+	id, ok := readMealID(w, r)
+	if !ok {
+		return
+	}
+	state, err := a.store.MealStockDebit(r.Context(), account, id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (a api) completeMealStockDebit(w http.ResponseWriter, r *http.Request, account string) {
+	id, ok := readMealID(w, r)
+	if !ok {
+		return
+	}
+	var debit nutrition.StockDebit
+	if !readJSON(w, r, &debit, 4096) {
+		return
+	}
+	lotID, valid := normalizeUUID(debit.LotID)
+	if !valid {
+		invalid(w, "lot_id")
+		return
+	}
+	debit.LotID = lotID
+	state, err := a.store.CompleteStockDebit(r.Context(), account, id, debit)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}

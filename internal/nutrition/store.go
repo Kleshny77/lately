@@ -48,6 +48,9 @@ var productIdentitySchema string
 //go:embed schema_inventory.sql
 var inventorySchema string
 
+//go:embed schema_pending_stock.sql
+var pendingStockSchema string
+
 var (
 	ErrNotFound            = errors.New("meal not found")
 	ErrOperationReuse      = errors.New("operation ID was already used for another command")
@@ -71,12 +74,13 @@ type Meal struct {
 }
 
 type CreateMeal struct {
-	Name                 string      `json:"name"`
-	Date                 string      `json:"date"`
-	Grams                int         `json:"grams"`
-	ProteinMgPer100g     *int        `json:"protein_mg_per_100g"`
-	CompositionVersionID *string     `json:"composition_version_id,omitempty"`
-	StockDebit           *StockDebit `json:"stock_debit,omitempty"`
+	Name                    string      `json:"name"`
+	Date                    string      `json:"date"`
+	Grams                   int         `json:"grams"`
+	ProteinMgPer100g        *int        `json:"protein_mg_per_100g"`
+	CompositionVersionID    *string     `json:"composition_version_id,omitempty"`
+	StockDebit              *StockDebit `json:"stock_debit,omitempty"`
+	StockDebitPendingReason *string     `json:"stock_debit_pending_reason,omitempty"`
 }
 
 type CorrectPortion struct {
@@ -111,6 +115,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		migrations := [...]string{
 			initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
 			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
+			pendingStockSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -155,8 +160,12 @@ func readMeal(row pgx.Row) (Meal, error) {
 }
 
 func (s *Store) Create(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
+	if input.StockDebitPendingReason != nil &&
+		(input.StockDebit != nil || !validPendingStockReason(*input.StockDebitPendingReason)) {
+		return Meal{}, InvalidStockInput{Field: "stock_debit_pending_reason"}
+	}
 	if input.StockDebit != nil {
-		if err := input.StockDebit.validate(); err != nil {
+		if err := input.StockDebit.validate("stock_debit."); err != nil {
 			return Meal{}, err
 		}
 	}
@@ -187,6 +196,13 @@ func (s *Store) Create(ctx context.Context, account, operation string, input Cre
 		}
 		if input.StockDebit != nil {
 			if err := recordStockDebit(ctx, tx, account, meal.ID, *input.StockDebit); err != nil {
+				return Meal{}, err
+			}
+		}
+		if input.StockDebitPendingReason != nil {
+			_, err := tx.Exec(ctx, `INSERT INTO meal_pending_stock_debits (account_id, meal_id, reason)
+				VALUES ($1, $2, $3)`, account, meal.ID, *input.StockDebitPendingReason)
+			if err != nil {
 				return Meal{}, err
 			}
 		}
@@ -233,6 +249,12 @@ func readChangedMeal(ctx context.Context, tx pgx.Tx, account, id string, changed
 	return Meal{}, VersionConflict{Current: current}
 }
 
+// All meal writes and deferred inventory debits take this lock before reading current state.
+func lockMealAccount(ctx context.Context, tx pgx.Tx, account string) error {
+	var id string
+	return tx.QueryRow(ctx, `SELECT id FROM accounts WHERE id=$1 FOR UPDATE`, account).Scan(&id)
+}
+
 func (s *Store) apply(ctx context.Context, account, operation, command string, input any, changeKind string, mutate func(pgx.Tx) (Meal, error)) (Meal, error) {
 	encoded, err := json.Marshal(input)
 	if err != nil {
@@ -241,9 +263,7 @@ func (s *Store) apply(ctx context.Context, account, operation, command string, i
 	fingerprint := sha256.Sum256(append([]byte(command+"\n"), encoded...))
 	var result Meal
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		// Serialize this account's writes so concurrent retries see the saved result.
-		var accountID string
-		if err := tx.QueryRow(ctx, `SELECT id FROM accounts WHERE id=$1 FOR UPDATE`, account).Scan(&accountID); err != nil {
+		if err := lockMealAccount(ctx, tx, account); err != nil {
 			return err
 		}
 		var previousFingerprint, snapshot []byte
