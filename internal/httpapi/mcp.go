@@ -37,7 +37,7 @@ type correctMealPortionInput struct {
 func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, writeTokenHash *[sha256.Size]byte) http.Handler {
 	var readTransport, writeTransport http.Handler
 	if readTokenHash != nil {
-		readTransport = newMealReadMCPTransport(store, account)
+		readTransport = newMealReadMCPTransport(store, func(context.Context) string { return account })
 	}
 	if writeTokenHash != nil {
 		writeTransport = newMealWriteMCPTransport(store, account)
@@ -61,7 +61,7 @@ func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, wr
 	})
 }
 
-func newMealReadMCPTransport(store *nutrition.Store, account string) http.Handler {
+func newMealReadMCPTransport(store *nutrition.Store, authorizedAccount func(context.Context) string) http.Handler {
 	server := newMealMCPServer()
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_meal",
@@ -71,6 +71,10 @@ func newMealReadMCPTransport(store *nutrition.Store, account string) http.Handle
 		id, valid := normalizeMealID(input.MealID)
 		if !valid {
 			return nil, nutrition.Meal{}, errors.New("meal_not_found")
+		}
+		account := authorizedAccount(ctx)
+		if account == "" {
+			return nil, nutrition.Meal{}, errors.New("storage_error")
 		}
 		meal, err := store.Meal(ctx, account, id)
 		if errors.Is(err, nutrition.ErrNotFound) {
