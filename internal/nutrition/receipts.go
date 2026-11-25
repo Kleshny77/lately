@@ -37,10 +37,16 @@ type FiscalReceiptIdentity struct {
 }
 
 type ReceiptItem struct {
-	Name             string `json:"name"`
-	QuantityMilli    int64  `json:"quantity_milli"`
-	QuantityUnit     string `json:"quantity_unit"`
-	LineTotalKopecks *int64 `json:"line_total_kopecks"`
+	Name             string           `json:"name"`
+	QuantityMilli    int64            `json:"quantity_milli"`
+	QuantityUnit     string           `json:"quantity_unit"`
+	LineTotalKopecks *int64           `json:"line_total_kopecks"`
+	Identity         *ProductIdentity `json:"identity,omitempty"`
+}
+
+type SavedReceiptItem struct {
+	ReceiptItem
+	ProductID *string `json:"product_id,omitempty"`
 }
 
 type CreateReceipt struct {
@@ -51,8 +57,11 @@ type CreateReceipt struct {
 }
 
 type Receipt struct {
-	ID string `json:"id"`
-	CreateReceipt
+	ID             string                `json:"id"`
+	FiscalIdentity FiscalReceiptIdentity `json:"fiscal_identity"`
+	PurchasedAt    time.Time             `json:"purchased_at"`
+	StoreName      string                `json:"store_name,omitempty"`
+	Items          []SavedReceiptItem    `json:"items"`
 }
 
 func normalizeReceipt(input CreateReceipt) (CreateReceipt, error) {
@@ -82,11 +91,16 @@ func normalizeReceipt(input CreateReceipt) (CreateReceipt, error) {
 			return CreateReceipt{}, InvalidReceipt{Field: "name"}
 		case item.QuantityMilli < 1:
 			return CreateReceipt{}, InvalidReceipt{Field: "quantity_milli"}
-		case item.QuantityUnit != "piece" && item.QuantityUnit != "g" && item.QuantityUnit != "ml":
+		case !validProductUnit(item.QuantityUnit):
 			return CreateReceipt{}, InvalidReceipt{Field: "quantity_unit"}
 		case item.LineTotalKopecks != nil && *item.LineTotalKopecks < 0:
 			return CreateReceipt{}, InvalidReceipt{Field: "line_total_kopecks"}
 		}
+		identity, err := normalizeProductIdentity(item.Identity)
+		if err != nil {
+			return CreateReceipt{}, InvalidReceipt{Field: "identity"}
+		}
+		item.Identity = identity
 	}
 	return input, nil
 }
@@ -117,7 +131,7 @@ func (s *Store) CreateReceipt(ctx context.Context, account string, input CreateR
 			if err != nil {
 				return err
 			}
-			if !sameReceipt(input, receipt.CreateReceipt) {
+			if !sameReceipt(input, receipt) {
 				return ReceiptConflict{ReceiptID: receipt.ID}
 			}
 			return nil
@@ -125,16 +139,24 @@ func (s *Store) CreateReceipt(ctx context.Context, account string, input CreateR
 		if err != nil {
 			return err
 		}
+		receipt.FiscalIdentity = input.FiscalIdentity
+		receipt.PurchasedAt = input.PurchasedAt
+		receipt.StoreName = input.StoreName
+		receipt.Items = make([]SavedReceiptItem, 0, len(input.Items))
 		for i, item := range input.Items {
-			_, err := tx.Exec(ctx, `INSERT INTO food_receipt_items
-				(account_id, receipt_id, position, name, quantity_milli, quantity_unit, line_total_kopecks)
-				VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-				account, receipt.ID, i+1, item.Name, item.QuantityMilli, item.QuantityUnit, item.LineTotalKopecks)
+			productID, err := matchReceiptProduct(ctx, tx, account, item.Identity)
 			if err != nil {
 				return err
 			}
+			_, err = tx.Exec(ctx, `INSERT INTO food_receipt_items
+				(account_id, receipt_id, position, name, quantity_milli, quantity_unit, line_total_kopecks, identity, product_id)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+				account, receipt.ID, i+1, item.Name, item.QuantityMilli, item.QuantityUnit, item.LineTotalKopecks, item.Identity, productID)
+			if err != nil {
+				return err
+			}
+			receipt.Items = append(receipt.Items, SavedReceiptItem{ReceiptItem: item, ProductID: productID})
 		}
-		receipt.CreateReceipt = input
 		created = true
 		return nil
 	})
@@ -160,23 +182,26 @@ func readReceipt(ctx context.Context, query func(context.Context, string, ...any
 		return Receipt{}, err
 	}
 	receipt.PurchasedAt = receipt.PurchasedAt.UTC()
-	rows, err := query(ctx, `SELECT name, quantity_milli, quantity_unit, line_total_kopecks
+	rows, err := query(ctx, `SELECT name, quantity_milli, quantity_unit, line_total_kopecks, identity, product_id::text
 		FROM food_receipt_items WHERE account_id=$1 AND receipt_id=$2 ORDER BY position`, account, receipt.ID)
 	if err != nil {
 		return Receipt{}, err
 	}
-	receipt.Items, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (ReceiptItem, error) {
-		var item ReceiptItem
-		err := row.Scan(&item.Name, &item.QuantityMilli, &item.QuantityUnit, &item.LineTotalKopecks)
+	receipt.Items, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (SavedReceiptItem, error) {
+		var item SavedReceiptItem
+		err := row.Scan(&item.Name, &item.QuantityMilli, &item.QuantityUnit, &item.LineTotalKopecks, &item.Identity, &item.ProductID)
 		return item, err
 	})
 	return receipt, err
 }
 
-func sameReceipt(a, b CreateReceipt) bool {
+func sameReceipt(a CreateReceipt, b Receipt) bool {
 	return a.PurchasedAt.Equal(b.PurchasedAt) && a.StoreName == b.StoreName &&
-		slices.EqualFunc(a.Items, b.Items, func(a, b ReceiptItem) bool {
+		slices.EqualFunc(a.Items, b.Items, func(a ReceiptItem, b SavedReceiptItem) bool {
 			if a.Name != b.Name || a.QuantityMilli != b.QuantityMilli || a.QuantityUnit != b.QuantityUnit {
+				return false
+			}
+			if !sameProductIdentity(a.Identity, b.Identity) {
 				return false
 			}
 			if a.LineTotalKopecks == nil || b.LineTotalKopecks == nil {
@@ -184,4 +209,17 @@ func sameReceipt(a, b CreateReceipt) bool {
 			}
 			return *a.LineTotalKopecks == *b.LineTotalKopecks
 		})
+}
+
+func sameProductIdentity(a, b *ProductIdentity) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.GTIN != b.GTIN {
+		return false
+	}
+	if a.Variant == nil || b.Variant == nil {
+		return a.Variant == b.Variant
+	}
+	return *a.Variant == *b.Variant
 }
