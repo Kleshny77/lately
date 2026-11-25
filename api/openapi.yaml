@@ -205,6 +205,93 @@ paths:
               example: {code: snapshot_required}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/receipts:
+    post:
+      operationId: createReceipt
+      summary: Сохранить позиции фискального чека
+      description: |
+        Принимает уже распознанные данные с проверенными фискальными реквизитами.
+        Сервер определяет повтор по сочетанию fn, fd и fp внутри аккаунта.
+        Совпадающее содержимое возвращает сохранённый чек.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 256 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReceipt'
+      responses:
+        '201':
+          description: Новый чек сохранён.
+          headers:
+            Location:
+              description: Относительный путь сохранённого чека.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '200':
+          description: Повтор ранее сохранённого чека.
+          headers:
+            Location:
+              description: Относительный путь сохранённого чека.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '400':
+          description: Некорректное тело запроса или поле чека.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Реквизиты совпадают с сохранённым чеком, содержимое отличается.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, receipt_id]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: receipt_payload_conflict}
+                  receipt_id: {type: string, format: uuid}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/receipts/{id}:
+    get:
+      operationId: getReceipt
+      summary: Прочитать чек и его позиции
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Сохранённый чек с позициями в исходном порядке.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или чек недоступен аккаунту.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: receipt_not_found}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals:
     post:
       operationId: createMeal
@@ -711,6 +798,83 @@ components:
       format: int64
       minimum: 1
       maximum: 9223372036854775807
+    FiscalReceiptIdentity:
+      type: object
+      required: [fn, fd, fp]
+      additionalProperties: false
+      properties:
+        fn:
+          type: string
+          pattern: '^[0-9]{1,20}$'
+          description: Номер фискального накопителя.
+        fd:
+          type: string
+          pattern: '^[0-9]{1,20}$'
+          description: Номер фискального документа.
+        fp:
+          type: string
+          pattern: '^[0-9]{1,20}$'
+          description: Фискальный признак документа.
+    ReceiptItem:
+      type: object
+      required: [name, quantity_milli, quantity_unit]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          pattern: '^[^\u0000]+$'
+          description: Название позиции длиной до 160 символов после удаления пробелов по краям.
+        quantity_milli:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9223372036854775807
+          description: Количество в тысячных долях единицы. 1500 означает полторы единицы.
+        quantity_unit:
+          type: string
+          enum: [piece, g, ml]
+        line_total_kopecks:
+          type: [integer, 'null']
+          format: int64
+          minimum: 0
+          maximum: 9223372036854775807
+          description: Итоговая цена всей позиции в копейках. Неизвестную цену можно опустить или передать как null.
+    ReceiptItemList:
+      type: array
+      minItems: 1
+      maxItems: 100
+      items:
+        $ref: '#/components/schemas/ReceiptItem'
+    CreateReceipt:
+      type: object
+      required: [fiscal_identity, purchased_at, items]
+      additionalProperties: false
+      properties:
+        fiscal_identity:
+          $ref: '#/components/schemas/FiscalReceiptIdentity'
+        purchased_at:
+          type: string
+          format: date-time
+          description: Время покупки с часовым поясом. Сервер приводит его к UTC с точностью до микросекунд.
+        store_name:
+          type: string
+          pattern: '^[^\u0000]*$'
+          description: Название магазина длиной до 160 символов после удаления пробелов по краям.
+        items:
+          $ref: '#/components/schemas/ReceiptItemList'
+    Receipt:
+      type: object
+      required: [id, fiscal_identity, purchased_at, items]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        fiscal_identity:
+          $ref: '#/components/schemas/FiscalReceiptIdentity'
+        purchased_at: {type: string, format: date-time}
+        store_name: {type: string, maxLength: 160}
+        items:
+          $ref: '#/components/schemas/ReceiptItemList'
     CreateMeal:
       type: object
       required: [name, date, grams]
@@ -805,7 +969,7 @@ components:
         code: {type: string, const: invalid_request}
         field:
           type: string
-          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, composition_version_id, revision, scopes]
+          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, composition_version_id, revision, scopes, fiscal_identity, purchased_at, store_name, items, quantity_milli, quantity_unit, line_total_kopecks]
     OperationKeyReusedError:
       type: object
       required: [code]
