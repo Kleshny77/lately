@@ -4,24 +4,48 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 
+internal data class CachedHistory(
+    val meals: List<MealEntry>,
+    val pendingPortionCorrections: List<PortionCorrectionCommand>,
+)
+
 internal class HistoryCache(private val databasePath: String) {
     private val driver = BundledSQLiteDriver()
 
     fun cursor(scope: CacheScope): String? = database { it.readCursor(scope) }
 
-    fun meals(scope: CacheScope): List<MealEntry> = database { db ->
-        db.prepare(
-            """
-            SELECT payload FROM synced_meal WHERE origin = ? AND account_id = ?
-            ORDER BY event_date DESC, rtrim(recorded_at, 'Z') DESC, meal_id
-            """.trimIndent(),
-        ).use { statement ->
-            statement.bindScope(scope)
-            buildList {
-                while (statement.step()) {
-                    add(historyJson.decodeFromString<MealEntry>(statement.getText(0)))
-                }
+    fun history(scope: CacheScope): CachedHistory = database { db ->
+        CachedHistory(db.readMeals(scope), db.readPendingPortionCorrections(scope))
+    }
+
+    fun enqueuePortionCorrection(scope: CacheScope, command: PortionCorrectionCommand): Boolean = database { db ->
+        db.writeTransaction {
+            val existing = db.prepare(
+                """
+                SELECT operation_key, meal_id, grams, expected_revision FROM pending_portion_correction
+                WHERE origin = ? AND account_id = ? AND operation_key = ?
+                """.trimIndent(),
+            ).use { statement ->
+                statement.bindScope(scope)
+                statement.bindText(3, command.idempotencyKey)
+                if (statement.step()) statement.readPortionCorrection() else null
             }
+            if (existing != null) return@writeTransaction existing == command
+
+            db.prepare(
+                """
+                INSERT INTO pending_portion_correction (origin, account_id, operation_key, meal_id, grams, expected_revision)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+            ).use { statement ->
+                statement.bindScope(scope)
+                statement.bindText(3, command.idempotencyKey)
+                statement.bindText(4, command.mealId)
+                statement.bindLong(5, command.grams.toLong())
+                statement.bindLong(6, command.expectedRevision)
+                statement.step()
+            }
+            true
         }
     }
 
@@ -60,7 +84,7 @@ internal class HistoryCache(private val databasePath: String) {
         }
     }
 
-    fun clear(scope: CacheScope) = database { db ->
+    fun clearSyncedHistory(scope: CacheScope): Unit = database { db ->
         db.writeTransaction {
             db.deleteMeals(scope)
             db.prepare("DELETE FROM history_cursor WHERE origin = ? AND account_id = ?").use {
@@ -95,6 +119,20 @@ internal class HistoryCache(private val databasePath: String) {
             )
             """.trimIndent(),
         )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_portion_correction (
+                id INTEGER PRIMARY KEY,
+                origin TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                operation_key TEXT NOT NULL,
+                meal_id TEXT NOT NULL,
+                grams INTEGER NOT NULL,
+                expected_revision INTEGER NOT NULL,
+                UNIQUE (origin, account_id, operation_key)
+            )
+            """.trimIndent(),
+        )
         block(db)
     }
 }
@@ -110,6 +148,39 @@ private fun SQLiteStatement.bindScope(scope: CacheScope) {
     bindText(1, scope.origin)
     bindText(2, scope.accountID)
 }
+
+private fun SQLiteConnection.readMeals(scope: CacheScope): List<MealEntry> = prepare(
+    """
+    SELECT payload FROM synced_meal WHERE origin = ? AND account_id = ?
+    ORDER BY event_date DESC, rtrim(recorded_at, 'Z') DESC, meal_id
+    """.trimIndent(),
+).use { statement ->
+    statement.bindScope(scope)
+    buildList {
+        while (statement.step()) {
+            add(historyJson.decodeFromString<MealEntry>(statement.getText(0)))
+        }
+    }
+}
+
+private fun SQLiteConnection.readPendingPortionCorrections(scope: CacheScope): List<PortionCorrectionCommand> = prepare(
+    """
+    SELECT operation_key, meal_id, grams, expected_revision FROM pending_portion_correction
+    WHERE origin = ? AND account_id = ? ORDER BY id
+    """.trimIndent(),
+).use { statement ->
+    statement.bindScope(scope)
+    buildList {
+        while (statement.step()) add(statement.readPortionCorrection())
+    }
+}
+
+private fun SQLiteStatement.readPortionCorrection(): PortionCorrectionCommand = PortionCorrectionCommand(
+    mealId = getText(1),
+    grams = getLong(2).toInt(),
+    expectedRevision = getLong(3),
+    idempotencyKey = getText(0),
+)
 
 private fun SQLiteStatement.saveMeal(scope: CacheScope, meal: MealEntry) {
     bindScope(scope)
@@ -151,11 +222,12 @@ private fun SQLiteConnection.execute(sql: String) {
     prepare(sql).use { it.step() }
 }
 
-private fun SQLiteConnection.writeTransaction(block: () -> Unit) {
+private fun <T> SQLiteConnection.writeTransaction(block: () -> T): T {
     execute("BEGIN IMMEDIATE")
     try {
-        block()
+        val result = block()
         execute("COMMIT")
+        return result
     } catch (failure: Throwable) {
         try {
             execute("ROLLBACK")

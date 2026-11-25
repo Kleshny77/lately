@@ -23,6 +23,7 @@ data class HistoryState(
     val signedIn: Boolean,
     val meals: List<MealEntry>,
     val status: HistoryStatus,
+    val pendingPortionCorrections: List<PortionCorrectionCommand> = emptyList(),
 )
 
 data class PortionCorrectionCommand(
@@ -31,6 +32,14 @@ data class PortionCorrectionCommand(
     val expectedRevision: Long,
     val idempotencyKey: String,
 )
+
+enum class PortionCorrectionEnqueueResult {
+    SAVED,
+    INVALID_REQUEST,
+    AUTH_REQUIRED,
+    OPERATION_KEY_REUSED,
+    STORAGE_ERROR,
+}
 
 sealed class PortionCorrectionResult {
     // A replay can return an earlier receipt than the version in the synchronized history.
@@ -48,6 +57,13 @@ enum class PortionCorrectionRejection {
     MEAL_NOT_FOUND,
     OPERATION_KEY_REUSED,
 }
+
+internal fun canonicalMealId(mealId: String): String? = mealId.lowercase().takeIf(mealIdFormat::matches)
+
+internal fun isValidOperationKey(key: String): Boolean = operationKeyFormat.matches(key)
+
+private val mealIdFormat = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+private val operationKeyFormat = Regex("[A-Za-z0-9._-]{1,100}")
 
 @Serializable
 data class MealEntry(
