@@ -130,30 +130,36 @@ func (s *Store) ReceiveStockLot(ctx context.Context, account string, input Recei
 }
 
 func recordStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, debit StockDebit) error {
-	tag, err := tx.Exec(ctx, `UPDATE inventory_lots SET remaining_quantity_milli = remaining_quantity_milli - $3
-		WHERE account_id = $1 AND id = $2 AND remaining_quantity_milli >= $3 AND quantity_unit = $4`,
-		account, debit.LotID, debit.QuantityMilli, debit.QuantityUnit)
-	if err != nil {
+	if _, err := debitStockLot(ctx, tx, account, debit); err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		var unit string
-		err := tx.QueryRow(ctx, `SELECT quantity_unit FROM inventory_lots WHERE account_id = $1 AND id = $2`,
-			account, debit.LotID).Scan(&unit)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			return ErrStockLotNotFound
-		case err != nil:
-			return err
-		case unit != debit.QuantityUnit:
-			return ErrStockUnitMismatch
-		default:
-			return ErrInsufficientStock
-		}
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO meal_stock_debits (account_id, meal_id, lot_id, quantity_milli)
+	_, err := tx.Exec(ctx, `INSERT INTO meal_stock_debits (account_id, meal_id, lot_id, quantity_milli)
 		VALUES ($1, $2, $3, $4)`, account, mealID, debit.LotID, debit.QuantityMilli)
 	return err
+}
+
+func debitStockLot(ctx context.Context, tx pgx.Tx, account string, debit StockDebit) (int64, error) {
+	var remaining int64
+	err := tx.QueryRow(ctx, `UPDATE inventory_lots SET remaining_quantity_milli = remaining_quantity_milli - $3
+		WHERE account_id = $1 AND id = $2 AND remaining_quantity_milli >= $3 AND quantity_unit = $4
+		RETURNING remaining_quantity_milli`, account, debit.LotID, debit.QuantityMilli, debit.QuantityUnit).Scan(&remaining)
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return remaining, err
+	}
+
+	var unit string
+	err = tx.QueryRow(ctx, `SELECT quantity_unit FROM inventory_lots WHERE account_id = $1 AND id = $2`,
+		account, debit.LotID).Scan(&unit)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return 0, ErrStockLotNotFound
+	case err != nil:
+		return 0, err
+	case unit != debit.QuantityUnit:
+		return 0, ErrStockUnitMismatch
+	default:
+		return 0, ErrInsufficientStock
+	}
 }
 
 func restoreStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string) error {

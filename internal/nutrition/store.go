@@ -54,6 +54,9 @@ var pendingStockSchema string
 //go:embed schema_stock_counts.sql
 var stockCountsSchema string
 
+//go:embed schema_stock_adjustments.sql
+var stockAdjustmentsSchema string
+
 var (
 	ErrNotFound            = errors.New("meal not found")
 	ErrOperationReuse      = errors.New("operation ID was already used for another command")
@@ -118,7 +121,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		migrations := [...]string{
 			initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
 			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
-			pendingStockSchema, stockCountsSchema,
+			pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -252,8 +255,8 @@ func readChangedMeal(ctx context.Context, tx pgx.Tx, account, id string, changed
 	return Meal{}, VersionConflict{Current: current}
 }
 
-// All meal writes and deferred inventory debits take this lock before reading current state.
-func lockMealAccount(ctx context.Context, tx pgx.Tx, account string) error {
+// Meal mutations and stock debits take this lock before reading current state.
+func lockAccountWrites(ctx context.Context, tx pgx.Tx, account string) error {
 	var id string
 	return tx.QueryRow(ctx, `SELECT id FROM accounts WHERE id=$1 FOR UPDATE`, account).Scan(&id)
 }
@@ -266,7 +269,7 @@ func (s *Store) apply(ctx context.Context, account, operation, command string, i
 	fingerprint := sha256.Sum256(append([]byte(command+"\n"), encoded...))
 	var result Meal
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		if err := lockMealAccount(ctx, tx, account); err != nil {
+		if err := lockAccountWrites(ctx, tx, account); err != nil {
 			return err
 		}
 		var previousFingerprint, snapshot []byte
