@@ -26,6 +26,23 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    suspend fun correctPortion(command: PortionCorrectionCommand): PortionCorrectionResult =
+        serialized(onFailure = { PortionCorrectionResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized PortionCorrectionResult.Rejected(
+                PortionCorrectionRejection.AUTH_REQUIRED,
+            )
+            val receipt = try {
+                api.correctPortion(session, command)
+            } catch (_: AuthenticationRequired) {
+                return@serialized PortionCorrectionResult.Rejected(PortionCorrectionRejection.AUTH_REQUIRED)
+            } catch (failure: CorrectionRejected) {
+                return@serialized PortionCorrectionResult.Rejected(failure.reason)
+            } catch (failure: CorrectionRevisionConflict) {
+                return@serialized PortionCorrectionResult.RevisionConflict(failure.current)
+            }
+            PortionCorrectionResult.Accepted(receipt, synchronize(session))
+        }
+
     suspend fun signIn(baseUrl: String, credential: String): HistoryState = serialized {
         val oldSession = recoverableSession()
         val newSession = try {
@@ -144,6 +161,9 @@ class HistoryClient internal constructor(
     }
 
     private suspend fun serialized(block: suspend () -> HistoryState): HistoryState =
+        serialized(onFailure = { HistoryState(signedIn = false, meals = emptyList(), status = HistoryStatus.ERROR) }, block)
+
+    private suspend fun <T> serialized(onFailure: () -> T, block: suspend () -> T): T =
         lock.withLock {
             withContext(Dispatchers.Default) {
                 try {
@@ -151,7 +171,7 @@ class HistoryClient internal constructor(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    HistoryState(signedIn = false, meals = emptyList(), status = HistoryStatus.ERROR)
+                    onFailure()
                 }
             }
         }
