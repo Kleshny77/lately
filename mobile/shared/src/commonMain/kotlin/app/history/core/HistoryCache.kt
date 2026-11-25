@@ -63,23 +63,33 @@ internal class HistoryCache(private val databasePath: String) {
         }
     }
 
-    fun removePortionCorrection(scope: CacheScope, queued: QueuedPortionCorrection): Unit = database { db ->
-        val command = queued.command
+    fun removePortionCorrection(scope: CacheScope, queued: QueuedPortionCorrection): Boolean = database { db ->
         db.prepare(
-            """
-            DELETE FROM pending_portion_correction
-            WHERE origin = ? AND account_id = ? AND id = ? AND operation_key = ?
-              AND meal_id = ? AND grams = ? AND expected_revision = ?
-            """.trimIndent(),
+            "DELETE FROM pending_portion_correction WHERE $pendingPortionCorrectionCondition",
         ).use { statement ->
-            statement.bindScope(scope)
-            statement.bindLong(3, queued.rowId)
-            statement.bindText(4, command.idempotencyKey)
-            statement.bindText(5, command.mealId)
-            statement.bindLong(6, command.grams.toLong())
-            statement.bindLong(7, command.expectedRevision)
+            statement.bindQueuedPortionCorrection(scope, queued, startIndex = 1)
             statement.step()
         }
+        db.changedOneRow()
+    }
+
+    fun replacePortionCorrection(
+        scope: CacheScope,
+        queued: QueuedPortionCorrection,
+        replacement: PortionCorrectionCommand,
+    ): Boolean = database { db ->
+        db.prepare(
+            """
+            UPDATE pending_portion_correction SET operation_key = ?, expected_revision = ?
+            WHERE $pendingPortionCorrectionCondition
+            """.trimIndent(),
+        ).use { statement ->
+            statement.bindText(1, replacement.idempotencyKey)
+            statement.bindLong(2, replacement.expectedRevision)
+            statement.bindQueuedPortionCorrection(scope, queued, startIndex = 3)
+            statement.step()
+        }
+        db.changedOneRow()
     }
 
     fun replace(scope: CacheScope, expectedCursor: String?, snapshot: Snapshot) = database { db ->
@@ -176,6 +186,31 @@ private val upsertMeal = """
     ON CONFLICT (origin, account_id, meal_id) DO UPDATE SET
         event_date = excluded.event_date, recorded_at = excluded.recorded_at, payload = excluded.payload
 """.trimIndent()
+
+private val pendingPortionCorrectionCondition = """
+    origin = ? AND account_id = ? AND id = ? AND operation_key = ?
+        AND meal_id = ? AND grams = ? AND expected_revision = ?
+""".trimIndent()
+
+private fun SQLiteStatement.bindQueuedPortionCorrection(
+    scope: CacheScope,
+    queued: QueuedPortionCorrection,
+    startIndex: Int,
+) {
+    val command = queued.command
+    bindText(startIndex, scope.origin)
+    bindText(startIndex + 1, scope.accountID)
+    bindLong(startIndex + 2, queued.rowId)
+    bindText(startIndex + 3, command.idempotencyKey)
+    bindText(startIndex + 4, command.mealId)
+    bindLong(startIndex + 5, command.grams.toLong())
+    bindLong(startIndex + 6, command.expectedRevision)
+}
+
+private fun SQLiteConnection.changedOneRow(): Boolean = prepare("SELECT changes()").use { statement ->
+    check(statement.step())
+    statement.getLong(0) == 1L
+}
 
 private fun SQLiteStatement.bindScope(scope: CacheScope) {
     bindText(1, scope.origin)

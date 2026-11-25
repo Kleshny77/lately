@@ -59,13 +59,40 @@ sealed class PendingPortionCorrectionResult {
     /**
      * [removedFromQueue] confirms that the original draft is absent, even if another client already
      * removed it. Replacements stay queued. An accepted receipt still confirms the write when queue
-     * storage is unavailable.
+     * storage is unavailable. [conflict] carries the draft and the newer server record when this
+     * attempt can be resolved by a user choice.
      */
     data class Attempted(
         val command: PortionCorrectionCommand,
         val result: PortionCorrectionResult,
         val removedFromQueue: Boolean,
+        val conflict: PendingPortionConflict? = null,
     ) : PendingPortionCorrectionResult()
+}
+
+class PendingPortionConflict internal constructor(
+    internal val scope: CacheScope,
+    internal val queued: QueuedPortionCorrection,
+    val current: MealEntry,
+) {
+    val command: PortionCorrectionCommand get() = queued.command
+}
+
+enum class PendingPortionConflictChoice {
+    KEEP_SERVER,
+    KEEP_DRAFT,
+}
+
+sealed class PendingPortionConflictResolution {
+    /**
+     * The draft was discarded. If journal refresh fails, [history] can still contain cached data;
+     * its status describes the refresh. The observed server record remains in [PendingPortionConflict.current].
+     */
+    data class KeptServer(val history: HistoryState) : PendingPortionConflictResolution()
+    data class Retried(val attempt: PendingPortionCorrectionResult.Attempted) : PendingPortionConflictResolution()
+    data object StaleConflict : PendingPortionConflictResolution()
+    data object AuthRequired : PendingPortionConflictResolution()
+    data object StorageError : PendingPortionConflictResolution()
 }
 
 enum class PortionCorrectionRejection {
