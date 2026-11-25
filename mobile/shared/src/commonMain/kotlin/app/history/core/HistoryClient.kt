@@ -3,6 +3,8 @@ package app.history.core
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -47,16 +49,36 @@ class HistoryClient internal constructor(
             val session = readSession() ?: return@serialized PortionCorrectionResult.Rejected(
                 PortionCorrectionRejection.AUTH_REQUIRED,
             )
-            val receipt = try {
-                api.correctPortion(session, command)
-            } catch (_: AuthenticationRequired) {
-                return@serialized PortionCorrectionResult.Rejected(PortionCorrectionRejection.AUTH_REQUIRED)
-            } catch (failure: CorrectionRejected) {
-                return@serialized PortionCorrectionResult.Rejected(failure.reason)
-            } catch (failure: CorrectionRevisionConflict) {
-                return@serialized PortionCorrectionResult.RevisionConflict(failure.current)
+            submitPortionCorrection(session, command)
+        }
+
+    /**
+     * Attempts the oldest draft for the active account and server. Cancellation before a validated
+     * receipt keeps the draft queued. Once received, the draft can be removed even if the subsequent
+     * history refresh is interrupted.
+     */
+    suspend fun sendNextPendingPortionCorrection(): PendingPortionCorrectionResult =
+        serialized(onFailure = { PendingPortionCorrectionResult.StorageError }) {
+            val session = readSession() ?: return@serialized PendingPortionCorrectionResult.AuthRequired
+            val scope = session.scope()
+            val queued = cache.nextPortionCorrection(scope) ?: return@serialized PendingPortionCorrectionResult.NoPending
+            val command = queued.command
+            var removed = false
+            val result = submitPortionCorrection(session, command) { receipt ->
+                check(
+                    receipt.grams == command.grams && receipt.revision > 0 &&
+                        receipt.revision - 1 == command.expectedRevision,
+                )
+                try {
+                    cache.removePortionCorrection(scope, queued)
+                    removed = true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Retry with the same operation key if the acknowledged command is still queued.
+                }
             }
-            PortionCorrectionResult.Accepted(receipt, synchronize(session))
+            PendingPortionCorrectionResult.Attempted(command, result, removed)
         }
 
     suspend fun signIn(baseUrl: String, credential: String): HistoryState = serialized {
@@ -104,6 +126,30 @@ class HistoryClient internal constructor(
             }
         }
         signedOut()
+    }
+
+    private suspend fun submitPortionCorrection(
+        session: StoredSession,
+        command: PortionCorrectionCommand,
+        onReceipt: (MealEntry) -> Unit = {},
+    ): PortionCorrectionResult {
+        val receipt = try {
+            val acknowledged = api.correctPortion(session, command)
+            currentCoroutineContext().ensureActive()
+            onReceipt(acknowledged)
+            acknowledged
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: AuthenticationRequired) {
+            return PortionCorrectionResult.Rejected(PortionCorrectionRejection.AUTH_REQUIRED)
+        } catch (failure: CorrectionRejected) {
+            return PortionCorrectionResult.Rejected(failure.reason)
+        } catch (failure: CorrectionRevisionConflict) {
+            return PortionCorrectionResult.RevisionConflict(failure.current)
+        } catch (_: Exception) {
+            return PortionCorrectionResult.Unconfirmed
+        }
+        return PortionCorrectionResult.Accepted(receipt, synchronize(session))
     }
 
     private suspend fun synchronize(session: StoredSession): HistoryState {

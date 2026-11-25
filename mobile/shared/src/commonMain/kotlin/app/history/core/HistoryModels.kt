@@ -51,6 +51,23 @@ sealed class PortionCorrectionResult {
     data object Unconfirmed : PortionCorrectionResult()
 }
 
+sealed class PendingPortionCorrectionResult {
+    data object NoPending : PendingPortionCorrectionResult()
+    data object AuthRequired : PendingPortionCorrectionResult()
+    data object StorageError : PendingPortionCorrectionResult()
+
+    /**
+     * [removedFromQueue] confirms that the original draft is absent, even if another client already
+     * removed it. Replacements stay queued. An accepted receipt still confirms the write when queue
+     * storage is unavailable.
+     */
+    data class Attempted(
+        val command: PortionCorrectionCommand,
+        val result: PortionCorrectionResult,
+        val removedFromQueue: Boolean,
+    ) : PendingPortionCorrectionResult()
+}
+
 enum class PortionCorrectionRejection {
     INVALID_REQUEST,
     AUTH_REQUIRED,
