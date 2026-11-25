@@ -33,3 +33,33 @@ func TestLocalMCPTokenHash(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMCPOAuthSettings(t *testing.T) {
+	const resource = "https://mcp.example.test/mcp"
+	const appClient = "lately-app"
+	const oauthClient = "lately-claude"
+
+	for _, tt := range []struct {
+		name, mode, resource, clientID string
+		wantError                      bool
+	}{
+		{"disabled in development", "development", "", "", false},
+		{"disabled in oidc", "oidc", "", "", false},
+		{"enabled in oidc", "oidc", resource, oauthClient, false},
+		{"development disallowed", "development", resource, oauthClient, true},
+		{"client missing", "oidc", resource, "", true},
+		{"resource missing", "oidc", "", oauthClient, true},
+		{"wrong path", "oidc", "https://mcp.example.test/rest", oauthClient, true},
+		{"insecure scheme", "oidc", "http://mcp.example.test/mcp", oauthClient, true},
+		{"query disallowed", "oidc", resource + "?unexpected=yes", oauthClient, true},
+		{"first-party client disallowed", "oidc", resource, appClient, true},
+		{"whitespace disallowed", "oidc", resource, " " + oauthClient, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateMCPOAuthSettings(tt.mode, tt.resource, tt.clientID, appClient)
+			if (err != nil) != tt.wantError {
+				t.Fatalf("validateMCPOAuthSettings() error = %v, want error = %t", err, tt.wantError)
+			}
+		})
+	}
+}
