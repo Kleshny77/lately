@@ -27,6 +27,7 @@ const (
 	mcpWriteHashSetting     = "DAILY_MCP_WRITE_TOKEN_SHA256"
 	mcpOAuthResourceSetting = "DAILY_MCP_OAUTH_RESOURCE_URL"
 	mcpOAuthClientSetting   = "DAILY_MCP_OAUTH_CLIENT_ID"
+	mcpOAuthSubjectSetting  = "DAILY_MCP_OAUTH_SUBJECT"
 )
 
 func main() {
@@ -58,7 +59,8 @@ func run() error {
 		return err
 	}
 	mcpResource, mcpClientID := os.Getenv(mcpOAuthResourceSetting), os.Getenv(mcpOAuthClientSetting)
-	if err := validateMCPOAuthSettings(authMode, mcpResource, mcpClientID, os.Getenv("DAILY_OIDC_CLIENT_ID")); err != nil {
+	mcpSubject := os.Getenv(mcpOAuthSubjectSetting)
+	if err := validateMCPOAuthSettings(authMode, mcpResource, mcpClientID, os.Getenv("DAILY_OIDC_CLIENT_ID"), mcpSubject); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -67,14 +69,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	var oauthMCP http.Handler
+	issuer := os.Getenv("DAILY_OIDC_ISSUER")
+	var mcpVerifier *mcpauth.Verifier
 	if mcpResource != "" {
-		issuer := os.Getenv("DAILY_OIDC_ISSUER")
-		mcpVerifier, err := mcpauth.NewVerifier(ctx, issuer, mcpResource, mcpClientID, nil)
-		if err != nil {
-			return err
-		}
-		oauthMCP, err = httpapi.NewOAuthMCPHandler(mcpResource, issuer, mcpVerifier)
+		mcpVerifier, err = mcpauth.NewVerifier(ctx, issuer, mcpResource, mcpClientID, nil)
 		if err != nil {
 			return err
 		}
@@ -94,11 +92,28 @@ func run() error {
 		}
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/", httpapi.NewHandler(store, accounts.NewService(pool, verifier, devAccount)))
+	sessions := accounts.NewService(pool, verifier, devAccount)
+	mux.Handle("/", httpapi.NewHandler(store, sessions))
 	if mcpReadHash != nil || mcpWriteHash != nil {
 		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, mcpReadHash, mcpWriteHash))
 	}
-	if oauthMCP != nil {
+	if mcpVerifier != nil {
+		var resolver httpapi.OAuthMCPGrantResolver
+		if mcpSubject != "" {
+			binding := mcpauth.GrantBinding{
+				Issuer:   issuer,
+				Subject:  mcpSubject,
+				ClientID: mcpClientID,
+				Resource: mcpResource,
+			}
+			grants := mcpauth.NewGrantStore(pool)
+			resolver = ownerGrantResolver{subject: mcpSubject, store: grants}
+			mux.Handle(httpapi.MCPGrantPath, httpapi.NewMCPGrantManagementHandler(sessions, binding, grants))
+		}
+		oauthMCP, err := httpapi.NewOAuthMCPHandler(mcpResource, issuer, mcpVerifier, resolver)
+		if err != nil {
+			return err
+		}
 		mux.Handle("/mcp", oauthMCP)
 		mux.Handle(httpapi.MCPOAuthMetadataPath, oauthMCP)
 	}
@@ -133,8 +148,23 @@ func run() error {
 	return err
 }
 
-func validateMCPOAuthSettings(authMode, resource, clientID, appClientID string) error {
+type ownerGrantResolver struct {
+	subject string
+	store   httpapi.OAuthMCPGrantResolver
+}
+
+func (r ownerGrantResolver) Resolve(ctx context.Context, resource string, principal mcpauth.Principal) (mcpauth.Grant, error) {
+	if principal.Subject != r.subject {
+		return mcpauth.Grant{}, mcpauth.ErrGrantDenied
+	}
+	return r.store.Resolve(ctx, resource, principal)
+}
+
+func validateMCPOAuthSettings(authMode, resource, clientID, appClientID, subject string) error {
 	if resource == "" && clientID == "" {
+		if subject != "" {
+			return fmt.Errorf("%s requires the MCP OAuth profile", mcpOAuthSubjectSetting)
+		}
 		return nil
 	}
 	if authMode != "oidc" {
@@ -148,6 +178,9 @@ func validateMCPOAuthSettings(authMode, resource, clientID, appClientID string) 
 	}
 	if strings.TrimSpace(clientID) != clientID || clientID == appClientID {
 		return fmt.Errorf("%s must name a separate OAuth client", mcpOAuthClientSetting)
+	}
+	if subject != "" && !mcpauth.ValidGrantSubject(subject) {
+		return fmt.Errorf("%s must be a valid OAuth subject", mcpOAuthSubjectSetting)
 	}
 	return nil
 }
