@@ -7,6 +7,7 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
 import io.ktor.http.encodedPath
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
@@ -15,9 +16,136 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class HistoryClientTest {
+    @Test
+    fun repeatsTheSameCorrectionAndKeepsNewerSynchronizedHistory() = runTest {
+        withDatabase { path ->
+            val requests = mutableListOf<Pair<String, String>>()
+            val newer = mealAfterCorrection.copy(grams = 20, proteinMg = 2520, revision = 3)
+            var newerAvailable = false
+            val engine = MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/auth/sessions" -> respond(sessionJSON, HttpStatusCode.Created)
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("25", listOf(mealBeforeCorrection))))
+                    correctionPath -> {
+                        assertEquals(HttpMethod.Patch, request.method)
+                        assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                        val key = assertNotNull(request.headers["Idempotency-Key"])
+                        requests += key to (request.body as TextContent).text
+                        respond(historyJson.encodeToString(mealAfterCorrection))
+                    }
+                    "/v1/sync/changes" -> {
+                        val page = when (request.url.parameters["after"]) {
+                            "25" -> ChangePage("26", listOf(Change("26", "upsert", correction.mealId, mealAfterCorrection)), false)
+                            "26" -> if (newerAvailable) {
+                                ChangePage("27", listOf(Change("27", "upsert", correction.mealId, newer)), false)
+                            } else {
+                                ChangePage("26", emptyList(), false)
+                            }
+                            "27" -> ChangePage("27", emptyList(), false)
+                            else -> error("Unexpected cursor")
+                        }
+                        respond(historyJson.encodeToString(page))
+                    }
+                    else -> error("Unexpected request")
+                }
+            }
+            withHttp(engine) { http ->
+                val client = historyClient(http, path, TestVault(), allowLocalHttp = true)
+                client.signIn(origin, "fixture")
+                val accepted = PortionCorrectionResult.Accepted(
+                    mealAfterCorrection, HistoryState(true, listOf(mealAfterCorrection), HistoryStatus.READY),
+                )
+                assertEquals(accepted, client.correctPortion(correction))
+                assertEquals(accepted, client.correctPortion(correction))
+                assertEquals(listOf(mealAfterCorrection), client.cached().meals)
+
+                newerAvailable = true
+                assertEquals(listOf(newer), client.refresh().meals)
+                assertEquals(
+                    PortionCorrectionResult.Accepted(mealAfterCorrection, HistoryState(true, listOf(newer), HistoryStatus.READY)),
+                    client.correctPortion(correction),
+                )
+                assertEquals(listOf(newer), client.cached().meals)
+                assertEquals(List(3) { "correct-portion-1" to """{"grams":28,"revision":1}""" }, requests)
+            }
+        }
+    }
+
+    @Test
+    fun separatesAnUnconfirmedWriteFromAnAcceptedWriteWithAnOutdatedCache() = runTest {
+        withDatabase { path ->
+            val requests = mutableListOf<String>()
+            var changeRequests = 0
+            val engine = MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/auth/sessions" -> respond(sessionJSON, HttpStatusCode.Created)
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("25", listOf(mealBeforeCorrection))))
+                    correctionPath -> {
+                        requests += assertNotNull(request.headers["Idempotency-Key"])
+                        if (requests.size == 1) throw IOException("correction response lost")
+                        respond(historyJson.encodeToString(mealAfterCorrection))
+                    }
+                    "/v1/sync/changes" -> {
+                        changeRequests++
+                        throw IOException("history unavailable")
+                    }
+                    else -> error("Unexpected request")
+                }
+            }
+            withHttp(engine) { http ->
+                val client = historyClient(http, path, TestVault(), allowLocalHttp = true)
+                client.signIn(origin, "fixture")
+                assertEquals(PortionCorrectionResult.Unconfirmed, client.correctPortion(correction))
+                assertEquals(0, changeRequests)
+                assertEquals(
+                    PortionCorrectionResult.Accepted(
+                        mealAfterCorrection, HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.OFFLINE),
+                    ),
+                    client.correctPortion(correction),
+                )
+                assertEquals(1, changeRequests)
+                assertEquals(listOf("correct-portion-1", "correct-portion-1"), requests)
+                assertEquals(listOf(mealBeforeCorrection), client.cached().meals)
+                assertEquals("25", HistoryCache(path).cursor(CacheScope(origin, accountID)))
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesARevisionConflictFromAReusedOperationKey() = runTest {
+        withDatabase { path ->
+            val engine = MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/auth/sessions" -> respond(sessionJSON, HttpStatusCode.Created)
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("25", listOf(mealBeforeCorrection))))
+                    correctionPath -> when (request.headers["Idempotency-Key"]) {
+                        "correct-portion-1" -> respond(
+                            """{"code":"revision_conflict","current":${historyJson.encodeToString(mealAfterCorrection)}}""",
+                            HttpStatusCode.Conflict,
+                        )
+                        "reused-key" -> respond("""{"code":"operation_id_reused"}""", HttpStatusCode.Conflict)
+                        else -> error("Unexpected key")
+                    }
+                    else -> error("Unexpected request")
+                }
+            }
+            withHttp(engine) { http ->
+                val client = historyClient(http, path, TestVault(), allowLocalHttp = true)
+                client.signIn(origin, "fixture")
+                assertEquals(PortionCorrectionResult.RevisionConflict(mealAfterCorrection), client.correctPortion(correction))
+                assertEquals(
+                    PortionCorrectionResult.Rejected(PortionCorrectionRejection.OPERATION_KEY_REUSED),
+                    client.correctPortion(correction.copy(idempotencyKey = "reused-key")),
+                )
+                assertEquals(listOf(mealBeforeCorrection), client.cached().meals)
+            }
+        }
+    }
+
     @Test
     fun loadsOfflineAfterReopenAndContinuesAtLastCommittedPage() = runTest {
         withDatabase { path ->
@@ -218,3 +346,8 @@ private val token = "a".repeat(43)
 private val sessionJSON = """{"account_id":"$accountID","access_token":"$token"}"""
 private val original = MealEntry("first", "Гречка", "2026-11-24", "2026-11-24T09:53:07Z", 56, 12600, 7056, 1)
 private val updated = original.copy(grams = 28, proteinMg = 3528, revision = 2)
+private const val correctionMealId = "0e4694f6-7d0a-40f1-95d5-998c720d631d"
+private const val correctionPath = "/v1/meals/$correctionMealId/portion"
+private val mealBeforeCorrection = original.copy(id = correctionMealId)
+private val mealAfterCorrection = updated.copy(id = correctionMealId)
+private val correction = PortionCorrectionCommand(correctionMealId, 28, 1, "correct-portion-1")

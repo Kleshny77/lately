@@ -6,7 +6,9 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.request.parameter
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
@@ -22,6 +24,8 @@ import kotlinx.io.IOException
 import kotlinx.serialization.Serializable
 
 private val localHosts = setOf("127.0.0.1", "localhost", "10.0.2.2")
+private val mealIdFormat = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+private val operationKeyFormat = Regex("[A-Za-z0-9._-]{1,100}")
 
 internal fun originFor(input: String, allowLocalHttp: Boolean): String {
     val address = input.trim()
@@ -56,6 +60,8 @@ internal fun HttpClientConfig<*>.configureHistoryHttp() {
 
 internal class AuthenticationRequired : Exception()
 internal class SnapshotRequired : Exception()
+internal class CorrectionRejected(val reason: PortionCorrectionRejection) : Exception()
+internal class CorrectionRevisionConflict(val current: MealEntry) : Exception()
 
 internal class HistoryApi(private val http: HttpClient) {
     suspend fun signIn(origin: String, credential: String): IssuedSession {
@@ -85,6 +91,40 @@ internal class HistoryApi(private val http: HttpClient) {
         return historyJson.decodeFromString(response.bodyAsText())
     }
 
+    suspend fun correctPortion(session: StoredSession, command: PortionCorrectionCommand): MealEntry {
+        val id = command.mealId.lowercase()
+        if (!mealIdFormat.matches(id)) throw CorrectionRejected(PortionCorrectionRejection.MEAL_NOT_FOUND)
+        if (!operationKeyFormat.matches(command.idempotencyKey)) {
+            throw CorrectionRejected(PortionCorrectionRejection.INVALID_REQUEST)
+        }
+
+        val response = http.patch("${session.origin}/v1/meals/$id/portion") {
+            bearerAuth(session.token)
+            header("Idempotency-Key", command.idempotencyKey)
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(CorrectionRequest(command.grams, command.expectedRevision)))
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> throw CorrectionRejected(PortionCorrectionRejection.INVALID_REQUEST)
+            HttpStatusCode.NotFound -> throw CorrectionRejected(PortionCorrectionRejection.MEAL_NOT_FOUND)
+            HttpStatusCode.Conflict -> {
+                val conflict = historyJson.decodeFromString<CorrectionConflict>(response.bodyAsText())
+                when (conflict.code) {
+                    "revision_conflict" -> {
+                        val current = checkNotNull(conflict.current)
+                        check(current.id == id)
+                        throw CorrectionRevisionConflict(current)
+                    }
+                    "operation_id_reused" -> throw CorrectionRejected(PortionCorrectionRejection.OPERATION_KEY_REUSED)
+                }
+            }
+        }
+        response.requireStatus(HttpStatusCode.OK)
+        return historyJson.decodeFromString<MealEntry>(response.bodyAsText()).also { receipt ->
+            check(receipt.id == id)
+        }
+    }
+
     suspend fun revoke(session: StoredSession) {
         val response = http.delete("${session.origin}/v1/auth/session") {
             bearerAuth(session.token)
@@ -106,3 +146,9 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 
 @Serializable
 private data class LoginRequest(val credential: String)
+
+@Serializable
+private data class CorrectionRequest(val grams: Int, val revision: Long)
+
+@Serializable
+private data class CorrectionConflict(val code: String, val current: MealEntry? = null)
