@@ -9,6 +9,8 @@ internal data class CachedHistory(
     val pendingPortionCorrections: List<PortionCorrectionCommand>,
 )
 
+internal data class QueuedPortionCorrection(val rowId: Long, val command: PortionCorrectionCommand)
+
 internal class HistoryCache(private val databasePath: String) {
     private val driver = BundledSQLiteDriver()
 
@@ -46,6 +48,37 @@ internal class HistoryCache(private val databasePath: String) {
                 statement.step()
             }
             true
+        }
+    }
+
+    fun nextPortionCorrection(scope: CacheScope): QueuedPortionCorrection? = database { db ->
+        db.prepare(
+            """
+            SELECT operation_key, meal_id, grams, expected_revision, id FROM pending_portion_correction
+            WHERE origin = ? AND account_id = ? ORDER BY id LIMIT 1
+            """.trimIndent(),
+        ).use { statement ->
+            statement.bindScope(scope)
+            if (statement.step()) QueuedPortionCorrection(statement.getLong(4), statement.readPortionCorrection()) else null
+        }
+    }
+
+    fun removePortionCorrection(scope: CacheScope, queued: QueuedPortionCorrection): Unit = database { db ->
+        val command = queued.command
+        db.prepare(
+            """
+            DELETE FROM pending_portion_correction
+            WHERE origin = ? AND account_id = ? AND id = ? AND operation_key = ?
+              AND meal_id = ? AND grams = ? AND expected_revision = ?
+            """.trimIndent(),
+        ).use { statement ->
+            statement.bindScope(scope)
+            statement.bindLong(3, queued.rowId)
+            statement.bindText(4, command.idempotencyKey)
+            statement.bindText(5, command.mealId)
+            statement.bindLong(6, command.grams.toLong())
+            statement.bindLong(7, command.expectedRevision)
+            statement.step()
         }
     }
 
