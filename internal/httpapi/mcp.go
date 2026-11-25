@@ -35,12 +35,13 @@ type correctMealPortionInput struct {
 
 // NewMealMCPHandler chooses the available tools from the credential on each request.
 func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, writeTokenHash *[sha256.Size]byte) http.Handler {
+	authorizedAccount := func(context.Context) string { return account }
 	var readTransport, writeTransport http.Handler
 	if readTokenHash != nil {
-		readTransport = newMealReadMCPTransport(store, func(context.Context) string { return account })
+		readTransport = newMealMCPTransport(store, authorizedAccount, true, false)
 	}
 	if writeTokenHash != nil {
-		writeTransport = newMealWriteMCPTransport(store, account)
+		writeTransport = newMealMCPTransport(store, authorizedAccount, false, true)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -61,8 +62,18 @@ func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, wr
 	})
 }
 
-func newMealReadMCPTransport(store *nutrition.Store, authorizedAccount func(context.Context) string) http.Handler {
+func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite bool) http.Handler {
 	server := newMealMCPServer()
+	if canRead {
+		registerMealReadTool(server, store, authorizedAccount)
+	}
+	if canWrite {
+		registerMealWriteTool(server, store, authorizedAccount)
+	}
+	return streamableMealMCP(server)
+}
+
+func registerMealReadTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_meal",
 		Description: "Read an existing meal by its ID, including its portion, protein and revision.",
@@ -85,11 +96,9 @@ func newMealReadMCPTransport(store *nutrition.Store, authorizedAccount func(cont
 		}
 		return nil, meal, nil
 	})
-	return streamableMealMCP(server)
 }
 
-func newMealWriteMCPTransport(store *nutrition.Store, account string) http.Handler {
-	server := newMealMCPServer()
+func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "correct_meal_portion",
 		Description: "Change the portion of an existing meal. For a retry, send the same meal ID, revision, grams and idempotency key. Resolve a revision conflict before sending a new correction.",
@@ -120,6 +129,10 @@ func newMealWriteMCPTransport(store *nutrition.Store, account string) http.Handl
 		if correction.Revision >= maxMCPRevision {
 			return nil, nutrition.Meal{}, mcpInvalidField("revision")
 		}
+		account := authorizedAccount(ctx)
+		if account == "" {
+			return nil, nutrition.Meal{}, mcpToolError(apiError{Code: "storage_error"})
+		}
 		meal, err := store.Correct(ctx, account, input.IdempotencyKey, id, correction)
 		if err != nil {
 			_, response := apiErrorResponse(err)
@@ -127,7 +140,6 @@ func newMealWriteMCPTransport(store *nutrition.Store, account string) http.Handl
 		}
 		return nil, meal, nil
 	})
-	return streamableMealMCP(server)
 }
 
 func mcpInvalidField(field string) error {
