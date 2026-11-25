@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -14,20 +15,54 @@ import (
 )
 
 const (
-	mcpReadTokenPrefix    = "mcp_read_"
-	mcpReadCredentialSize = 32
-	maxMCPRequestBytes    = 16 << 10
+	mcpReadTokenPrefix  = "mcp_read_"
+	mcpWriteTokenPrefix = "mcp_write_"
+	mcpCredentialSize   = 32
+	maxMCPRequestBytes  = 16 << 10
+	maxMCPRevision      = 1<<53 - 1
 )
 
 type getMealInput struct {
 	MealID string `json:"meal_id" jsonschema:"UUID of the meal to read"`
 }
 
-// NewMealMCPHandler exposes a single read operation for a trusted local account.
-func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash [sha256.Size]byte) http.Handler {
-	server := mcp.NewServer(&mcp.Implementation{Name: "lately", Version: "0.1.0"}, &mcp.ServerOptions{
-		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+type correctMealPortionInput struct {
+	MealID         string `json:"meal_id" jsonschema:"UUID of the meal to correct"`
+	Grams          int    `json:"grams" jsonschema:"New portion in grams from 1 through 100000"`
+	Revision       int64  `json:"revision" jsonschema:"Current revision of the meal"`
+	IdempotencyKey string `json:"idempotency_key" jsonschema:"Key for this specific correction. Reuse it only to retry the exact same command."`
+}
+
+// NewMealMCPHandler chooses the available tools from the credential on each request.
+func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, writeTokenHash *[sha256.Size]byte) http.Handler {
+	var readTransport, writeTransport http.Handler
+	if readTokenHash != nil {
+		readTransport = newMealReadMCPTransport(store, account)
+	}
+	if writeTokenHash != nil {
+		writeTransport = newMealWriteMCPTransport(store, account)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !validMCPOrigin(r) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		token, ok := bearerToken(r)
+		switch {
+		case ok && readTokenHash != nil && validMCPToken(token, mcpReadTokenPrefix, *readTokenHash):
+			readTransport.ServeHTTP(privateMCPResponse{w}, r)
+		case ok && writeTokenHash != nil && validMCPToken(token, mcpWriteTokenPrefix, *writeTokenHash):
+			writeTransport.ServeHTTP(privateMCPResponse{w}, r)
+		default:
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSON(w, http.StatusUnauthorized, apiError{Code: "unauthorized"})
+		}
 	})
+}
+
+func newMealReadMCPTransport(store *nutrition.Store, account string) http.Handler {
+	server := newMealMCPServer()
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_meal",
 		Description: "Read an existing meal by its ID, including its portion, protein and revision.",
@@ -46,26 +81,76 @@ func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash [sh
 		}
 		return nil, meal, nil
 	})
+	return streamableMealMCP(server)
+}
+
+func newMealWriteMCPTransport(store *nutrition.Store, account string) http.Handler {
+	server := newMealMCPServer()
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "correct_meal_portion",
+		Description: "Change the portion of an existing meal. For a retry, send the same meal ID, revision, grams and idempotency key. Resolve a revision conflict before sending a new correction.",
+		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ correctMealPortionInput) (*mcp.CallToolResult, nutrition.Meal, error) {
+		// The SDK normalizes JSON numbers through float64. Read the original
+		// arguments before using an integer as a compare-and-set precondition.
+		var input correctMealPortionInput
+		if err := json.Unmarshal(req.Params.Arguments, &input); err != nil {
+			var typeError *json.UnmarshalTypeError
+			if errors.As(err, &typeError) {
+				return nil, nutrition.Meal{}, mcpInvalidField(typeError.Field)
+			}
+			return nil, nutrition.Meal{}, mcpInvalidField("")
+		}
+		id, valid := normalizeMealID(input.MealID)
+		if !valid {
+			return nil, nutrition.Meal{}, mcpToolError(apiError{Code: "meal_not_found"})
+		}
+		if !operationPattern.MatchString(input.IdempotencyKey) {
+			return nil, nutrition.Meal{}, mcpInvalidField("idempotency_key")
+		}
+		correction := nutrition.CorrectPortion{Grams: input.Grams, Revision: input.Revision}
+		if field := invalidPortionField(correction); field != "" {
+			return nil, nutrition.Meal{}, mcpInvalidField(field)
+		}
+		// Keep the updated revision in the interoperable JSON integer range.
+		if correction.Revision >= maxMCPRevision {
+			return nil, nutrition.Meal{}, mcpInvalidField("revision")
+		}
+		meal, err := store.Correct(ctx, account, input.IdempotencyKey, id, correction)
+		if err != nil {
+			_, response := apiErrorResponse(err)
+			return nil, nutrition.Meal{}, mcpToolError(response)
+		}
+		return nil, meal, nil
+	})
+	return streamableMealMCP(server)
+}
+
+func mcpInvalidField(field string) error {
+	return mcpToolError(apiError{Code: "invalid_request", Field: field})
+}
+
+func mcpToolError(response apiError) error {
+	body, err := json.Marshal(response)
+	if err != nil {
+		return errors.New(`{"code":"storage_error"}`)
+	}
+	return errors.New(string(body))
+}
+
+func newMealMCPServer() *mcp.Server {
+	return mcp.NewServer(&mcp.Implementation{Name: "lately", Version: "0.1.0"}, &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+	})
+}
+
+func streamableMealMCP(server *mcp.Server) http.Handler {
 	// The SDK rejects non-loopback Host headers on loopback listeners.
-	transport := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		JSONResponse:                 true,
 		MaxRequestBodyBytes:          maxMCPRequestBytes,
 		PropagateRequestCancellation: true,
-	})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if !validMCPOrigin(r) {
-			http.Error(w, "Forbidden", http.StatusForbidden)
-			return
-		}
-		token, ok := bearerToken(r)
-		if !ok || !validMCPReadToken(token, readTokenHash) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeJSON(w, http.StatusUnauthorized, apiError{Code: "unauthorized"})
-			return
-		}
-		transport.ServeHTTP(privateMCPResponse{w}, r)
 	})
 }
 
@@ -97,12 +182,12 @@ func validMCPOrigin(r *http.Request) bool {
 	return len(origins) == 1 && origins[0] == scheme+"://"+r.Host
 }
 
-func validMCPReadToken(token string, expected [sha256.Size]byte) bool {
-	secret, ok := strings.CutPrefix(token, mcpReadTokenPrefix)
-	if !ok || len(secret) != base64.RawURLEncoding.EncodedLen(mcpReadCredentialSize) {
+func validMCPToken(token, prefix string, expected [sha256.Size]byte) bool {
+	secret, ok := strings.CutPrefix(token, prefix)
+	if !ok || len(secret) != base64.RawURLEncoding.EncodedLen(mcpCredentialSize) {
 		return false
 	}
-	var decoded [mcpReadCredentialSize]byte
+	var decoded [mcpCredentialSize]byte
 	if n, err := base64.RawURLEncoding.Strict().Decode(decoded[:], []byte(secret)); err != nil || n != len(decoded) {
 		return false
 	}

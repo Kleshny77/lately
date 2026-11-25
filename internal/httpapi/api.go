@@ -65,21 +65,28 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 }
 
 func writeError(w http.ResponseWriter, err error) {
+	status, response := apiErrorResponse(err)
+	if status == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+	}
+	writeJSON(w, status, response)
+}
+
+func apiErrorResponse(err error) (int, apiError) {
 	var conflict nutrition.VersionConflict
 	switch {
 	case errors.Is(err, accounts.ErrUnauthorized):
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		writeJSON(w, http.StatusUnauthorized, apiError{Code: "unauthorized"})
+		return http.StatusUnauthorized, apiError{Code: "unauthorized"}
 	case errors.As(err, &conflict):
-		writeJSON(w, http.StatusConflict, apiError{Code: "revision_conflict", Current: &conflict.Current})
+		return http.StatusConflict, apiError{Code: "revision_conflict", Current: &conflict.Current}
 	case errors.Is(err, nutrition.ErrOperationReuse):
-		writeJSON(w, http.StatusConflict, apiError{Code: "operation_id_reused"})
+		return http.StatusConflict, apiError{Code: "operation_id_reused"}
 	case errors.Is(err, nutrition.ErrNotFound):
-		writeJSON(w, http.StatusNotFound, apiError{Code: "meal_not_found"})
+		return http.StatusNotFound, apiError{Code: "meal_not_found"}
 	case errors.Is(err, nutrition.ErrSnapshotRequired):
-		writeJSON(w, http.StatusGone, apiError{Code: "snapshot_required"})
+		return http.StatusGone, apiError{Code: "snapshot_required"}
 	default:
-		writeJSON(w, http.StatusInternalServerError, apiError{Code: "storage_error"})
+		return http.StatusInternalServerError, apiError{Code: "storage_error"}
 	}
 }
 
@@ -158,12 +165,8 @@ func (a api) correctPortion(w http.ResponseWriter, r *http.Request, account stri
 	if !ok {
 		return
 	}
-	if !validGrams(input.Grams) {
-		invalid(w, "grams")
-		return
-	}
-	if input.Revision < 1 {
-		invalid(w, "revision")
+	if field := invalidPortionField(input); field != "" {
+		invalid(w, field)
 		return
 	}
 	meal, err := a.store.Correct(r.Context(), account, operation, id, input)
@@ -172,6 +175,17 @@ func (a api) correctPortion(w http.ResponseWriter, r *http.Request, account stri
 		return
 	}
 	writeJSON(w, http.StatusOK, meal)
+}
+
+func invalidPortionField(input nutrition.CorrectPortion) string {
+	switch {
+	case !validGrams(input.Grams):
+		return "grams"
+	case input.Revision < 1:
+		return "revision"
+	default:
+		return ""
+	}
 }
 
 func (a api) deleteMeal(w http.ResponseWriter, r *http.Request, account string) {
