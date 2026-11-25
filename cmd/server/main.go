@@ -11,18 +11,22 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lately/internal/accounts"
 	"lately/internal/httpapi"
+	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
 )
 
 const (
-	mcpReadHashSetting  = "DAILY_MCP_READ_TOKEN_SHA256"
-	mcpWriteHashSetting = "DAILY_MCP_WRITE_TOKEN_SHA256"
+	mcpReadHashSetting      = "DAILY_MCP_READ_TOKEN_SHA256"
+	mcpWriteHashSetting     = "DAILY_MCP_WRITE_TOKEN_SHA256"
+	mcpOAuthResourceSetting = "DAILY_MCP_OAUTH_RESOURCE_URL"
+	mcpOAuthClientSetting   = "DAILY_MCP_OAUTH_CLIENT_ID"
 )
 
 func main() {
@@ -53,11 +57,27 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	mcpResource, mcpClientID := os.Getenv(mcpOAuthResourceSetting), os.Getenv(mcpOAuthClientSetting)
+	if err := validateMCPOAuthSettings(authMode, mcpResource, mcpClientID, os.Getenv("DAILY_OIDC_CLIENT_ID")); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	verifier, devAccount, err := accountVerifier(ctx)
 	if err != nil {
 		return err
+	}
+	var oauthMCP http.Handler
+	if mcpResource != "" {
+		issuer := os.Getenv("DAILY_OIDC_ISSUER")
+		mcpVerifier, err := mcpauth.NewVerifier(ctx, issuer, mcpResource, mcpClientID, nil)
+		if err != nil {
+			return err
+		}
+		oauthMCP, err = httpapi.NewOAuthMCPHandler(mcpResource, issuer, mcpVerifier)
+		if err != nil {
+			return err
+		}
 	}
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
@@ -77,6 +97,10 @@ func run() error {
 	mux.Handle("/", httpapi.NewHandler(store, accounts.NewService(pool, verifier, devAccount)))
 	if mcpReadHash != nil || mcpWriteHash != nil {
 		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, mcpReadHash, mcpWriteHash))
+	}
+	if oauthMCP != nil {
+		mux.Handle("/mcp", oauthMCP)
+		mux.Handle(httpapi.MCPOAuthMetadataPath, oauthMCP)
 	}
 	server := &http.Server{
 		Handler: mux,
@@ -107,6 +131,25 @@ func run() error {
 		return <-shutdown
 	}
 	return err
+}
+
+func validateMCPOAuthSettings(authMode, resource, clientID, appClientID string) error {
+	if resource == "" && clientID == "" {
+		return nil
+	}
+	if authMode != "oidc" {
+		return fmt.Errorf("%s and %s require OIDC authentication", mcpOAuthResourceSetting, mcpOAuthClientSetting)
+	}
+	if resource == "" || clientID == "" {
+		return fmt.Errorf("set both %s and %s", mcpOAuthResourceSetting, mcpOAuthClientSetting)
+	}
+	if _, err := mcpauth.ParseResourceURL(resource); err != nil {
+		return fmt.Errorf("%s: %w", mcpOAuthResourceSetting, err)
+	}
+	if strings.TrimSpace(clientID) != clientID || clientID == appClientID {
+		return fmt.Errorf("%s must name a separate OAuth client", mcpOAuthClientSetting)
+	}
+	return nil
 }
 
 func localMCPTokenHash(authMode, setting, encoded string) (*[sha256.Size]byte, error) {
