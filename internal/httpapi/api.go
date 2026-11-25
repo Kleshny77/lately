@@ -43,6 +43,8 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("DELETE /v1/meals/{id}", api.withSession(api.deleteMeal))
 	mux.HandleFunc("PATCH /v1/meals/{id}/portion", api.withSession(api.correctPortion))
 	mux.HandleFunc("GET /v1/meals/{id}/revisions", api.withSession(api.getHistory))
+	mux.HandleFunc("GET /v1/meals/{id}/stock-debit", api.withSession(api.getMealStockDebit))
+	mux.HandleFunc("PUT /v1/meals/{id}/stock-debit", api.withSession(api.completeMealStockDebit))
 	mux.HandleFunc("POST /v1/products", api.withSession(api.createProduct))
 	mux.HandleFunc("GET /v1/products/from-purchases", api.withSession(api.resolvePurchasedProduct))
 	mux.HandleFunc("GET /v1/products/{id}", api.withSession(api.getProduct))
@@ -112,6 +114,10 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "stock_unit_mismatch"}
 	case errors.Is(err, nutrition.ErrInsufficientStock):
 		return http.StatusConflict, apiError{Code: "insufficient_stock"}
+	case errors.Is(err, nutrition.ErrStockDebitNotPending):
+		return http.StatusConflict, apiError{Code: "stock_debit_not_pending"}
+	case errors.Is(err, nutrition.ErrStockDebitAlreadyCompleted):
+		return http.StatusConflict, apiError{Code: "stock_debit_already_completed"}
 	case errors.Is(err, nutrition.ErrProductNotFound):
 		return http.StatusNotFound, apiError{Code: "product_not_found"}
 	case errors.Is(err, nutrition.ErrProductGTINConflict):

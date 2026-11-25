@@ -499,6 +499,8 @@ paths:
         При переданном `composition_version_id` белок берётся из выбранной версии состава.
         При переданном `stock_debit` списывает указанное количество из выбранной партии.
         Масса порции и количество списания задаются независимо.
+        Поле `stock_debit_pending_reason` позволяет записать приём пищи сразу и отложить списание.
+        Его нельзя указать одновременно с явным списанием.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -515,6 +517,8 @@ paths:
                 value: {name: Тестовый чай, date: '2026-11-24', grams: 200}
               fromComposition:
                 value: {name: Тестовый йогурт, date: '2026-11-24', grams: 150, composition_version_id: '9d625080-e84a-4d42-9233-39e75da43b90'}
+              withPendingStockDebit:
+                value: {name: Тестовый творог, date: '2026-11-24', grams: 180, stock_debit_pending_reason: lot_unknown}
       responses:
         '201':
           description: Созданный приём пищи или сохранённый результат той же команды.
@@ -615,6 +619,76 @@ paths:
                 oneOf:
                   - $ref: '#/components/schemas/OperationKeyReusedError'
                   - $ref: '#/components/schemas/RevisionConflictError'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/meals/{id}/stock-debit:
+    parameters:
+      - $ref: '#/components/parameters/MealId'
+    get:
+      operationId: getMealStockDebit
+      summary: Прочитать состояние списания
+      description: Показывает состояние списания для активного приёма пищи текущего аккаунта.
+      responses:
+        '200':
+          $ref: '#/components/responses/MealStockDebitState'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/MealNotFound'
+        '500':
+          $ref: '#/components/responses/StorageError'
+    put:
+      operationId: completeMealStockDebit
+      summary: Завершить отложенное списание
+      description: |
+        Списывает заданное количество из партии для ранее отложенного расхода.
+        Для активного приёма повтор с той же партией, количеством и единицей возвращает сохранённое списание.
+        Дневник питания, ревизия записи и курсор синхронизации еды сохраняются.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StockDebit'
+      responses:
+        '200':
+          description: Списание завершено или уже завершено с теми же параметрами.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MealStockDebitCompleted'
+        '400':
+          description: Некорректное тело запроса, UUID партии, количество или единица.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: quantity_milli}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Приём или партия отсутствуют или недоступны аккаунту.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/MealNotFoundError'
+                  - $ref: '#/components/schemas/StockLotNotFoundError'
+        '409':
+          description: |
+            Списание не было отложено или уже завершилось с другими параметрами.
+            Для отложенного списания единица может не совпасть с партией или остатка может не хватить.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code:
+                    type: string
+                    enum: [stock_debit_not_pending, stock_debit_already_completed, stock_unit_mismatch, insufficient_stock]
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/meals/{id}/portion:
@@ -824,6 +898,8 @@ components:
               value: {code: invalid_request, field: composition_version_id}
             invalidStockDebit:
               value: {code: invalid_request, field: stock_debit.quantity_milli}
+            invalidPendingStockDebit:
+              value: {code: invalid_request, field: stock_debit_pending_reason}
     InvalidCorrection:
       description: Некорректный ключ команды, тело запроса, масса или версия.
       content:
@@ -874,12 +950,27 @@ components:
       content:
         application/json:
           schema:
-            type: object
-            required: [code]
-            additionalProperties: false
-            properties:
-              code: {type: string, const: meal_not_found}
+            $ref: '#/components/schemas/MealNotFoundError'
           example: {code: meal_not_found}
+    MealStockDebitState:
+      description: Запрос не сделан, списание отложено с причиной или завершено.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - type: object
+                required: [status]
+                additionalProperties: false
+                properties:
+                  status: {type: string, const: not_requested}
+              - type: object
+                required: [status, reason]
+                additionalProperties: false
+                properties:
+                  status: {type: string, const: pending}
+                  reason:
+                    $ref: '#/components/schemas/StockDebitPendingReason'
+              - $ref: '#/components/schemas/MealStockDebitCompleted'
     OperationKeyReused:
       description: Этот ключ уже использован для другой команды аккаунта.
       content:
@@ -899,6 +990,12 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    MealNotFoundError:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: {type: string, const: meal_not_found}
     CompositionVersionNotFoundError:
       type: object
       required: [code]
@@ -1253,10 +1350,27 @@ components:
           $ref: '#/components/schemas/StockQuantityMilli'
         quantity_unit:
           $ref: '#/components/schemas/StockQuantityUnit'
+    StockDebitPendingReason:
+      type: string
+      enum: [lot_unknown, unit_unknown]
+      description: Пока неизвестна партия или единица списания.
+    MealStockDebitCompleted:
+      type: object
+      required: [status, debit]
+      additionalProperties: false
+      properties:
+        status: {type: string, const: completed}
+        debit:
+          $ref: '#/components/schemas/StockDebit'
     CreateMeal:
       type: object
       required: [name, date, grams]
       additionalProperties: false
+      not:
+        required: [stock_debit, stock_debit_pending_reason]
+        properties:
+          stock_debit: {type: object}
+          stock_debit_pending_reason: {type: string}
       properties:
         name:
           type: string
@@ -1283,6 +1397,11 @@ components:
             - $ref: '#/components/schemas/StockDebit'
             - type: 'null'
           description: Явное списание из партии в её исходной единице. При отсутствии списания остаток сохраняется.
+        stock_debit_pending_reason:
+          oneOf:
+            - $ref: '#/components/schemas/StockDebitPendingReason'
+            - type: 'null'
+          description: Причина, по которой списание отложено при записи еды.
     CorrectMealPortion:
       type: object
       required: [grams, revision]
@@ -1352,7 +1471,31 @@ components:
         code: {type: string, const: invalid_request}
         field:
           type: string
-          enum: [Idempotency-Key, body, name, date, grams, protein_mg_per_100g, composition_version_id, revision, scopes, fiscal_identity, purchased_at, store_name, items, quantity_milli, quantity_unit, line_total_kopecks, identity]
+          enum:
+            - Idempotency-Key
+            - body
+            - name
+            - date
+            - grams
+            - protein_mg_per_100g
+            - composition_version_id
+            - revision
+            - scopes
+            - fiscal_identity
+            - purchased_at
+            - store_name
+            - items
+            - quantity_milli
+            - quantity_unit
+            - line_total_kopecks
+            - identity
+            - receipt_id
+            - item_position
+            - lot_id
+            - stock_debit.lot_id
+            - stock_debit.quantity_milli
+            - stock_debit.quantity_unit
+            - stock_debit_pending_reason
     OperationKeyReusedError:
       type: object
       required: [code]
