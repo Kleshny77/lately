@@ -342,7 +342,8 @@ paths:
         Отправьте пустой запрос. Можно повторить проверку с пустым результатом
         или если внешний источник был временно недоступен. После включения внешнего
         каталога команда проверяет подходящий товар с неполным локальным результатом.
-        У ожидающей задачи повышается приоритет. Повтор использует тот же ID задачи.
+        У ожидающей задачи повышается приоритет. Для запланированного повтора сохраняется
+        ближайшее разрешённое время внешнего запроса. Повтор использует тот же ID задачи.
       responses:
         '200':
           $ref: '#/components/responses/NutrientSearchResult'
@@ -2068,12 +2069,24 @@ components:
         status:
           type: string
           enum: [queued, found, no_local_evidence]
-          description: При no_local_evidence проверка завершилась без численного результата. Финал внешней проверки доступен в external_result, если она проводилась.
+          description: При no_local_evidence пока нет численного результата. Последний результат внешней проверки доступен в external_result, если она проводилась.
         priority:
           type: boolean
           description: Задачи с повышенным приоритетом обрабатываются первыми.
         queued_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
+        next_attempt_at:
+          type: string
+          format: date-time
+          description: Самое раннее время запланированного повтора. Пока поле присутствует, status отражает последнюю проверку.
+        missing_nutrient_codes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          description: Поддерживаемые настроенным источником нутриенты без значения в доступных сведениях.
+          items:
+            type: string
+            pattern: '^[a-z][a-z0-9_]{0,63}$'
         composition_version_id:
           type: string
           format: uuid
