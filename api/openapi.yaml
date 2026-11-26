@@ -958,6 +958,96 @@ paths:
                       code: {type: string, enum: [stock_unit_mismatch, insufficient_stock]}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/meals/household:
+    post:
+      operationId: createHouseholdMeal
+      summary: Записать порцию в бытовой мере
+      description: |
+        Сохраняет исходное описание порции и диапазон количества в выбранной мере.
+        Источник массы относится к одной мере этого продукта. При наличии источника
+        вычисляются границы массы. При наличии точечного белка на 100 г вычисляется
+        отдельный диапазон белка. Повтор принятой команды возвращает исходный ответ 201.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 16 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateHouseholdMeal'
+            examples:
+              estimated:
+                value:
+                  name: Арахисовая паста
+                  date: '2026-11-24'
+                  protein_mg_per_100g: 12500
+                  household_portion:
+                    unit: tablespoon
+                    quantity_min_milli: 2000
+                    quantity_max_milli: 2000
+                    source_text: две столовые ложки
+                    evidence:
+                      kind: personal_measure
+                      description: Взвесил одну ложку этой пасты.
+                      mass_per_unit_milli_grams: {min: 12000, max: 15000}
+              unknownMass:
+                value:
+                  name: Перец
+                  date: '2026-11-24'
+                  household_portion: {unit: pinch, quantity_min_milli: 1000, quantity_max_milli: 1000, source_text: щепотка}
+      responses:
+        '201':
+          description: Созданный приём пищи или сохранённый результат той же команды.
+          headers:
+            Location:
+              description: Относительный путь для чтения приёма пищи.
+              schema:
+                type: string
+              example: /v1/meals/0e4694f6-7d0a-40f1-95d5-998c720d631d
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meal'
+              example:
+                id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+                name: Арахисовая паста
+                date: '2026-11-24'
+                recorded_at: '2026-11-24T18:30:00Z'
+                protein_mg_per_100g: 12500
+                protein_mg: null
+                revision: 1
+                household_portion:
+                  unit: tablespoon
+                  quantity_min_milli: 2000
+                  quantity_max_milli: 2000
+                  source_text: две столовые ложки
+                  evidence:
+                    kind: personal_measure
+                    description: Взвесил одну ложку этой пасты.
+                    mass_per_unit_milli_grams: {min: 12000, max: 15000}
+                  mass_status: estimated
+                  mass_milli_grams: {min: 24000, max: 30000}
+                  estimated_protein_mg: {min: 3000, max: 3750}
+        '400':
+          description: Некорректный ключ, тело запроса, поля еды или бытовая мера.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: household_portion}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Версия состава недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompositionVersionNotFoundError'
+        '409':
+          $ref: '#/components/responses/OperationKeyReused'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals/{id}:
     parameters:
       - $ref: '#/components/parameters/MealId'
@@ -1098,6 +1188,7 @@ paths:
         под тем же ID, увеличивает версию на 1 и пересчитывает белок из прежней
         базы на 100 г. Повтор принятой команды возвращает исходный результат
         до проверки актуальной версии, даже если со времени правки появились новые версии.
+        При правке бытовой порции новый вес заменяет оценку, а исходная мера сохраняется в прежней ревизии.
         Для примера подойдёт ключ `demo-correct-1`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -2108,6 +2199,100 @@ components:
             - $ref: '#/components/schemas/StockDebitPendingReason'
             - type: 'null'
           description: Причина, по которой списание отложено при записи еды.
+    CreateHouseholdMeal:
+      type: object
+      required: [name, date, household_portion]
+      additionalProperties: false
+      not:
+        required: [composition_version_id, protein_mg_per_100g]
+        properties:
+          composition_version_id: {type: string}
+          protein_mg_per_100g: {type: integer}
+      properties:
+        name:
+          type: string
+          pattern: '^[^\u0000]+$'
+          description: Название от 1 до 160 символов после удаления пробелов по краям.
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        household_portion:
+          $ref: '#/components/schemas/HouseholdPortionInput'
+        protein_mg_per_100g:
+          $ref: '#/components/schemas/ProteinPer100Grams'
+        composition_version_id:
+          oneOf:
+            - $ref: '#/components/schemas/MealId'
+            - type: 'null'
+    HouseholdPortionFields:
+      type: object
+      required: [unit, quantity_min_milli, quantity_max_milli, source_text]
+      properties:
+        unit: {type: string, enum: [piece, cube, pinch, teaspoon, tablespoon, cup, ml, portion]}
+        quantity_min_milli: {type: integer, format: int64, minimum: 1, maximum: 100000000}
+        quantity_max_milli: {type: integer, format: int64, minimum: 1, maximum: 100000000}
+        source_text:
+          type: string
+          pattern: '^[^\u0000]+$'
+          description: Исходное описание длиной от 1 до 500 символов после удаления пробелов по краям.
+      description: Границы количества в тысячных долях исходной меры. Нижняя граница не превышает верхнюю.
+    HouseholdPortionInput:
+      $ref: '#/components/schemas/HouseholdPortionFields'
+      properties:
+        evidence:
+          oneOf:
+            - $ref: '#/components/schemas/HouseholdEvidence'
+            - type: 'null'
+      unevaluatedProperties: false
+    HouseholdPortion:
+      $ref: '#/components/schemas/HouseholdPortionFields'
+      required: [mass_status]
+      properties:
+        evidence:
+          $ref: '#/components/schemas/HouseholdEvidence'
+        mass_status: {type: string, enum: [unknown, estimated]}
+        mass_milli_grams:
+          $ref: '#/components/schemas/HouseholdAmountRange'
+          properties:
+            min: {maximum: 100000000}
+            max: {minimum: 1, maximum: 100000000}
+          description: Оценка массы порции в миллиграммах. Нижняя граница округляется вниз, верхняя вверх.
+        estimated_protein_mg:
+          $ref: '#/components/schemas/HouseholdAmountRange'
+      if:
+        properties:
+          mass_status: {const: estimated}
+      then:
+        required: [evidence, mass_milli_grams]
+      else:
+        properties:
+          evidence: false
+          mass_milli_grams: false
+          estimated_protein_mg: false
+      unevaluatedProperties: false
+    HouseholdEvidence:
+      type: object
+      required: [kind, description, mass_per_unit_milli_grams]
+      additionalProperties: false
+      properties:
+        kind: {type: string, enum: [packaging, personal_measure, reference, estimate]}
+        description:
+          type: string
+          pattern: '^[^\u0000]+$'
+          description: Основание оценки длиной от 1 до 300 символов после удаления пробелов по краям.
+        mass_per_unit_milli_grams:
+          $ref: '#/components/schemas/HouseholdAmountRange'
+          properties:
+            min: {minimum: 1, maximum: 100000000}
+            max: {minimum: 1, maximum: 100000000}
+          description: Масса одной меры в миллиграммах.
+    HouseholdAmountRange:
+      type: object
+      required: [min, max]
+      additionalProperties: false
+      properties:
+        min: {type: integer, format: int64, minimum: 0, maximum: 9223372036854775807}
+        max: {type: integer, format: int64, minimum: 0, maximum: 9223372036854775807}
+      description: Закрытый интервал. Нижняя граница не превышает верхнюю.
     CorrectMealPortion:
       type: object
       required: [grams, revision]
@@ -2124,6 +2309,14 @@ components:
       anyOf:
         - required: [grams]
         - required: [prepared_portion]
+        - required: [household_portion]
+      if:
+        required: [household_portion]
+      then:
+        properties:
+          grams: false
+          prepared_portion: false
+          protein_mg: {type: 'null'}
       properties:
         id:
           $ref: '#/components/schemas/MealId'
@@ -2154,6 +2347,8 @@ components:
           description: Версия состава, использованная при записи. При исправлении массы сохраняется.
         prepared_portion:
           $ref: '#/components/schemas/PreparedPortion'
+        household_portion:
+          $ref: '#/components/schemas/HouseholdPortion'
     NutritionDay:
       type: object
       required: [date, meal_count, meals_with_protein, known_protein_mg]
@@ -2175,6 +2370,9 @@ components:
           format: int64
           minimum: 0
           description: Сумма известного белка в миллиграммах. `null` означает отсутствие известных значений.
+        estimated_protein_mg:
+          $ref: '#/components/schemas/HouseholdAmountRange'
+          description: Суммарная оценка белка по бытовым порциям в миллиграммах.
     InvalidRequestError:
       type: object
       required: [code, field]
@@ -2214,6 +2412,7 @@ components:
             - ingredients
             - basis
             - fraction
+            - household_portion
     OperationKeyReusedError:
       type: object
       required: [code]
