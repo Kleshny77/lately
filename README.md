@@ -32,7 +32,7 @@
 
 ### Внешний поиск нутриентов
 
-Фоновый поиск дополняет сохранённые сведения из внешних каталогов. Для Open Food Facts укажите `DAILY_OPEN_FOOD_FACTS_USER_AGENT` в формате `Lately/<версия> (<контактный email проекта>)`. Для USDA FoodData Central передайте `DAILY_FOOD_DATA_CENTRAL_API_KEY` при запуске сервера. Храните ключ вне репозитория. При пустых настройках сервер проверяет сохранённые источники.
+Фоновый поиск дополняет сохранённые сведения из внешних каталогов. Для Open Food Facts укажите `DAILY_OPEN_FOOD_FACTS_USER_AGENT` в формате `Lately/<версия> (<контактный email или HTTPS-страница проекта>)`. Для USDA FoodData Central передайте `DAILY_FOOD_DATA_CENTRAL_API_KEY` при запуске сервера. Храните ключ вне репозитория. При пустых настройках сервер проверяет сохранённые источники.
 
 Порядок проверки – сохранённые сведения, Open Food Facts, USDA. Следующий каталог проверяется, пока остаются нутриенты, которые он поддерживает. Запросы передают публичный штрихкод или ID записи каталога. Для одиночной упаковки сверяются штрихкод, марка, название и масса в граммах. В Open Food Facts используются исходные значения с упаковки или от производителя из API v3.6. В USDA используются значения из Branded Foods на 100 г с указанным пересчётом из количества на порцию. Поля, рассчитанные из процента дневной нормы, остаются пробелами. USDA считает углеводы вместе с клетчаткой, поэтому этот показатель не участвует в дополнении. Покрытие USDA зависит от рынка. [Документация API](https://fdc.nal.usda.gov/api-guide/) · [Данные Branded Foods](https://fdc.nal.usda.gov/GBFPD_Documentation/) · [Определение углеводов USDA](https://fdc.nal.usda.gov/Foundation_Foods_Documentation/)
 
@@ -41,6 +41,18 @@
 `GET /v1/products/{id}/nutrient-search` отдаёт отдельные результаты со ссылками в `external_results`, когда подключён USDA. Для Open Food Facts остаётся `external_result`. `next_attempt_at` показывает ближайший запланированный повтор, а `missing_nutrient_codes` – пробелы среди полей настроенных источников.
 
 Если экземпляры Lately обрабатывают одну очередь, задавайте одинаковые каталоги у всех. Для Open Food Facts запускайте один экземпляр на исходящий IP. Адаптер выдерживает паузу между запросами в одном процессе. Open Food Facts публикует данные по ODbL 1.0. [Условия и лимиты API](https://openfoodfacts.github.io/documentation/docs/Product-Opener/api/) · [Схема v3](https://openfoodfacts.github.io/documentation/docs/Product-Opener/v3/products/get-api-v3-product-code/) · [Лицензия](https://openfoodfacts.github.io/openfoodfacts-server/api/tutorials/license-be-on-the-legal-side/)
+
+#### Замер полноты и времени ответа
+
+Набор `scripts/fixtures/nutrient_search_packages.json` содержит контрольные числа из публичных источников. Сценарий `catalogs` проверяет покупку только с каталогами. Сценарий `packages` перед покупкой сохраняет текст этикетки. Для каждого сценария нужна своя пустая локальная PostgreSQL-база с префиксом `lately_nutrient_audit_` и клиент `psql`. Скрипт проверяет базу перед записью, запускает сервер разработки и передаёт каталогу только публичные идентификаторы.
+
+```sh
+DAILY_SMOKE_DATABASE_URL='postgresql://audit@127.0.0.1:55438/lately_nutrient_audit_catalogs?sslmode=disable' \
+  python3 -B scripts/audit_nutrient_search.py --fixtures scripts/fixtures/nutrient_search_packages.json \
+  --mode catalogs --deadline-seconds 30 --output report-catalogs.json
+```
+
+Повторите с другой пустой базой и `--mode packages --output report-packages.json`. Задайте одинаковые настройки внешних каталогов на оба запуска и выполняйте их последовательно. JSON показывает исходы по каталогам и контрольным значениям. Время измеряется от отправки покупки до первого опубликованного значения или результата проверки. Если сервер назначил повтор, в отчёте будет его срок. Разбор этикетки проверяется по подготовленному тексту, начиная с этапа после OCR. Тесты метода запускаются без сети командой `python3 -B -m unittest discover -s scripts -p 'test_audit_nutrient_search.py'`.
 
 ### Покупка без чека
 
