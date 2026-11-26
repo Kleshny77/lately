@@ -39,3 +39,22 @@ func (a api) getPreparedBatch(w http.ResponseWriter, r *http.Request, account st
 	}
 	writeJSON(w, http.StatusOK, batch)
 }
+
+func (a api) createPreparedPortion(w http.ResponseWriter, r *http.Request, account string) {
+	var input *nutrition.CreatePreparedPortion
+	operation, ok := readCommand(w, r, &input)
+	if !ok {
+		return
+	}
+	if input == nil {
+		invalid(w, "body")
+		return
+	}
+	meal, err := a.store.CreatePreparedPortion(r.Context(), account, operation, r.PathValue("id"), *input)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	w.Header().Set("Location", "/v1/meals/"+meal.ID)
+	writeJSON(w, http.StatusCreated, meal)
+}
