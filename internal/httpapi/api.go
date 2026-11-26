@@ -50,6 +50,9 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("POST /v1/products", api.withSession(api.createProduct))
 	mux.HandleFunc("GET /v1/products/from-purchases", api.withSession(api.resolvePurchasedProduct))
 	mux.HandleFunc("GET /v1/products/{id}", api.withSession(api.getProduct))
+	mux.HandleFunc("GET "+nutrientSearchPath, api.withSession(api.getNutrientSearch))
+	mux.HandleFunc("POST "+nutrientSearchPath, api.withSession(api.prioritizeNutrientSearch))
+	mux.HandleFunc("GET /v1/products/{id}/composition-versions/{version_id}", api.withSession(api.getProductComposition))
 	mux.HandleFunc("POST "+packageReadingsPath, api.withSession(api.recordPackageReading))
 	mux.HandleFunc("GET "+packageReadingsPath+"/{reading_id}", api.withSession(api.getPackageReading))
 	mux.HandleFunc("POST /v1/receipts", api.withSession(api.createReceipt))
@@ -149,6 +152,10 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "stock_debit_already_completed"}
 	case errors.Is(err, nutrition.ErrProductNotFound):
 		return http.StatusNotFound, apiError{Code: "product_not_found"}
+	case errors.Is(err, nutrition.ErrNutrientSearchNotFound):
+		return http.StatusNotFound, apiError{Code: "nutrient_search_not_found"}
+	case errors.Is(err, nutrition.ErrNutrientSearchNeedsIdentity):
+		return http.StatusConflict, apiError{Code: "product_identity_required"}
 	case errors.Is(err, nutrition.ErrPackageReadingNotFound):
 		return http.StatusNotFound, apiError{Code: "package_reading_not_found"}
 	case errors.Is(err, nutrition.ErrPackageIdentityMismatch):
@@ -194,6 +201,18 @@ func readJSON(w http.ResponseWriter, r *http.Request, input any, limit int64) bo
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(input); err != nil || decoder.Decode(new(any)) != io.EOF {
+		invalid(w, "body")
+		return false
+	}
+	return true
+}
+
+func readEmptyBody(w http.ResponseWriter, r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
+	if err != nil || len(body) != 0 {
 		invalid(w, "body")
 		return false
 	}
