@@ -174,6 +174,89 @@ func TestLookupRejectsPackageMismatchOrMissingNutrition(t *testing.T) {
 	}
 }
 
+func TestLookupComparesOnlyEquivalentProductNameTypography(t *testing.T) {
+	for _, test := range []struct {
+		name, local, catalog string
+		matches              bool
+	}{
+		{"canonical Unicode", "Йогурт с мёдом", "И\u0306огурт с ме\u0308дом", true},
+		{"typographic apostrophe", "Farmer's yoghurt", "Farmer’s yoghurt", true},
+		{"typographic hyphen", "Яблоко-груша", "Яблоко‐груша", true},
+		{"nonbreaking hyphen", "Яблоко-груша", "Яблоко‑груша", true},
+		{"decimal percent", "Молоко 8,5%", "Молоко 8.5%", true},
+		{"two fractional digits", "Йогурт 0,25%", "Йогурт 0.25%", true},
+		{"whole words", "Яблочный йогурт", "Йогурт", false},
+		{"different flavor", "Йогурт с малиной", "Йогурт с клубникой", false},
+		{"word order", "Молоко цельное сгущенное", "Молоко сгущенное цельное", false},
+		{"negation order", "Напиток без сахара с молоком", "Напиток с сахаром без молока", false},
+		{"letter distinction", "Йогурт с мёдом", "Йогурт с медом", false},
+		{"different percentage", "Молоко 8,5%", "Молоко 8.6%", false},
+		{"missing percentage", "Молоко 8,5%", "Молоко 8,5", false},
+		{"preserve printed precision", "Молоко 8,50%", "Молоко 8.5%", false},
+		{"unproven separators", "Молоко 8,500%", "Молоко 8.500%", false},
+		{"preserve article", "Смесь A8,5%", "Смесь A8.5%", false},
+		{"punctuation carries meaning", "Молоко, без сахара", "Молоко без сахара", false},
+		{"ranges preserve punctuation", "Напиток 3-5", "Напиток 3–5", false},
+		{"incomplete catalog name", "Молоко", "", false},
+		{"insufficient real catalog name", "Молоко цельное сгущенное с сахаром 8,5%", "Молоко сгущенное цельное с сахаром ГОСТ 31688-2012", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			identity := fixtureIdentity()
+			identity.Variant.Name = test.local
+			product := fixtureProduct()
+			product["product_name"] = test.catalog
+			body := productJSON(t, fixtureReturnedCode, product)
+			client := fakeClient(t, func(*http.Request) (*http.Response, error) {
+				return fakeHTTPResponse(http.StatusOK, body), nil
+			})
+			result, err := client.Lookup(t.Context(), identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.matches {
+				want := []nutrition.ExternalNutrientCandidate{nutrient("protein", "g", 4235)}
+				if result.Status != "found" || !reflect.DeepEqual(result.Nutrients, want) {
+					t.Fatalf("equivalent names returned %+v, want found with %+v", result, want)
+				}
+			} else if result.Status != "identity_mismatch" || len(result.Nutrients) != 0 {
+				t.Fatalf("different or unproven names returned %+v", result)
+			}
+		})
+	}
+}
+
+func TestLookupEquivalentProductNameDoesNotBypassIdentityGates(t *testing.T) {
+	for _, test := range []struct {
+		name, field string
+		value       any
+	}{
+		{"conflicting GTIN", "code", "5901234123457"},
+		{"different brand typography", "brands", "Farmer’s"},
+		{"missing brand", "brands", ""},
+		{"wrong printed mass", "quantity", "450 g"},
+		{"wrong derived mass", "product_quantity", 450},
+		{"missing derived mass", "product_quantity", nil},
+		{"missing unit", "product_quantity_unit", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			identity := fixtureIdentity()
+			identity.Variant.Name = "Йогурт‑десерт 8,5%"
+			identity.Variant.Brand = "Farmer's"
+			product := fixtureProduct()
+			product["product_name"], product["brands"] = "Йогурт-десерт 8.5%", "Farmer's"
+			product[test.field] = test.value
+			body := productJSON(t, fixtureReturnedCode, product)
+			client := fakeClient(t, func(*http.Request) (*http.Response, error) {
+				return fakeHTTPResponse(http.StatusOK, body), nil
+			})
+			result, err := client.Lookup(t.Context(), identity)
+			if err != nil || result.Status != "identity_mismatch" || len(result.Nutrients) != 0 {
+				t.Fatalf("invalid identity returned %+v, %v", result, err)
+			}
+		})
+	}
+}
+
 func TestLookupRequiresAnExplicitAsSoldBasisInGrams(t *testing.T) {
 	for _, test := range []struct {
 		name    string
