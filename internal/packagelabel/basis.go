@@ -32,6 +32,8 @@ var basisPhrase = regexp.MustCompile(`^(?:(?:per|на|в|in) )?(?:(` + printedNu
 	`штуку|штуки|штука|штук|шт\.?|упаковку|упаковке|упаковки|упаковка|упаковок|граммов|грамма|грамм|мл|ml|г|g)` +
 	`(?:$|[ )\]/|;,:.])`)
 
+var subordinateAmountBeforeBasis = regexp.MustCompile(`(?:^|[ (=;,:])` + printedNumber + ` *` + printedUnit + `$`)
+
 var servingNote = regexp.MustCompile(`^\((?:` + printedNumber + `) *(?:g|ml|г|мл)\)$`)
 
 var panelHeadings = []string{
@@ -84,6 +86,23 @@ func isPanelBasisReset(text string) bool {
 
 func isPanelBasisLine(line string) bool {
 	line = strings.TrimLeft(line, "([ ")
+	if tail, found := strings.CutPrefix(line, "в том числе"); found {
+		const separators = " :([/|;,=.–—-"
+		first, _ := utf8.DecodeRuneInString(tail)
+		if tail == "" || strings.ContainsRune(separators, first) {
+			// Classify the tail, but let observeHeading validate the original line.
+			line = strings.TrimLeft(tail, separators)
+			for _, marker := range basisMarker.FindAllStringSubmatchIndex(line, -1) {
+				if _, _, valid := parseBasis(line[marker[2]:]); valid {
+					before := strings.TrimRight(line[:marker[2]], " (,;:")
+					// An inline basis after a printed amount belongs to that row.
+					if !subordinateAmountBeforeBasis.MatchString(before) {
+						return true
+					}
+				}
+			}
+		}
+	}
 	if marker := basisMarker.FindStringSubmatchIndex(line); marker != nil && marker[2] == 0 {
 		return true
 	}
@@ -127,6 +146,14 @@ func parseBasis(text string) (basisValue, int, bool) {
 }
 
 func parseBareBasis(text string) (basisValue, bool) {
+	text = strings.TrimSuffix(text, ".")
+	// A bare mass or volume unit after "/" explicitly means one of that unit.
+	switch text {
+	case "г", "g":
+		return basisValue{milli: 1000, unit: "g"}, true
+	case "мл", "ml":
+		return basisValue{milli: 1000, unit: "ml"}, true
+	}
 	value, end, valid := parseBasis(text)
 	return value, valid && end == len(text) && (value.unit == "g" || value.unit == "ml")
 }

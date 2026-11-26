@@ -1,6 +1,7 @@
 package packagelabel
 
 import (
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ const printedUnit = `(?:мкг|мг|г|ккал|кдж|mcg|µg|μg|ug|mg|g|kcal|
 
 var pointAmount = regexp.MustCompile(`^(` + printedNumber + `) *(` + printedUnit + `)?$`)
 var rangeAmount = regexp.MustCompile(`^(` + printedNumber + `) *(` + printedUnit + `)? *(?:[-‐‑‒–—]|to |до +) *(` + printedNumber + `) *(` + printedUnit + `)?$`)
+var toleranceAmount = regexp.MustCompile(`^\( *(` + printedNumber + `) *± *(` + printedNumber + `) *\) *(` + printedUnit + `)$`)
 var commaUnit = regexp.MustCompile(`^, *(` + printedUnit + `)(?:$|[ :=,;])`)
 var parenthesizedUnit = regexp.MustCompile(`^\((` + printedUnit + `)\)`)
 var parenthesizedEnergyUnits = regexp.MustCompile(`^\((kj|kcal|кдж|ккал) */ *(kj|kcal|кдж|ккал)\)`)
@@ -103,6 +105,14 @@ func parseSingleAmount(text, declaredUnit string, energy bool) (amountValue, boo
 		min, minExact := printedMilli(bounds[1])
 		max, maxExact := printedMilli(bounds[3])
 		return amountValue{unit: unit, min: new(min), max: new(max)}, valid && minExact && maxExact && min <= max
+	}
+	if tolerance := toleranceAmount.FindStringSubmatch(text); tolerance != nil {
+		unit, valid := agreeAmountUnits(declaredUnit, normalizeAmountUnit(tolerance[3]), "", energy)
+		center, centerExact := printedMilli(tolerance[1])
+		radius, radiusExact := printedMilli(tolerance[2])
+		if valid && centerExact && radiusExact && radius <= center && radius <= math.MaxInt64-center {
+			return amountValue{unit: unit, min: new(center - radius), max: new(center + radius)}, true
+		}
 	}
 	return amountValue{}, false
 }
