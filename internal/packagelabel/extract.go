@@ -99,18 +99,51 @@ func Extract(panels []Panel) []Claim {
 	for panelIndex, panel := range panels {
 		lines := strings.Split(panel.Text, "\n")
 		var basis basisSelection
+		nutritionFacts := false
 		for lineIndex, line := range lines {
 			text := normalized(line)
-			if isPanelBasisReset(text) {
-				basis = basisSelection{}
+			switch {
+			case text == "nutrition facts" || text == "nutrition facts:":
+				basis, nutritionFacts = basisSelection{}, true
 				continue
-			}
-			if isPanelBasisLine(text) {
+			case nutritionFacts && text == "":
+				continue
+			case isPanelBasisReset(text) || nutritionFacts && isNutritionFactsEnd(text):
+				basis, nutritionFacts = basisSelection{}, false
+				continue
+			case nutritionFacts && strings.ContainsRune(text, '|'):
+				// An explicit column break can qualify quantities on later rows too.
+				basis.ambiguous = true
+				if !nutrientLinePattern.MatchString(text) {
+					continue
+				}
+			case nutritionFacts && isServingSize(text):
+				if !basis.ambiguous {
+					basis = basisSelection{}
+				}
+				continue
+			case nutritionFacts && servingsPerContainer.MatchString(text):
+				continue
+			case isPanelBasisLine(text):
+				nutritionFacts = nutritionFacts && nutritionFactsServingHeading.MatchString(text)
 				basis.observeHeading(text)
 				continue
 			}
+			if nutritionFacts {
+				if heading, ambiguous := nutritionFactsDailyValueHeading(text); heading {
+					if ambiguous {
+						// A column qualifier can change the scope of subsequent rows.
+						basis.ambiguous = true
+					}
+					continue
+				}
+			}
 			match := nutrientLinePattern.FindStringSubmatch(text)
 			if match == nil {
+				// Unsupported quantity rows can belong to the table. Other text ends its scope.
+				if nutritionFacts && !hasNutritionFactsAmount(text) {
+					basis, nutritionFacts = basisSelection{}, false
+				}
 				continue
 			}
 			claim := Claim{
@@ -119,8 +152,15 @@ func Extract(panels []Panel) []Claim {
 				Status: statusNeedsReview,
 			}
 			amountText, ownBasis := splitOwnBasis(match[2])
-			amounts := parseAmounts(amountText, claim.NutrientCode == "energy")
-			if len(amounts) == 0 || strings.ContainsRune(text, '%') {
+			energy, hasPercent := claim.NutrientCode == "energy", strings.ContainsRune(text, '%')
+			var amounts []amountValue
+			if nutritionFacts && isNutritionFactsServingBasis(basis, ownBasis) {
+				amounts = parseNutritionFactsAmount(match[1], amountText, energy, hasPercent)
+			}
+			if len(amounts) == 0 && !hasPercent {
+				amounts = parseAmounts(amountText, energy)
+			}
+			if len(amounts) == 0 {
 				claim.Reason = reasonAmount
 				claims = append(claims, claim)
 				continue
