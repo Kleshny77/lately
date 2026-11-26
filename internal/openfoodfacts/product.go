@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 
+	"golang.org/x/text/unicode/norm"
+
 	"lately/internal/nutrition"
 )
 
@@ -22,6 +24,8 @@ var (
 	declaredMass            = regexp.MustCompile(`^([0-9]+(?:[.,][0-9]+)?) *(g|kg|г|кг)$`)
 	decimalOrThousands      = regexp.MustCompile(`^[1-9][0-9]{0,2}[.,][0-9]{3}$`)
 	structuredDecimalNumber = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,2})?$`)
+	decimalPercentToken     = regexp.MustCompile(`^[0-9]+,[0-9]{1,2}%$`)
+	productNameTypography   = strings.NewReplacer("’", "'", "‐", "-", "‑", "-")
 )
 
 func matchesGTIN(raw, expected string) bool {
@@ -33,9 +37,25 @@ func normalizedLabel(raw string) string {
 	return strings.ToLower(strings.Join(strings.Fields(raw), " "))
 }
 
+func sameProductName(first, second string) bool {
+	return normalizedLabel(first) == normalizedLabel(second) ||
+		normalizedProductName(first) == normalizedProductName(second)
+}
+
+func normalizedProductName(raw string) string {
+	name := norm.NFC.String(normalizedLabel(norm.NFC.String(raw)))
+	words := strings.Split(productNameTypography.Replace(name), " ")
+	for index, word := range words {
+		// Only an isolated decimal percentage admits alternate decimal punctuation.
+		if decimalPercentToken.MatchString(word) {
+			words[index] = strings.Replace(word, ",", ".", 1)
+		}
+	}
+	return strings.Join(words, " ")
+}
+
 func (p *product) matchesVariant(variant *nutrition.ProductVariant) bool {
-	if normalizedLabel(p.Brands) != normalizedLabel(variant.Brand) || normalizedLabel(p.Name) != normalizedLabel(variant.Name) ||
-		p.ProductQuantityUnit != "g" {
+	if normalizedLabel(p.Brands) != normalizedLabel(variant.Brand) || p.ProductQuantityUnit != "g" {
 		return false
 	}
 	printed := declaredMass.FindStringSubmatch(normalizedLabel(p.Quantity))
@@ -48,7 +68,8 @@ func (p *product) matchesVariant(variant *nutrition.ProductVariant) bool {
 	}
 	declared, validDeclared := exactScaledNumber(strings.Replace(printed[1], ",", ".", 1), scale)
 	derived, validDerived := exactScaledNumber(quantityNumber(p.ProductQuantity), gramsMilli)
-	return validDeclared && validDerived && declared == variant.PackageQuantityMilli && derived == declared
+	return validDeclared && validDerived && declared == variant.PackageQuantityMilli && derived == declared &&
+		sameProductName(p.Name, variant.Name)
 }
 
 func quantityNumber(raw json.RawMessage) string {
