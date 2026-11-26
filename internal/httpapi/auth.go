@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"io"
 	"net/http"
 	"strings"
 
@@ -11,12 +10,8 @@ import (
 const maxLoginBodyBytes = 16 << 10
 
 func (a api) challenge(w http.ResponseWriter, r *http.Request) {
-	if r.Body != nil && r.Body != http.NoBody {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
-		if len(body) != 0 || err != nil {
-			invalid(w, "body")
-			return
-		}
+	if !readEmptyBody(w, r) {
+		return
 	}
 	challenge, err := a.sessions.Challenge(r.Context())
 	if err != nil {

@@ -309,6 +309,106 @@ paths:
                   code: {type: string, const: product_not_found}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/products/{id}/nutrient-search:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      operationId: getNutrientSearch
+      summary: Прочитать состояние поиска нутриентов для товара
+      responses:
+        '200':
+          $ref: '#/components/responses/NutrientSearchResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Задача для товара отсутствует или недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: nutrient_search_not_found}
+        '500':
+          $ref: '#/components/responses/StorageError'
+    post:
+      operationId: prioritizeNutrientSearch
+      summary: Запустить или ускорить поиск нутриентов
+      description: |
+        Отправьте пустой запрос. Пустой локальный результат можно проверить повторно.
+        У ожидающей задачи повышается приоритет. Если источники уже найдены,
+        сервер возвращает сохранённый результат. Повтор использует тот же ID задачи.
+      responses:
+        '200':
+          $ref: '#/components/responses/NutrientSearchResult'
+        '400':
+          description: Запрос содержит тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или карточка недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: product_not_found}
+        '409':
+          description: Для поиска нужен сохранённый штрихкод или полная фасовка.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: product_identity_required}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/products/{id}/composition-versions/{version_id}:
+    get:
+      operationId: getProductComposition
+      summary: Прочитать сохранённую версию состава своего товара
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: version_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Сохранённые наблюдения и общий источник версии состава.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductComposition'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или версия состава недоступна для товара и аккаунта.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: composition_version_not_found}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/products/{id}/package-readings:
     parameters:
       - name: id
@@ -419,6 +519,7 @@ paths:
         Строка нового чека связывается с карточкой при совпадении штрихкода
         без противоречия известному варианту или при единственном совпадении полного варианта,
         когда штрихкод неизвестен. Остальные позиции сохраняются без ссылки на карточку.
+        Для каждого связанного товара из уже совершённой покупки создаётся одна фоновая задача поиска нутриентов.
       requestBody:
         required: true
         description: Один объект JSON размером до 640 КиБ.
@@ -505,6 +606,7 @@ paths:
       description: |
         Создаёт партию на всё количество позиции чека текущего аккаунта.
         Повтор подтверждения возвращает ту же партию с её текущим остатком.
+        При создании партии связанный товар получает фоновую задачу поиска нутриентов, если её ещё нет.
       requestBody:
         required: true
         description: Один объект JSON размером до 4096 байт.
@@ -1531,6 +1633,12 @@ components:
         minLength: 1
         maxLength: 100
   responses:
+    NutrientSearchResult:
+      description: Текущее состояние задачи и ссылки на найденные сохранённые данные.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/NutrientSearch'
     RecordedStockCount:
       description: Сохранённый подсчёт.
       headers:
@@ -1882,6 +1990,74 @@ components:
         name: {type: string, maxLength: 160}
         identity:
           $ref: '#/components/schemas/ProductIdentity'
+    NutrientSearch:
+      type: object
+      required: [id, product_id, status, priority, queued_at, updated_at]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        product_id: {type: string, format: uuid}
+        status:
+          type: string
+          enum: [queued, found, no_local_evidence]
+          description: При no_local_evidence проверка завершилась и в сохранённых источниках нет чисел.
+        priority:
+          type: boolean
+          description: Задачи с повышенным приоритетом обрабатываются первыми.
+        queued_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        composition_version_id:
+          type: string
+          format: uuid
+          description: Сохранённый состав, доступный по /v1/products/{id}/composition-versions/{version_id}.
+        package_reading_id:
+          type: string
+          format: uuid
+          description: Кандидаты с этикетки, доступные по /v1/products/{id}/package-readings/{reading_id}.
+      if:
+        properties:
+          status: {const: found}
+      then:
+        anyOf:
+          - required: [composition_version_id]
+          - required: [package_reading_id]
+      else:
+        not:
+          anyOf:
+            - required: [composition_version_id]
+            - required: [package_reading_id]
+    ProductComposition:
+      type: object
+      required: [id, product_id, source_url, recorded_at, nutrients]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        product_id: {type: string, format: uuid}
+        source_url: {type: string, format: uri}
+        recorded_at: {type: string, format: date-time}
+        nutrients:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductCompositionNutrient'
+    ProductCompositionNutrient:
+      type: object
+      required: [nutrient_code, unit, basis_milli, basis_unit]
+      additionalProperties: false
+      description: Количество выражается в тысячных долях указанной единицы. У неизвестного значения поля количества отсутствуют.
+      properties:
+        nutrient_code: {type: string, pattern: '^[a-z][a-z0-9_]{0,63}$'}
+        unit: {type: string, enum: [g, mg, ug, kcal, kj]}
+        basis_milli: {type: integer, format: int64, minimum: 1}
+        basis_unit: {type: string, enum: [g, ml, piece, serving]}
+        amount_milli: {type: integer, format: int64, minimum: 0}
+        range_milli:
+          type: object
+          required: [min, max]
+          additionalProperties: false
+          properties:
+            min: {type: integer, format: int64, minimum: 0}
+            max: {type: integer, format: int64, minimum: 0}
+      not: {required: [amount_milli, range_milli]}
     PackageLabelPanel:
       type: object
       required: [side, source_url, text]

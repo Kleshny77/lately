@@ -132,7 +132,16 @@ func run() error {
 		return err
 	}
 	stop, release := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer release()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		runNutrientSearchWorker(stop, store.ProcessNextNutrientSearch, nutrientSearchPollInterval)
+	}()
+	defer func() {
+		// Stop the worker before the database pool closes, including on a serve error.
+		release()
+		<-workerDone
+	}()
 	shutdown := make(chan error, 1)
 	go func() {
 		<-stop.Done()

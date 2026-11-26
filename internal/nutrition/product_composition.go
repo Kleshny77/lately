@@ -39,32 +39,42 @@ func (s *Store) RecordProductComposition(ctx context.Context, account, productID
 	}
 	var composition ProductComposition
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		var versionID pgtype.UUID
-		err := tx.QueryRow(ctx, `INSERT INTO food_product_composition_versions (account_id, product_id, source_url)
-			SELECT account_id, id, $3 FROM food_products WHERE account_id=$1 AND id=$2
-			RETURNING id, product_id::text, source_url, recorded_at`, account, productUUID, input.SourceURL).
-			Scan(&versionID, &composition.ProductID, &composition.SourceURL, &composition.RecordedAt)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrProductNotFound
-		}
+		var err error
+		composition, err = saveProductComposition(ctx, tx, account, productUUID, input)
 		if err != nil {
 			return err
 		}
-		composition.ID = versionID.String()
-		composition.Nutrients = make([]ProductNutrient, 0, len(input.Nutrients))
-		// The header and its observations must become visible together.
-		for _, entry := range input.Nutrients {
-			entry.SourceURL = composition.SourceURL
-			nutrient, err := insertProductNutrient(ctx, tx.QueryRow, account, productUUID, versionID, entry)
-			if err != nil {
-				return err
-			}
-			composition.Nutrients = append(composition.Nutrients, nutrient)
-		}
-		return nil
+		return requeueNutrientSearch(ctx, tx, account, composition.ProductID)
 	})
 	if err != nil {
 		return ProductComposition{}, err
+	}
+	return composition, nil
+}
+
+func saveProductComposition(ctx context.Context, tx pgx.Tx, account string, productUUID pgtype.UUID, input ProductCompositionInput) (ProductComposition, error) {
+	var composition ProductComposition
+	var versionID pgtype.UUID
+	err := tx.QueryRow(ctx, `INSERT INTO food_product_composition_versions (account_id, product_id, source_url)
+		SELECT account_id, id, $3 FROM food_products WHERE account_id=$1 AND id=$2
+		RETURNING id, product_id::text, source_url, recorded_at`, account, productUUID, input.SourceURL).
+		Scan(&versionID, &composition.ProductID, &composition.SourceURL, &composition.RecordedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ProductComposition{}, ErrProductNotFound
+	}
+	if err != nil {
+		return ProductComposition{}, err
+	}
+	composition.ID = versionID.String()
+	composition.Nutrients = make([]ProductNutrient, 0, len(input.Nutrients))
+	// The header and its observations must become visible together.
+	for _, entry := range input.Nutrients {
+		entry.SourceURL = composition.SourceURL
+		nutrient, err := insertProductNutrient(ctx, tx.QueryRow, account, productUUID, versionID, entry)
+		if err != nil {
+			return ProductComposition{}, err
+		}
+		composition.Nutrients = append(composition.Nutrients, nutrient)
 	}
 	composition.RecordedAt = composition.RecordedAt.UTC()
 	slices.SortFunc(composition.Nutrients, func(a, b ProductNutrient) int {
