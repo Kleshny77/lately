@@ -50,6 +50,8 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("POST /v1/products", api.withSession(api.createProduct))
 	mux.HandleFunc("GET /v1/products/from-purchases", api.withSession(api.resolvePurchasedProduct))
 	mux.HandleFunc("GET /v1/products/{id}", api.withSession(api.getProduct))
+	mux.HandleFunc("POST "+packageReadingsPath, api.withSession(api.recordPackageReading))
+	mux.HandleFunc("GET "+packageReadingsPath+"/{reading_id}", api.withSession(api.getPackageReading))
 	mux.HandleFunc("POST /v1/receipts", api.withSession(api.createReceipt))
 	mux.HandleFunc("GET /v1/receipts/{id}", api.withSession(api.getReceipt))
 	mux.HandleFunc("POST /v1/inventory/lots", api.withSession(api.receiveStockLot))
@@ -97,6 +99,7 @@ func apiErrorResponse(err error) (int, apiError) {
 	var receiptConflict nutrition.ReceiptConflict
 	var invalidReceipt nutrition.InvalidReceipt
 	var invalidStock nutrition.InvalidStockInput
+	var invalidReading nutrition.InvalidPackageReading
 	switch {
 	case errors.Is(err, accounts.ErrUnauthorized):
 		return http.StatusUnauthorized, apiError{Code: "unauthorized"}
@@ -108,6 +111,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: invalidReceipt.Field}
 	case errors.As(err, &invalidStock):
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: invalidStock.Field}
+	case errors.As(err, &invalidReading):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: invalidReading.Field}
 	case errors.Is(err, nutrition.ErrOperationReuse):
 		return http.StatusConflict, apiError{Code: "operation_id_reused"}
 	case errors.Is(err, nutrition.ErrNotFound):
@@ -144,6 +149,10 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "stock_debit_already_completed"}
 	case errors.Is(err, nutrition.ErrProductNotFound):
 		return http.StatusNotFound, apiError{Code: "product_not_found"}
+	case errors.Is(err, nutrition.ErrPackageReadingNotFound):
+		return http.StatusNotFound, apiError{Code: "package_reading_not_found"}
+	case errors.Is(err, nutrition.ErrPackageIdentityMismatch):
+		return http.StatusConflict, apiError{Code: "package_identity_mismatch"}
 	case errors.Is(err, nutrition.ErrProductGTINConflict):
 		return http.StatusConflict, apiError{Code: "product_gtin_conflict"}
 	case errors.Is(err, nutrition.ErrInvalidProduct):
