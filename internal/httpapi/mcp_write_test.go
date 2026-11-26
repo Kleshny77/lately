@@ -167,7 +167,7 @@ func TestCorrectMealPortionThroughMCP(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), "UPDATE meals SET revision = $1 WHERE id = $2", int64(roundedRevision), meal.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, revision := range []int64{maxMCPRevision, roundedRevision + 1} {
+	for _, revision := range []int64{maxMCPSafeInteger, roundedRevision + 1} {
 		result := callMCPTool(t, write, tool, correctionArguments(meal.ID, 32, revision, "unsafe-revision"))
 		expectMCPToolError(t, result, apiError{Code: "invalid_request", Field: "revision"})
 	}

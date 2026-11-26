@@ -19,7 +19,7 @@ const (
 	mcpWriteTokenPrefix = "mcp_write_"
 	mcpCredentialSize   = 32
 	maxMCPRequestBytes  = 16 << 10
-	maxMCPRevision      = 1<<53 - 1
+	maxMCPSafeInteger   = 1<<53 - 1
 )
 
 type getMealInput struct {
@@ -38,10 +38,10 @@ func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, wr
 	authorizedAccount := func(context.Context) string { return account }
 	var readTransport, writeTransport http.Handler
 	if readTokenHash != nil {
-		readTransport = newMealMCPTransport(store, authorizedAccount, true, false)
+		readTransport = newMealMCPTransport(store, authorizedAccount, true, false, false)
 	}
 	if writeTokenHash != nil {
-		writeTransport = newMealMCPTransport(store, authorizedAccount, false, true)
+		writeTransport = newMealMCPTransport(store, authorizedAccount, false, true, false)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -62,13 +62,16 @@ func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, wr
 	})
 }
 
-func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite bool) http.Handler {
+func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite, canInventoryWrite bool) http.Handler {
 	server := newMealMCPServer()
 	if canRead {
 		registerMealReadTool(server, store, authorizedAccount)
 	}
 	if canWrite {
 		registerMealWriteTool(server, store, authorizedAccount)
+	}
+	if canInventoryWrite {
+		registerManualPurchaseTool(server, store, authorizedAccount)
 	}
 	return streamableMealMCP(server)
 }
@@ -126,7 +129,7 @@ func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorize
 			return nil, nutrition.Meal{}, mcpInvalidField(field)
 		}
 		// Keep the updated revision in the interoperable JSON integer range.
-		if correction.Revision >= maxMCPRevision {
+		if correction.Revision >= maxMCPSafeInteger {
 			return nil, nutrition.Meal{}, mcpInvalidField("revision")
 		}
 		account := authorizedAccount(ctx)

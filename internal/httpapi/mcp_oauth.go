@@ -45,17 +45,17 @@ func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifie
 	metadata := protectedResourceMetadata{
 		Resource:             resource,
 		AuthorizationServers: []string{issuer},
-		ScopesSupported:      []string{mcpauth.ScopeRead, mcpauth.ScopeWrite},
+		ScopesSupported:      []string{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite},
 	}
 
-	emptyTransport := streamableMealMCP(newMealMCPServer())
 	authorizedAccount := func(ctx context.Context) string {
 		account, _ := ctx.Value(mcpOAuthAccountKey{}).(string)
 		return account
 	}
-	readTransport := newMealMCPTransport(store, authorizedAccount, true, false)
-	writeTransport := newMealMCPTransport(store, authorizedAccount, false, true)
-	readWriteTransport := newMealMCPTransport(store, authorizedAccount, true, true)
+	var transports [8]http.Handler
+	for mask := range transports {
+		transports[mask] = newMealMCPTransport(store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+MCPOAuthMetadataPath, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, metadata)
@@ -83,17 +83,13 @@ func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifie
 		grant, err := grants.Resolve(r.Context(), resource, principal)
 		switch {
 		case err == nil && grant.AccountID != "":
-			transport := emptyTransport
-			canRead := slices.Contains(grant.Scopes, mcpauth.ScopeRead)
-			canWrite := slices.Contains(grant.Scopes, mcpauth.ScopeWrite)
-			switch {
-			case canRead && canWrite:
-				transport = readWriteTransport
-			case canRead:
-				transport = readTransport
-			case canWrite:
-				transport = writeTransport
+			mask := 0
+			for bit, scope := range []string{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite} {
+				if slices.Contains(grant.Scopes, scope) && slices.Contains(principal.Scopes, scope) {
+					mask |= 1 << bit
+				}
 			}
+			transport := transports[mask]
 			r = r.WithContext(context.WithValue(r.Context(), mcpOAuthAccountKey{}, grant.AccountID))
 			// The public Host has passed our check. Present the real listener
 			// address to the SDK, which rejects public Hosts on loopback.

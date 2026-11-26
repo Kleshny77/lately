@@ -22,10 +22,11 @@ type CurrentInventory struct {
 // Group debits in PostgreSQL so a lot contributes one row regardless of the size of its history.
 // The aggregates are numeric rather than bigint, so intermediate sums do not overflow.
 const inventoryLotsQuery = `WITH lots AS (
-	SELECT l.id, i.name, r.purchased_at, l.received_at, l.remaining_quantity_milli
+	SELECT l.id, COALESCE(i.name, l.manual_name) AS name, COALESCE(r.purchased_at, l.manual_purchased_at) AS purchased_at,
+		l.received_at, l.remaining_quantity_milli
 	FROM inventory_lots l
-	JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
-	JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
+	LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
+	LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
 	WHERE l.account_id = $1 AND l.quantity_unit = $2
 ), meal_debits AS (
 	SELECT d.lot_id, sum(d.quantity_milli) AS quantity
