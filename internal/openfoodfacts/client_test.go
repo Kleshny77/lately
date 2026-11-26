@@ -281,19 +281,24 @@ func TestLookupHandlesProtocolFailures(t *testing.T) {
 		name, body string
 		code       int
 		wantStatus string
+		temporary  bool
+		retryAfter time.Duration
 	}{
-		{"HTTP 404", "", http.StatusNotFound, "not_found"},
-		{"HTTP 404 with v3 envelope", `{"status":"failure","result":{"id":"product_not_found"}}`, http.StatusNotFound, "not_found"},
-		{"too many requests", "provider details", http.StatusTooManyRequests, ""},
-		{"provider unavailable", "provider details", http.StatusServiceUnavailable, ""},
-		{"malformed", `{"status":`, http.StatusOK, ""},
-		{"missing status", `{"code":"4006381333931"}`, http.StatusOK, ""},
-		{"old integer status", `{"status":1,"code":"4006381333931"}`, http.StatusOK, ""},
-		{"failed envelope", `{"status":"failure","product":{}}`, http.StatusOK, ""},
-		{"partial envelope with errors", `{"status":"success_with_errors","product":{}}`, http.StatusOK, ""},
-		{"missing product", `{"status":"success"}`, http.StatusOK, ""},
-		{"oversize", strings.Repeat(" ", maxResponseSize) + `{"status":"success"}`, http.StatusOK, ""},
-		{"redirect", "", http.StatusTemporaryRedirect, ""},
+		{"HTTP 404", "", http.StatusNotFound, "not_found", false, 0},
+		{"HTTP 404 with v3 envelope", `{"status":"failure","result":{"id":"product_not_found"}}`, http.StatusNotFound, "not_found", false, 0},
+		{"unauthorized", "provider details", http.StatusUnauthorized, "", false, 0},
+		{"upstream timeout", "provider details", http.StatusRequestTimeout, "", true, 72 * time.Second},
+		{"too many requests", "provider details", http.StatusTooManyRequests, "", true, 72 * time.Second},
+		{"provider internal error", "provider details", http.StatusInternalServerError, "", true, 72 * time.Second},
+		{"provider unavailable", "provider details", http.StatusServiceUnavailable, "", true, 72 * time.Second},
+		{"malformed", `{"status":`, http.StatusOK, "", false, 0},
+		{"missing status", `{"code":"4006381333931"}`, http.StatusOK, "", false, 0},
+		{"old integer status", `{"status":1,"code":"4006381333931"}`, http.StatusOK, "", false, 0},
+		{"failed envelope", `{"status":"failure","product":{}}`, http.StatusOK, "", false, 0},
+		{"partial envelope with errors", `{"status":"success_with_errors","product":{}}`, http.StatusOK, "", false, 0},
+		{"missing product", `{"status":"success"}`, http.StatusOK, "", false, 0},
+		{"oversize", strings.Repeat(" ", maxResponseSize) + `{"status":"success"}`, http.StatusOK, "", false, 0},
+		{"redirect", "", http.StatusTemporaryRedirect, "", false, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			calls := 0
@@ -301,6 +306,7 @@ func TestLookupHandlesProtocolFailures(t *testing.T) {
 				calls++
 				resp := fakeHTTPResponse(test.code, test.body)
 				resp.Header.Set("Location", "https://other.example.test/private")
+				resp.Header.Set("Retry-After", "72")
 				return resp, nil
 			})
 			result, err := client.Lookup(t.Context(), fixtureIdentity())
@@ -308,8 +314,102 @@ func TestLookupHandlesProtocolFailures(t *testing.T) {
 				if err == nil || strings.Contains(err.Error(), "provider details") || calls != 1 {
 					t.Fatalf("got result %+v and error %v after %d HTTP calls", result, err, calls)
 				}
+				var temporary *nutrition.TemporaryNutrientSourceError
+				if got := errors.As(err, &temporary); got != test.temporary || (got && temporary.RetryAfter != test.retryAfter) {
+					t.Fatalf("got temporary error %+v, want temporary=%t retry-after=%s", temporary, test.temporary, test.retryAfter)
+				}
 			} else if err != nil || result.Status != test.wantStatus || len(result.Nutrients) != 0 || calls != 1 {
 				t.Fatalf("got result %+v and error %v after %d HTTP calls", result, err, calls)
+			}
+		})
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, time.November, 26, 10, 0, 0, 500_000_000, time.UTC)
+	remaining := 90*time.Second + 500*time.Millisecond
+	for _, test := range []struct {
+		name, value  string
+		want         time.Duration
+		outsideRange bool
+	}{
+		{"decimal seconds", " 00120 ", 120 * time.Second, false},
+		{"UTC date", now.Add(remaining).Format(http.TimeFormat), remaining, false},
+		{"obsolete date", "Thursday, 26-Nov-26 10:01:31 GMT", remaining, false},
+		{"past date", now.Add(-time.Second).Format(http.TimeFormat), 0, false},
+		{"unrepresentable future date", "Fri, 31 Dec 9999 23:59:59 GMT", 0, true},
+		{"zero", "0", 0, false},
+		{"missing", "", 0, false},
+		{"negative", "-60", 0, false},
+		{"positive sign", "+60", 0, false},
+		{"fraction", "1.5", 0, false},
+		{"bad date", "tomorrow", 0, false},
+		{"largest supported seconds", "9223372036", 9223372036 * time.Second, false},
+		{"duration overflow", "9223372037", 0, true},
+		{"seconds overflow", "18446744073709551616", 0, true},
+		{"leading zeros", "0000000000000000000000000005", 5 * time.Second, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			delay, representable := parseRetryAfter(test.value, now)
+			if delay != test.want || representable == test.outsideRange {
+				t.Fatalf("parse Retry-After %q = %s, representable=%t, want %s, representable=%t",
+					test.value, delay, representable, test.want, !test.outsideRange)
+			}
+		})
+	}
+}
+
+func TestLookupRetriesRateLimitOnlyWithRepresentableDelay(t *testing.T) {
+	for _, test := range []struct {
+		name, header string
+		wantRetry    bool
+	}{
+		{"excessive seconds", "9223372037", false},
+		{"integer overflow", "18446744073709551616", false},
+		{"excessive date", "Fri, 31 Dec 9999 23:59:59 GMT", false},
+		{"malformed integer", "18446744073709551616 seconds", true},
+		{"elapsed date", "Sun, 06 Nov 1994 08:49:37 GMT", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := fakeClient(t, func(*http.Request) (*http.Response, error) {
+				response := fakeHTTPResponse(http.StatusTooManyRequests, "")
+				response.Header.Set("Retry-After", test.header)
+				return response, nil
+			})
+			_, err := client.Lookup(t.Context(), fixtureIdentity())
+			var temporary *nutrition.TemporaryNutrientSourceError
+			if retry := errors.As(err, &temporary); err == nil || retry != test.wantRetry ||
+				strings.Contains(err.Error(), test.header) || (retry && temporary.RetryAfter != 0) {
+				t.Fatalf("got error %v and retry=%t, want sanitized error with retry=%t", err, retry, test.wantRetry)
+			}
+		})
+	}
+}
+
+type failingRead struct{ err error }
+
+func (reader failingRead) Read([]byte) (int, error) { return 0, reader.err }
+
+func TestLookupHandlesTransportAndInterruptedBody(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		transport roundTripFunc
+	}{
+		{"transport", func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("private details from transport")
+		}},
+		{"truncated body", func(*http.Request) (*http.Response, error) {
+			response := fakeHTTPResponse(http.StatusOK, "")
+			response.Body = io.NopCloser(io.MultiReader(strings.NewReader(`{"status":`), failingRead{io.ErrUnexpectedEOF}))
+			return response, nil
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := fakeClient(t, test.transport).Lookup(t.Context(), fixtureIdentity())
+			var temporary *nutrition.TemporaryNutrientSourceError
+			if !errors.As(err, &temporary) || temporary.RetryAfter != 0 ||
+				strings.Contains(err.Error(), fixtureGTIN) || strings.Contains(err.Error(), "private details") {
+				t.Fatalf("unclassified or unsanitized transport error: %v", err)
 			}
 		})
 	}
@@ -352,8 +452,15 @@ func TestClientTimeoutThrottlingAndUserAgent(t *testing.T) {
 		return nil, req.Context().Err()
 	})
 	client.http.Timeout = 20 * time.Millisecond
-	if _, err := client.Lookup(t.Context(), fixtureIdentity()); err == nil {
-		t.Fatal("timed out network request returned no error")
+	var temporary *nutrition.TemporaryNutrientSourceError
+	if _, err := client.Lookup(t.Context(), fixtureIdentity()); !errors.As(err, &temporary) {
+		t.Fatalf("timed out network request returned %v, want temporary error", err)
+	}
+	client.http.Timeout = requestTimeout
+	ctx, cancel = context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := client.Lookup(ctx, fixtureIdentity()); !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &temporary) {
+		t.Fatalf("caller deadline returned %v, want only context.DeadlineExceeded", err)
 	}
 }
 

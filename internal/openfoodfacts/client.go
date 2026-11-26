@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -99,23 +101,36 @@ func (c *Client) Lookup(ctx context.Context, identity nutrition.ProductIdentity)
 	defer c.gate.release()
 	response, err := c.http.Do(request)
 	if err != nil {
-		if ctx.Err() != nil {
-			return result, ctx.Err()
+		if callerErr := ctx.Err(); callerErr != nil {
+			return result, callerErr
 		}
-		return result, errors.New("Open Food Facts request failed")
+		return result, &nutrition.TemporaryNutrientSourceError{
+			Err: errors.New("Open Food Facts request failed"),
+		}
 	}
 	defer response.Body.Close()
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	switch response.StatusCode {
 	case http.StatusNotFound:
 		result.Status = "not_found"
 		return result, nil
 	case http.StatusOK:
 	default:
-		return result, fmt.Errorf("Open Food Facts HTTP status %d", response.StatusCode)
+		return result, productHTTPError(response.StatusCode, response.Header.Get("Retry-After"), time.Now())
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseSize+1))
-	if err != nil || len(body) > maxResponseSize {
-		return result, errors.New("could not read bounded Open Food Facts response")
+	if callerErr := ctx.Err(); callerErr != nil {
+		return result, callerErr
+	}
+	if len(body) > maxResponseSize {
+		return result, errors.New("Open Food Facts response exceeds size limit")
+	}
+	if err != nil {
+		return result, &nutrition.TemporaryNutrientSourceError{
+			Err: errors.New("Open Food Facts response read failed"),
+		}
 	}
 	var decoded productResponse
 	if json.Unmarshal(body, &decoded) != nil || (decoded.Status != "success" && decoded.Status != "success_with_warnings") {
@@ -138,6 +153,43 @@ func (c *Client) Lookup(ctx context.Context, identity nutrition.ProductIdentity)
 		result.Status = "found"
 	}
 	return result, nil
+}
+
+func productHTTPError(status int, retryAfterHeader string, receivedAt time.Time) error {
+	err := fmt.Errorf("Open Food Facts HTTP status %d", status)
+	if status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || (status >= 500 && status <= 599) {
+		delay, representable := parseRetryAfter(retryAfterHeader, receivedAt)
+		if !representable {
+			return err
+		}
+		return &nutrition.TemporaryNutrientSourceError{
+			Err: err, RetryAfter: delay,
+		}
+	}
+	return err
+}
+
+// An unrepresentable delay prevents automatic retry before the requested time.
+// Invalid or elapsed hints leave the usual retry delay in place.
+func parseRetryAfter(header string, receivedAt time.Time) (delay time.Duration, representable bool) {
+	value := strings.TrimSpace(header)
+	if value != "" && strings.IndexFunc(value, func(r rune) bool { return r < '0' || r > '9' }) == -1 {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(math.MaxInt64/time.Second) {
+			return 0, false
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	at, err := http.ParseTime(value)
+	if err != nil || !at.After(receivedAt) {
+		return 0, true
+	}
+	delay = at.Sub(receivedAt)
+	// Sub saturates if the requested delay cannot be represented.
+	if receivedAt.Add(delay).Before(at) {
+		return 0, false
+	}
+	return delay, true
 }
 
 type requestGate struct {

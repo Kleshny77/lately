@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -12,6 +13,26 @@ type ExternalNutrientSource interface {
 	Name() string
 	SupportedNutrients() []string
 	Lookup(context.Context, ProductIdentity) (ExternalNutrientResult, error)
+}
+
+// TemporaryNutrientSourceError allows the worker to schedule another attempt.
+type TemporaryNutrientSourceError struct {
+	Err        error
+	RetryAfter time.Duration
+}
+
+func (err *TemporaryNutrientSourceError) Error() string {
+	if cause := err.Unwrap(); cause != nil {
+		return cause.Error()
+	}
+	return "temporary nutrient source failure"
+}
+
+func (err *TemporaryNutrientSourceError) Unwrap() error {
+	if err == nil {
+		return nil
+	}
+	return err.Err
 }
 
 type ExternalNutrientCandidate struct {
@@ -48,13 +69,40 @@ func externalNutrientIdentity(identity *ProductIdentity) bool {
 	return valid
 }
 
-func needsExternalNutrients(supported, covered []string) bool {
-	for _, code := range supported {
-		if !slices.Contains(covered, code) {
-			return true
+func missingNutrientCodes(supported, covered []string, external *ExternalNutrientResult) []string {
+	known := make(map[string]bool, len(covered))
+	for _, code := range covered {
+		known[code] = true
+	}
+	if external != nil {
+		for _, nutrient := range external.Nutrients {
+			known[nutrient.NutrientCode] = true
 		}
 	}
-	return false
+	var missing []string
+	for _, code := range supported {
+		if !known[code] {
+			missing = append(missing, code)
+			known[code] = true
+		}
+	}
+	slices.Sort(missing)
+	return missing
+}
+
+func automaticRetryDelay(err error, retries int) time.Duration {
+	var temporary *TemporaryNutrientSourceError
+	if !errors.As(err, &temporary) || temporary == nil {
+		return 0
+	}
+	switch retries {
+	case 0:
+		return max(time.Minute, temporary.RetryAfter)
+	case 1:
+		return max(5*time.Minute, temporary.RetryAfter)
+	default:
+		return 0
+	}
 }
 
 func projectExternalNutrients(sourceName string, supported, covered []string, supplied ExternalNutrientResult, lookupErr error) ExternalNutrientResult {
@@ -112,7 +160,7 @@ func (s *Store) ProcessNextExternalNutrientSearch(ctx context.Context, source Ex
 	var claim externalNutrientClaim
 	processed := false
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		job, err := nextNutrientSearch(ctx, tx)
+		job, err := nextNutrientSearch(ctx, tx, true)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -125,8 +173,9 @@ func (s *Store) ProcessNextExternalNutrientSearch(ctx context.Context, source Ex
 			return err
 		}
 		processed = true
-		if !needsExternalNutrients(supported, local.coveredCodes) {
-			return finishNutrientSearch(ctx, tx, job, local, nil, nil)
+		outcome := nutrientSearchOutcome{missingCodes: missingNutrientCodes(supported, local.coveredCodes, nil)}
+		if len(outcome.missingCodes) == 0 {
+			return finishNutrientSearch(ctx, tx, job, local, outcome)
 		}
 
 		// Read without a product lock. Evidence writers lock the product before
@@ -137,7 +186,7 @@ func (s *Store) ProcessNextExternalNutrientSearch(ctx context.Context, source Ex
 			return err
 		}
 		if !externalNutrientIdentity(identity) {
-			return finishNutrientSearch(ctx, tx, job, local, nil, nil)
+			return finishNutrientSearch(ctx, tx, job, local, outcome)
 		}
 		claim = externalNutrientClaim{job: job, local: local, identity: *identity}
 		return tx.QueryRow(ctx, `UPDATE product_nutrient_searches
@@ -159,6 +208,11 @@ func (s *Store) ProcessNextExternalNutrientSearch(ctx context.Context, source Ex
 		return false, err
 	}
 	result := projectExternalNutrients(source.Name(), supported, claim.local.coveredCodes, supplied, lookupErr)
-	err = finishNutrientSearch(ctx, s.db, claim.job, claim.local, &result, &claim.token)
+	err = finishNutrientSearch(ctx, s.db, claim.job, claim.local, nutrientSearchOutcome{
+		external:     &result,
+		claimToken:   &claim.token,
+		missingCodes: missingNutrientCodes(supported, claim.local.coveredCodes, &result),
+		retryDelay:   automaticRetryDelay(lookupErr, claim.job.automaticRetryCount),
+	})
 	return err == nil, err
 }

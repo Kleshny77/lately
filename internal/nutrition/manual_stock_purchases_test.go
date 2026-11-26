@@ -77,7 +77,7 @@ func TestManualStockPurchaseKeepsQueueAndReturnsRemainderOnReplay(t *testing.T) 
 	if second.ID == first.ID || second.ManualPurchase.ProductID != productID {
 		t.Fatalf("other purchase did not add a separate lot: %+v", second)
 	}
-	if same := requireSearch(t, f.store, inventoryOwner, productID, "queued"); same != initial {
+	if same := requireSearch(t, f.store, inventoryOwner, productID, "queued"); !reflect.DeepEqual(same, initial) {
 		t.Fatalf("repeat purchase created or changed the shared search: %+v", same)
 	}
 	f.expectInventory(productInput.Name, "piece", "calculated", 2000, 2000, nil)
