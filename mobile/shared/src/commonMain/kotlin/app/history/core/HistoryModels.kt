@@ -100,6 +100,7 @@ enum class PortionCorrectionRejection {
     AUTH_REQUIRED,
     MEAL_NOT_FOUND,
     OPERATION_KEY_REUSED,
+    PREPARED_PORTION_REQUIRES_FRACTION,
 }
 
 internal fun canonicalMealId(mealId: String): String? = mealId.lowercase().takeIf(mealIdFormat::matches)
@@ -115,11 +116,21 @@ data class MealEntry(
     val name: String,
     val date: String,
     @SerialName("recorded_at") val recordedAt: String,
-    val grams: Int,
+    val grams: Int? = null,
     @SerialName("protein_mg_per_100g") val proteinMgPer100g: Int?,
     @SerialName("protein_mg") val proteinMg: Int?,
     val revision: Long,
+    @SerialName("prepared_portion") val preparedPortion: PreparedPortion? = null,
 )
+
+@Serializable
+data class PreparedPortion(
+    @SerialName("batch_id") val batchId: String,
+    val fraction: BatchFraction,
+)
+
+@Serializable
+data class BatchFraction(val numerator: Long, val denominator: Long)
 
 internal val historyJson = Json { ignoreUnknownKeys = true }
 
