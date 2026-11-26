@@ -707,6 +707,104 @@ paths:
           $ref: '#/components/responses/StockCountNotFound'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/prepared-batches:
+    post:
+      operationId: createPreparedBatch
+      summary: Создать приготовленную партию
+      description: |
+        Списывает подтверждённое количество из каждой указанной партии ингредиента
+        и создаёт готовую партию целиком. Начальный остаток равен 1/1.
+        Ключ действует в пределах операций приготовления аккаунта. Идентичный повтор
+        возвращает исходную партию с тем же `Location`. Порядок ингредиентов значим.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 32 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePreparedBatch'
+            example:
+              name: Рис с овощами
+              yield_grams: 450
+              ingredients:
+                - {lot_id: 0e4694f6-7d0a-40f1-95d5-998c720d631d, quantity_milli: 150000, quantity_unit: g}
+                - {lot_id: 9d625080-e84a-4d42-9233-39e75da43b90, quantity_milli: 50000, quantity_unit: ml}
+      responses:
+        '201':
+          description: Созданная партия или исходная партия при повторе той же команды.
+          headers:
+            Location:
+              description: Относительный путь для чтения созданной партии.
+              schema:
+                type: string
+              example: /v1/prepared-batches/1190cba9-3056-4e65-93fd-b3509e21656d
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedBatch'
+        '400':
+          description: Некорректный ключ, тело запроса, название, выход или ингредиенты.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: ingredients}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Партия ингредиента отсутствует или недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLotNotFoundError'
+        '409':
+          description: Другие параметры с тем же ключом, несовпадающая единица или недостаточный остаток.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, enum: [operation_id_reused, stock_unit_mismatch, insufficient_stock]}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/prepared-batches/{id}:
+    get:
+      operationId: getPreparedBatch
+      summary: Прочитать приготовленную партию
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Готовая партия с её остатком и исходными ингредиентами.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedBatch'
+              example:
+                id: 1190cba9-3056-4e65-93fd-b3509e21656d
+                name: Рис с овощами
+                prepared_at: '2026-11-24T15:30:00Z'
+                remaining_fraction: {numerator: 1, denominator: 1}
+                ingredients:
+                  - {lot_id: 0e4694f6-7d0a-40f1-95d5-998c720d631d, quantity_milli: 150000, quantity_unit: g}
+                  - {lot_id: 9d625080-e84a-4d42-9233-39e75da43b90, quantity_milli: 50000, quantity_unit: ml}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или партия недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedBatchNotFoundError'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals:
     post:
       operationId: createMeal
@@ -1248,6 +1346,12 @@ components:
       additionalProperties: false
       properties:
         code: {type: string, const: stock_lot_not_found}
+    PreparedBatchNotFoundError:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: {type: string, const: prepared_batch_not_found}
     MCPGrantScopes:
       type: object
       required: [scopes]
@@ -1710,6 +1814,49 @@ components:
           $ref: '#/components/schemas/StockQuantityMilli'
         quantity_unit:
           $ref: '#/components/schemas/StockQuantityUnit'
+    CreatePreparedBatch:
+      type: object
+      required: [name, ingredients]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          pattern: '^[^\u0000]+$'
+          description: Название от 1 до 160 символов после удаления пробелов по краям.
+        yield_grams:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 100000
+          description: Измеренная масса готового блюда в граммах. Пропуск или null означает неизвестную массу.
+        ingredients:
+          $ref: '#/components/schemas/PreparedBatchIngredients'
+    PreparedBatch:
+      type: object
+      required: [id, name, prepared_at, remaining_fraction, ingredients]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, minLength: 1, maxLength: 160}
+        prepared_at: {type: string, format: date-time}
+        yield_grams: {type: integer, minimum: 1, maximum: 100000}
+        remaining_fraction:
+          type: object
+          required: [numerator, denominator]
+          additionalProperties: false
+          properties:
+            numerator: {type: integer, format: int64, minimum: 0, maximum: 9223372036854775807}
+            denominator: {type: integer, format: int64, minimum: 1, maximum: 9223372036854775807}
+          description: Доля от целой партии. При приготовлении равна 1/1.
+        ingredients:
+          $ref: '#/components/schemas/PreparedBatchIngredients'
+    PreparedBatchIngredients:
+      type: array
+      minItems: 1
+      maxItems: 100
+      items:
+        $ref: '#/components/schemas/StockDebit'
+      description: Каждая партия ингредиента указывается один раз. Порядок строк сохраняется.
     StockDebitPendingReason:
       type: string
       enum: [lot_unknown, unit_unknown]
@@ -1858,6 +2005,8 @@ components:
             - stock_debit.quantity_milli
             - stock_debit.quantity_unit
             - stock_debit_pending_reason
+            - yield_grams
+            - ingredients
     OperationKeyReusedError:
       type: object
       required: [code]
