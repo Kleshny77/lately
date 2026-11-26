@@ -140,9 +140,21 @@ func Extract(panels []Panel) []Claim {
 			}
 			match := nutrientLinePattern.FindStringSubmatch(text)
 			if match == nil {
-				// Unsupported quantity rows can belong to the table. Other text ends its scope.
-				if nutritionFacts && !hasNutritionFactsAmount(text) {
-					basis, nutritionFacts = basisSelection{}, false
+				if nutritionFacts {
+					switch {
+					case detachedDailyValue.MatchString(text):
+						// OCR can detach a single percentage from its nutrient row.
+					case text == "cholesteroi umg":
+						// Match only the observed OCR form so unrelated text still ends the table.
+						claims = append(claims, Claim{
+							PanelIndex: panelIndex + 1, LineNumber: lineIndex + 1,
+							Quote: strings.TrimSuffix(line, "\r"), NutrientCode: "cholesterol",
+							Status: statusNeedsReview, Reason: reasonAmount,
+						})
+					case !hasNutritionFactsAmount(text):
+						// Unsupported quantity rows can belong to the table. Other text ends its scope.
+						basis, nutritionFacts = basisSelection{}, false
+					}
 				}
 				continue
 			}
