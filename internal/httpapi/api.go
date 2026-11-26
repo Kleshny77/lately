@@ -28,6 +28,9 @@ type api struct {
 	nutrientSources []nutrition.ExternalNutrientSource
 }
 
+// The meal name and estimate URL may both use JSON escape sequences.
+const mealBodyLimitBytes = 32 * 1024
+
 var (
 	operationPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 	uuidPattern      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -57,7 +60,8 @@ func NewHandlerWithNutrientSource(store *nutrition.Store, sessions sessions, nut
 	mux.HandleFunc("GET /v1/products/{id}", api.withSession(api.getProduct))
 	mux.HandleFunc("GET "+nutrientSearchPath, api.withSession(api.getNutrientSearch))
 	mux.HandleFunc("POST "+nutrientSearchPath, api.withSession(api.prioritizeNutrientSearch))
-	mux.HandleFunc("GET /v1/products/{id}/composition-versions/{version_id}", api.withSession(api.getProductComposition))
+	mux.HandleFunc("POST "+productCompositionPath, api.withSession(api.confirmProductComposition))
+	mux.HandleFunc("GET "+productCompositionPath+"/{version_id}", api.withSession(api.getProductComposition))
 	mux.HandleFunc("POST "+packageReadingsPath, api.withSession(api.recordPackageReading))
 	mux.HandleFunc("GET "+packageReadingsPath+"/{reading_id}", api.withSession(api.getPackageReading))
 	mux.HandleFunc("POST /v1/receipts", api.withSession(api.createReceipt))
@@ -180,6 +184,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "q"}
 	case errors.Is(err, nutrition.ErrProductCompositionNotFound):
 		return http.StatusNotFound, apiError{Code: "composition_version_not_found"}
+	case errors.Is(err, nutrition.ErrInvalidProductComposition), errors.Is(err, nutrition.ErrInvalidProductNutrient):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "composition"}
 	case errors.Is(err, nutrition.ErrMealProteinConflict):
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "protein_mg_per_100g"}
 	case errors.Is(err, nutrition.ErrSnapshotRequired):
@@ -238,8 +244,8 @@ func validGrams(grams int) bool { return grams > 0 && grams <= 100000 }
 
 func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) {
 	var input nutrition.CreateMeal
-	operation, ok := readCommand(w, r, &input)
-	if !ok {
+	operation, ok := readOperation(w, r)
+	if !ok || !readJSON(w, r, &input, mealBodyLimitBytes) {
 		return
 	}
 	input.Name = strings.TrimSpace(input.Name)
@@ -264,6 +270,14 @@ func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) 
 			return
 		}
 		input.CompositionVersionID = &versionID
+	}
+	if input.ProductID != nil {
+		productID, valid := normalizeUUID(*input.ProductID)
+		if !valid {
+			invalid(w, "product_id")
+			return
+		}
+		input.ProductID = &productID
 	}
 	if input.StockDebit != nil {
 		lotID, valid := normalizeUUID(input.StockDebit.LotID)

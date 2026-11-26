@@ -8,15 +8,17 @@ import (
 	"lately/internal/nutrition"
 )
 
-// The three text fields can contain up to 960 Unicode characters, including JSON surrogate pairs.
-const householdMealBodyLimitBytes = 16 * 1024
+// The household evidence permits long escaped text and the optional estimate adds a source URL.
+const householdMealBodyLimitBytes = 64 * 1024
 
 type householdMealRequest struct {
-	Name                 string          `json:"name"`
-	Date                 string          `json:"date"`
-	ProteinMgPer100g     *int            `json:"protein_mg_per_100g"`
-	CompositionVersionID *string         `json:"composition_version_id"`
-	HouseholdPortion     json.RawMessage `json:"household_portion"`
+	Name                 string                     `json:"name"`
+	Date                 string                     `json:"date"`
+	ProteinMgPer100g     *int                       `json:"protein_mg_per_100g"`
+	CompositionVersionID *string                    `json:"composition_version_id"`
+	ProductID            *string                    `json:"product_id"`
+	ProteinEstimate      *nutrition.ProteinEstimate `json:"protein_estimate"`
+	HouseholdPortion     json.RawMessage            `json:"household_portion"`
 }
 
 func (a api) createHouseholdMeal(w http.ResponseWriter, r *http.Request, account string) {
@@ -42,6 +44,7 @@ func (a api) createHouseholdMeal(w http.ResponseWriter, r *http.Request, account
 	meal, err := a.store.CreateHouseholdMeal(r.Context(), account, operation, nutrition.CreateHouseholdMeal{
 		Name: request.Name, Date: request.Date, HouseholdPortion: portion,
 		ProteinMgPer100g: request.ProteinMgPer100g, CompositionVersionID: request.CompositionVersionID,
+		ProductID: request.ProductID, ProteinEstimate: request.ProteinEstimate,
 	})
 	if err != nil {
 		writeError(w, err)

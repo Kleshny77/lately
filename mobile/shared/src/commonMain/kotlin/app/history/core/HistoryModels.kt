@@ -122,6 +122,16 @@ data class MealEntry(
     val revision: Long,
     @SerialName("prepared_portion") val preparedPortion: PreparedPortion? = null,
     @SerialName("household_portion") val householdPortion: HouseholdPortion? = null,
+    @SerialName("product_id") val productId: String? = null,
+    @SerialName("composition_version_id") val compositionVersionId: String? = null,
+    @SerialName("protein_estimate") val proteinEstimate: ProteinEstimate? = null,
+    @SerialName("estimated_protein_mg") val estimatedProteinMg: AmountRange? = null,
+)
+
+@Serializable
+data class ProteinEstimate(
+    @SerialName("protein_mg_per_100g") val proteinMgPer100g: Int,
+    @SerialName("source_url") val sourceUrl: String,
 )
 
 @Serializable
