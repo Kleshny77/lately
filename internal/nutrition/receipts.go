@@ -116,54 +116,63 @@ func (s *Store) CreateReceipt(ctx context.Context, account string, input CreateR
 	if err != nil {
 		return Receipt{}, false, err
 	}
-	key := input.FiscalIdentity
 	var receipt Receipt
 	created := false
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `INSERT INTO food_receipts (account_id, fn, fd, fp, purchased_at, store_name)
-			VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (account_id, fn, fd, fp) DO NOTHING RETURNING id::text`,
-			account, key.FN, key.FD, key.FP, input.PurchasedAt, input.StoreName).Scan(&receipt.ID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// The unique key waits for a concurrent writer. A new statement sees its committed header and items.
-			row := tx.QueryRow(ctx, `SELECT `+receiptColumns+` FROM food_receipts
-				WHERE account_id=$1 AND fn=$2 AND fd=$3 AND fp=$4`, account, key.FN, key.FD, key.FP)
-			receipt, err = readReceipt(ctx, tx.Query, account, row)
-			if err != nil {
-				return err
-			}
-			if !sameReceipt(input, receipt) {
-				return ReceiptConflict{ReceiptID: receipt.ID}
-			}
-			return nil
-		}
-		if err != nil {
+		var err error
+		receipt, created, err = saveReceipt(ctx, tx, account, input)
+		if err != nil || !created {
 			return err
 		}
-		receipt.FiscalIdentity = input.FiscalIdentity
-		receipt.PurchasedAt = input.PurchasedAt
-		receipt.StoreName = input.StoreName
-		receipt.Items = make([]SavedReceiptItem, 0, len(input.Items))
-		for i, item := range input.Items {
-			productID, err := matchReceiptProduct(ctx, tx, account, item.Identity)
-			if err != nil {
-				return err
-			}
-			_, err = tx.Exec(ctx, `INSERT INTO food_receipt_items
-				(account_id, receipt_id, position, name, quantity_milli, quantity_unit, line_total_kopecks, identity, product_id)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-				account, receipt.ID, i+1, item.Name, item.QuantityMilli, item.QuantityUnit, item.LineTotalKopecks, item.Identity, productID)
-			if err != nil {
-				return err
-			}
-			receipt.Items = append(receipt.Items, SavedReceiptItem{ReceiptItem: item, ProductID: productID})
-		}
-		created = true
-		return nil
+		return enqueueReceiptNutrientSearches(ctx, tx, account, receipt.ID, nil)
 	})
 	if err != nil {
 		return Receipt{}, false, err
 	}
 	return receipt, created, nil
+}
+
+func saveReceipt(ctx context.Context, tx pgx.Tx, account string, input CreateReceipt) (Receipt, bool, error) {
+	key := input.FiscalIdentity
+	var receipt Receipt
+	err := tx.QueryRow(ctx, `INSERT INTO food_receipts (account_id, fn, fd, fp, purchased_at, store_name)
+		VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (account_id, fn, fd, fp) DO NOTHING RETURNING id::text`,
+		account, key.FN, key.FD, key.FP, input.PurchasedAt, input.StoreName).Scan(&receipt.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The unique key waits for a concurrent writer. A new statement sees its committed header and items.
+		row := tx.QueryRow(ctx, `SELECT `+receiptColumns+` FROM food_receipts
+			WHERE account_id=$1 AND fn=$2 AND fd=$3 AND fp=$4`, account, key.FN, key.FD, key.FP)
+		receipt, err = readReceipt(ctx, tx.Query, account, row)
+		if err != nil {
+			return Receipt{}, false, err
+		}
+		if !sameReceipt(input, receipt) {
+			return Receipt{}, false, ReceiptConflict{ReceiptID: receipt.ID}
+		}
+		return receipt, false, nil
+	}
+	if err != nil {
+		return Receipt{}, false, err
+	}
+	receipt.FiscalIdentity = input.FiscalIdentity
+	receipt.PurchasedAt = input.PurchasedAt
+	receipt.StoreName = input.StoreName
+	receipt.Items = make([]SavedReceiptItem, 0, len(input.Items))
+	for i, item := range input.Items {
+		productID, err := matchReceiptProduct(ctx, tx, account, item.Identity)
+		if err != nil {
+			return Receipt{}, false, err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO food_receipt_items
+			(account_id, receipt_id, position, name, quantity_milli, quantity_unit, line_total_kopecks, identity, product_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			account, receipt.ID, i+1, item.Name, item.QuantityMilli, item.QuantityUnit, item.LineTotalKopecks, item.Identity, productID)
+		if err != nil {
+			return Receipt{}, false, err
+		}
+		receipt.Items = append(receipt.Items, SavedReceiptItem{ReceiptItem: item, ProductID: productID})
+	}
+	return receipt, true, nil
 }
 
 func (s *Store) Receipt(ctx context.Context, account, id string) (Receipt, error) {

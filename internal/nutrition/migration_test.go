@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -72,6 +73,83 @@ func snapshotBeforePreparedPortions(t *testing.T, pool *pgxpool.Pool, account st
 		t.Fatal(err)
 	}
 	return snapshot
+}
+
+// Populate historical schemas with the original writes, before the queue hook exists.
+func createReceiptBeforeNutrientSearch(ctx context.Context, store *Store, account string, input CreateReceipt) (Receipt, bool, error) {
+	input, err := normalizeReceipt(input)
+	if err != nil {
+		return Receipt{}, false, err
+	}
+	var receipt Receipt
+	var created bool
+	err = pgx.BeginFunc(ctx, store.db, func(tx pgx.Tx) error {
+		receipt, created, err = saveReceipt(ctx, tx, account, input)
+		return err
+	})
+	return receipt, created, err
+}
+
+func receiveStockLotBeforeNutrientSearch(ctx context.Context, store *Store, account string, input ReceiveStockLot) (StockLot, bool, error) {
+	var lot StockLot
+	var created bool
+	err := pgx.BeginFunc(ctx, store.db, func(tx pgx.Tx) error {
+		var err error
+		lot, created, err = saveStockLot(ctx, tx, account, input)
+		return err
+	})
+	return lot, created, err
+}
+
+func (f *inventoryFixture) receiptBeforeNutrientSearch(account, name, unit string, amount int64, purchasedAt time.Time) Receipt {
+	f.t.Helper()
+	f.receipts++
+	receipt, created, err := createReceiptBeforeNutrientSearch(f.t.Context(), f.store, account, CreateReceipt{
+		FiscalIdentity: FiscalReceiptIdentity{FN: "1", FD: fmt.Sprint(f.receipts), FP: "3"},
+		PurchasedAt:    purchasedAt,
+		Items:          []ReceiptItem{{Name: name, QuantityMilli: amount, QuantityUnit: unit, LineTotalKopecks: new(int64(12300))}},
+	})
+	if err != nil || !created {
+		f.t.Fatalf("seed legacy receipt = %+v: %v", receipt, err)
+	}
+	return receipt
+}
+
+func (f *inventoryFixture) receiveBeforeNutrientSearch(account string, receipt Receipt, at time.Time) StockLot {
+	f.t.Helper()
+	lot, created, err := receiveStockLotBeforeNutrientSearch(f.t.Context(), f.store, account,
+		ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
+	if err != nil || !created {
+		f.t.Fatalf("seed legacy lot = %+v: %v", lot, err)
+	}
+	if !at.IsZero() {
+		if _, err := f.pool.Exec(f.t.Context(), `UPDATE inventory_lots SET received_at=$3 WHERE account_id=$1 AND id=$2`,
+			account, lot.ID, at); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return lot
+}
+
+func prepareCompositionBeforeNutrientSearch(t *testing.T, f *inventoryFixture, product Product, nutrient ProductNutrientInput) ProductComposition {
+	t.Helper()
+	ctx := t.Context()
+	var productID pgtype.UUID
+	if err := productID.Scan(product.ID); err != nil {
+		t.Fatal(err)
+	}
+	var composition ProductComposition
+	err := pgx.BeginFunc(ctx, f.pool, func(tx pgx.Tx) error {
+		var err error
+		composition, err = saveProductComposition(ctx, tx, inventoryOwner, productID, ProductCompositionInput{
+			SourceURL: "https://example.test/label", Nutrients: []ProductNutrientInput{nutrient},
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return composition
 }
 
 func TestUpgradeReceiptAndProductIdentity(t *testing.T) {
@@ -153,7 +231,7 @@ func TestUpgradeConfirmedStockFromVersionTen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt, created, err := store.CreateReceipt(ctx, account, CreateReceipt{
+	receipt, created, err := createReceiptBeforeNutrientSearch(ctx, store, account, CreateReceipt{
 		FiscalIdentity: FiscalReceiptIdentity{FN: "1", FD: "2", FP: "3"},
 		PurchasedAt:    time.Now().Add(-time.Hour),
 		Items:          []ReceiptItem{{Name: product.Name, QuantityMilli: 1000, QuantityUnit: "piece", Identity: identity}},
@@ -182,7 +260,7 @@ func TestUpgradeConfirmedStockFromVersionTen(t *testing.T) {
 	var version, lots, debits int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM inventory_lots), (SELECT count(*) FROM meal_stock_debits)`).Scan(&version, &lots, &debits)
-	if err != nil || version != 18 || lots != 0 || debits != 0 {
+	if err != nil || version != 19 || lots != 0 || debits != 0 {
 		t.Fatalf("upgrade yielded version=%d, lots=%d, debits=%d, error=%v", version, lots, debits, err)
 	}
 	replay, err := store.Create(ctx, account, operation, input)
@@ -222,7 +300,7 @@ func TestUpgradeDeferredStockFromVersionEleven(t *testing.T) {
 	if err := store.EnsureAccount(ctx, account); err != nil {
 		t.Fatal(err)
 	}
-	receipt, created, err := store.CreateReceipt(ctx, account, CreateReceipt{
+	receipt, created, err := createReceiptBeforeNutrientSearch(ctx, store, account, CreateReceipt{
 		FiscalIdentity: FiscalReceiptIdentity{FN: "1", FD: "2", FP: "3"},
 		PurchasedAt:    time.Now().Add(-time.Hour),
 		Items:          []ReceiptItem{{Name: "Тестовый творог", QuantityMilli: 1000, QuantityUnit: "piece"}},
@@ -230,7 +308,7 @@ func TestUpgradeDeferredStockFromVersionEleven(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("cannot seed receipt = %+v created=%t: %v", receipt, created, err)
 	}
-	lot, created, err := store.ReceiveStockLot(ctx, account, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
+	lot, created, err := receiveStockLotBeforeNutrientSearch(ctx, store, account, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
 	if err != nil || !created {
 		t.Fatalf("cannot seed lot = %+v created=%t: %v", lot, created, err)
 	}
@@ -272,7 +350,7 @@ func TestUpgradeDeferredStockFromVersionEleven(t *testing.T) {
 	var version, pending int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM meal_pending_stock_debits)`).Scan(&version, &pending)
-	if err != nil || version != 18 || pending != 0 {
+	if err != nil || version != 19 || pending != 0 {
 		t.Fatalf("upgrade yielded version=%d pending=%d: %v", version, pending, err)
 	}
 }
@@ -295,7 +373,7 @@ func TestUpgradePhysicalStockCountsFromVersionTwelve(t *testing.T) {
 	if err := store.EnsureAccount(ctx, account); err != nil {
 		t.Fatal(err)
 	}
-	receipt, created, err := store.CreateReceipt(ctx, account, CreateReceipt{
+	receipt, created, err := createReceiptBeforeNutrientSearch(ctx, store, account, CreateReceipt{
 		FiscalIdentity: FiscalReceiptIdentity{FN: "1", FD: "2", FP: "3"},
 		PurchasedAt:    time.Now().Add(-time.Hour),
 		Items:          []ReceiptItem{{Name: "Яйца", QuantityMilli: 2000, QuantityUnit: "piece", LineTotalKopecks: new(int64(30000))}},
@@ -303,7 +381,7 @@ func TestUpgradePhysicalStockCountsFromVersionTwelve(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("cannot seed receipt = %+v created=%t: %v", receipt, created, err)
 	}
-	lot, created, err := store.ReceiveStockLot(ctx, account, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
+	lot, created, err := receiveStockLotBeforeNutrientSearch(ctx, store, account, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
 	if err != nil || !created {
 		t.Fatalf("cannot seed lot = %+v created=%t: %v", lot, created, err)
 	}
@@ -326,7 +404,7 @@ func TestUpgradePhysicalStockCountsFromVersionTwelve(t *testing.T) {
 	var version, counts int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM inventory_counts)`).Scan(&version, &counts)
-	if err != nil || version != 18 || counts != 0 {
+	if err != nil || version != 19 || counts != 0 {
 		t.Fatalf("upgrade yielded version=%d counts=%d: %v", version, counts, err)
 	}
 	saved, err := store.Receipt(ctx, account, receipt.ID)
@@ -379,8 +457,8 @@ func TestUpgradeCurrentInventoryFromVersionThirteen(t *testing.T) {
 	}
 	f := inventoryFixture{t: t, store: store, pool: pool}
 	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
-	receipt := f.receipt(inventoryOwner, "Яйца", "piece", 4000, at.Add(-time.Hour))
-	lot := f.receive(inventoryOwner, receipt, at)
+	receipt := f.receiptBeforeNutrientSearch(inventoryOwner, "Яйца", "piece", 4000, at.Add(-time.Hour))
+	lot := f.receiveBeforeNutrientSearch(inventoryOwner, receipt, at)
 	count := f.count("Яйца", 3000, at)
 	input := CreateMeal{
 		Name: "Тестовая порция", Date: "2026-11-24", Grams: 180,
@@ -401,7 +479,7 @@ func TestUpgradeCurrentInventoryFromVersionThirteen(t *testing.T) {
 	var version, adjustments int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM inventory_lot_adjustments)`).Scan(&version, &adjustments)
-	if err != nil || version != 18 || adjustments != 0 {
+	if err != nil || version != 19 || adjustments != 0 {
 		t.Fatalf("upgrade yielded version=%d adjustments=%d: %v", version, adjustments, err)
 	}
 	actualReceipt, err := store.Receipt(ctx, inventoryOwner, receipt.ID)
@@ -448,8 +526,8 @@ func TestUpgradePreparedBatchesFromVersionFourteen(t *testing.T) {
 	f := inventoryFixture{t: t, store: store, pool: pool}
 	countedAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
 	const name = "Тестовые яйца"
-	receipt := f.receipt(inventoryOwner, name, "piece", 5000, countedAt.Add(-time.Hour))
-	lot := f.receive(inventoryOwner, receipt, countedAt)
+	receipt := f.receiptBeforeNutrientSearch(inventoryOwner, name, "piece", 5000, countedAt.Add(-time.Hour))
+	lot := f.receiveBeforeNutrientSearch(inventoryOwner, receipt, countedAt)
 	count := f.count(name, 5000, countedAt)
 	f.spend(lot, "preexisting-adjustment", 750)
 	f.consume(lot, "preexisting-meal", 250)
@@ -462,7 +540,7 @@ func TestUpgradePreparedBatchesFromVersionFourteen(t *testing.T) {
 	var version, batches, ingredients int
 	err := pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM prepared_batches), (SELECT count(*) FROM prepared_batch_ingredients)`).Scan(&version, &batches, &ingredients)
-	if err != nil || version != 18 || batches != 0 || ingredients != 0 {
+	if err != nil || version != 19 || batches != 0 || ingredients != 0 {
 		t.Fatalf("upgrade yielded version=%d batches=%d ingredients=%d: %v", version, batches, ingredients, err)
 	}
 	upgraded := snapshotRecoveryRehearsal(t, pool)
@@ -505,7 +583,7 @@ func TestUpgradePreparedPortionsFromVersionFifteen(t *testing.T) {
 	}
 	f := inventoryFixture{t: t, store: store, pool: pool}
 	purchasedAt := time.Now().UTC().Add(-time.Hour)
-	lot := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый ингредиент", "piece", 2000, purchasedAt), time.Time{})
+	lot := f.receiveBeforeNutrientSearch(inventoryOwner, f.receiptBeforeNutrientSearch(inventoryOwner, "Тестовый ингредиент", "piece", 2000, purchasedAt), time.Time{})
 	cook := CreatePreparedBatch{
 		Name: "Тестовое блюдо", YieldGrams: new(1000),
 		Ingredients: []StockDebit{{LotID: lot.ID, QuantityMilli: 500, QuantityUnit: "piece"}},
@@ -528,7 +606,7 @@ func TestUpgradePreparedPortionsFromVersionFifteen(t *testing.T) {
 		t.Fatal(err)
 	}
 	var version int
-	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 18 {
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 19 {
 		t.Fatalf("prepared portion migration version = %d: %v", version, err)
 	}
 	got, err := store.Snapshot(ctx, inventoryOwner)
@@ -577,7 +655,7 @@ func TestUpgradeHouseholdPortionsFromVersionSixteen(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := inventoryFixture{t: t, store: store, pool: pool}
-	lot := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый ингредиент", "piece", 2000, time.Now().Add(-time.Hour)), time.Time{})
+	lot := f.receiveBeforeNutrientSearch(inventoryOwner, f.receiptBeforeNutrientSearch(inventoryOwner, "Тестовый ингредиент", "piece", 2000, time.Now().Add(-time.Hour)), time.Time{})
 	batch := preparedTestBatch(t, &f, "batch-before-household", nil, StockDebit{LotID: lot.ID, QuantityMilli: 1000, QuantityUnit: "piece"})
 	portionInput := testPortion("whole", 1, 4)
 	part := recordTestPortion(t, &f, batch, "portion-before-household", portionInput)
@@ -597,7 +675,7 @@ func TestUpgradeHouseholdPortionsFromVersionSixteen(t *testing.T) {
 		t.Fatal(err)
 	}
 	var version int
-	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 18 {
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 19 {
 		t.Fatalf("household portion migration version = %d: %v", version, err)
 	}
 	expectRecoverySnapshot(t, olderTables, snapshotRecoveryRehearsal(t, pool), "meals")
@@ -651,7 +729,7 @@ func TestUpgradePackageReadingsFromVersionSeventeen(t *testing.T) {
 	f := inventoryFixture{t: t, store: store, pool: pool}
 	identity := testPackageIdentity()
 	product := createReadingTestProduct(t, &f, inventoryOwner, &identity)
-	composition := prepareProteinComposition(t, &f, product, ProductNutrientInput{
+	composition := prepareCompositionBeforeNutrientSearch(t, &f, product, ProductNutrientInput{
 		NutrientCode: "protein", AmountMilli: new(int64(5000)), Unit: "g", BasisMilli: 100_000, BasisUnit: "g",
 	})
 	householdInput := testHouseholdMeal("cube", "один кубик", 1000, 1000, testHouseholdEvidence("packaging", "Измерил упаковку", 5000, 5000), nil)
@@ -665,7 +743,7 @@ func TestUpgradePackageReadingsFromVersionSeventeen(t *testing.T) {
 	var version, count int
 	err := pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM product_package_readings)`).Scan(&version, &count)
-	if err != nil || version != 18 || count != 0 {
+	if err != nil || version != 19 || count != 0 {
 		t.Fatalf("package reading migration: version=%d count=%d: %v", version, count, err)
 	}
 	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, pool))
@@ -678,6 +756,71 @@ func TestUpgradePackageReadingsFromVersionSeventeen(t *testing.T) {
 		t.Fatalf("new package reading after upgrade = %+v: %v", reading, err)
 	}
 	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, pool))
+}
+
+func TestUpgradeNutrientSearchFromVersionEighteen(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPool(t, ctx)
+	for _, schema := range []string{
+		initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
+		productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
+		pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema, preparedPortionsSchema,
+		householdPortionsSchema, packageReadingsSchema,
+		`CREATE TABLE schema_migrations (version integer PRIMARY KEY);
+		 INSERT INTO schema_migrations (version) SELECT generate_series(1, 18)`,
+	} {
+		if _, err := pool.Exec(ctx, schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := NewStore(pool)
+	if err := store.EnsureAccount(ctx, inventoryOwner); err != nil {
+		t.Fatal(err)
+	}
+	f := inventoryFixture{t: t, store: store, pool: pool}
+	identity := testPackageIdentity()
+	product := createReadingTestProduct(t, &f, inventoryOwner, &identity)
+	composition := prepareCompositionBeforeNutrientSearch(t, &f, product, ProductNutrientInput{
+		NutrientCode: "protein", AmountMilli: new(int64(5000)), Unit: "g", BasisMilli: 100_000, BasisUnit: "g",
+	})
+	input := CreateReceipt{
+		FiscalIdentity: FiscalReceiptIdentity{FN: "1", FD: "2", FP: "3"},
+		PurchasedAt:    time.Now().Add(-time.Hour),
+		Items:          []ReceiptItem{{Name: product.Name, QuantityMilli: 1000, QuantityUnit: "piece", Identity: &identity}},
+	}
+	receipt, created, err := createReceiptBeforeNutrientSearch(ctx, store, inventoryOwner, input)
+	if err != nil || !created || receipt.Items[0].ProductID == nil || *receipt.Items[0].ProductID != product.ID {
+		t.Fatalf("legacy receipt = %+v created=%t: %v", receipt, created, err)
+	}
+	before := snapshotRecoveryRehearsal(t, pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var version, jobs int
+	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
+		(SELECT count(*) FROM product_nutrient_searches)`).Scan(&version, &jobs)
+	if err != nil || version != 19 || jobs != 0 {
+		t.Fatalf("v18 migration yielded version=%d jobs=%d: %v", version, jobs, err)
+	}
+	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, pool))
+
+	replay, created, err := store.CreateReceipt(ctx, inventoryOwner, input)
+	if err != nil || created || !reflect.DeepEqual(replay, receipt) {
+		t.Fatalf("legacy receipt replay changed: %+v created=%t: %v", replay, created, err)
+	}
+	if _, err := store.NutrientSearch(ctx, inventoryOwner, product.ID); !errors.Is(err, ErrNutrientSearchNotFound) {
+		t.Fatalf("legacy replay backfilled a search: %v", err)
+	}
+	if _, created, err := store.ReceiveStockLot(ctx, inventoryOwner, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1}); err != nil || !created {
+		t.Fatalf("legacy receipt confirmation created=%t: %v", created, err)
+	}
+	if processed, err := store.ProcessNextNutrientSearch(ctx); err != nil || !processed {
+		t.Fatalf("confirmation search processed=%t: %v", processed, err)
+	}
+	search, err := store.NutrientSearch(ctx, inventoryOwner, product.ID)
+	if err != nil || search.Status != "found" || search.CompositionVersionID == nil || *search.CompositionVersionID != composition.ID {
+		t.Fatalf("legacy receipt confirmation did not find the saved composition: %+v: %v", search, err)
+	}
 }
 
 func TestUpgradeFromInitialSchema(t *testing.T) {
@@ -769,8 +912,8 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		}
 	}
 	err = pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version)
-	if err != nil || version != 18 {
-		t.Fatalf("migration version = %d, want 18 (error: %v)", version, err)
+	if err != nil || version != 19 {
+		t.Fatalf("migration version = %d, want 19 (error: %v)", version, err)
 	}
 	var grantCount int
 	err = pool.QueryRow(ctx, `SELECT count(*) FROM mcp_grants`).Scan(&grantCount)

@@ -201,7 +201,10 @@ func (s *Store) RecordPackageReading(ctx context.Context, account, operation, pr
 			(account_id,product_id,operation_id,fingerprint,package_revision,identity,panels,composition_version_id,claims)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING `+packageReadingColumns,
 			account, productID, operation, fingerprint[:], input.PackageRevision, input.Identity, input.Panels, input.CompositionVersionID, claims))
-		return err
+		if err != nil {
+			return err
+		}
+		return requeueNutrientSearch(ctx, tx, account, productID)
 	})
 	if err != nil {
 		return PackageReading{}, err
