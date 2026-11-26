@@ -20,14 +20,16 @@ import (
 	"lately/internal/httpapi"
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
+	"lately/internal/openfoodfacts"
 )
 
 const (
-	mcpReadHashSetting      = "DAILY_MCP_READ_TOKEN_SHA256"
-	mcpWriteHashSetting     = "DAILY_MCP_WRITE_TOKEN_SHA256"
-	mcpOAuthResourceSetting = "DAILY_MCP_OAUTH_RESOURCE_URL"
-	mcpOAuthClientSetting   = "DAILY_MCP_OAUTH_CLIENT_ID"
-	mcpOAuthSubjectSetting  = "DAILY_MCP_OAUTH_SUBJECT"
+	mcpReadHashSetting            = "DAILY_MCP_READ_TOKEN_SHA256"
+	mcpWriteHashSetting           = "DAILY_MCP_WRITE_TOKEN_SHA256"
+	mcpOAuthResourceSetting       = "DAILY_MCP_OAUTH_RESOURCE_URL"
+	mcpOAuthClientSetting         = "DAILY_MCP_OAUTH_CLIENT_ID"
+	mcpOAuthSubjectSetting        = "DAILY_MCP_OAUTH_SUBJECT"
+	openFoodFactsUserAgentSetting = "DAILY_OPEN_FOOD_FACTS_USER_AGENT"
 )
 
 func main() {
@@ -48,6 +50,14 @@ func run() error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("DAILY_HTTP_ADDR must be a loopback address with a port")
+	}
+	var externalNutrients nutrition.ExternalNutrientSource
+	if userAgent := os.Getenv(openFoodFactsUserAgentSetting); userAgent != "" {
+		client, err := openfoodfacts.New(userAgent)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %w", openFoodFactsUserAgentSetting, err)
+		}
+		externalNutrients = client
 	}
 	authMode := os.Getenv("DAILY_AUTH_MODE")
 	mcpReadHash, err := localMCPTokenHash(authMode, mcpReadHashSetting, os.Getenv(mcpReadHashSetting))
@@ -83,6 +93,12 @@ func run() error {
 	}
 	defer pool.Close()
 	store := nutrition.NewStore(pool)
+	processNutrientSearch := store.ProcessNextNutrientSearch
+	if externalNutrients != nil {
+		processNutrientSearch = func(ctx context.Context) (bool, error) {
+			return store.ProcessNextExternalNutrientSearch(ctx, externalNutrients)
+		}
+	}
 	if err := store.Migrate(ctx); err != nil {
 		return errors.New("could not connect to or migrate the development database")
 	}
@@ -93,7 +109,7 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	sessions := accounts.NewService(pool, verifier, devAccount)
-	mux.Handle("/", httpapi.NewHandler(store, sessions))
+	mux.Handle("/", httpapi.NewHandlerWithNutrientSource(store, sessions, externalNutrients))
 	if mcpReadHash != nil || mcpWriteHash != nil {
 		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, mcpReadHash, mcpWriteHash))
 	}
@@ -135,7 +151,7 @@ func run() error {
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
-		runNutrientSearchWorker(stop, store.ProcessNextNutrientSearch, nutrientSearchPollInterval)
+		runNutrientSearchWorker(stop, processNutrientSearch, nutrientSearchPollInterval)
 	}()
 	defer func() {
 		// Stop the worker before the database pool closes, including on a serve error.
