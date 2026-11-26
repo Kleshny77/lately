@@ -2069,7 +2069,7 @@ components:
         status:
           type: string
           enum: [queued, found, no_local_evidence]
-          description: При no_local_evidence пока нет численного результата. Последний результат внешней проверки доступен в external_result, если она проводилась.
+          description: При no_local_evidence пока нет численного результата. Результаты отдельных каталогов доступны в external_results, а совместимое поле external_result содержит результат Open Food Facts.
         priority:
           type: boolean
           description: Задачи с повышенным приоритетом обрабатываются первыми.
@@ -2078,12 +2078,12 @@ components:
         next_attempt_at:
           type: string
           format: date-time
-          description: Самое раннее время запланированного повтора. Пока поле присутствует, status отражает последнюю проверку.
+          description: Самое раннее время запланированного повтора одного из каталогов. Пока поле присутствует, status отражает последнюю проверку.
         missing_nutrient_codes:
           type: array
           minItems: 1
           uniqueItems: true
-          description: Поддерживаемые настроенным источником нутриенты без значения в доступных сведениях.
+          description: Нутриенты без значения среди полей, поддерживаемых настроенными каталогами.
           items:
             type: string
             pattern: '^[a-z][a-z0-9_]{0,63}$'
@@ -2097,6 +2097,16 @@ components:
           description: Кандидаты с этикетки, доступные по /v1/products/{id}/package-readings/{reading_id}.
         external_result:
           $ref: '#/components/schemas/ExternalNutrientResult'
+          description: Результат Open Food Facts, сохранённый для совместимости.
+          properties:
+            source: {const: open_food_facts}
+        external_results:
+          type: array
+          minItems: 1
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ExternalNutrientResult'
+          description: Результаты отдельных каталогов при подключённом USDA. Каждый кандидат связан с источником. Для одного нутриента приоритет имеют сохранённые сведения, затем Open Food Facts, затем USDA.
       if:
         properties:
           status: {const: found}
@@ -2109,6 +2119,12 @@ components:
               external_result:
                 properties:
                   status: {const: found}
+          - required: [external_results]
+            properties:
+              external_results:
+                contains:
+                  properties:
+                    status: {const: found}
       else:
         not:
           anyOf:
@@ -2119,6 +2135,12 @@ components:
                 external_result:
                   properties:
                     status: {const: found}
+            - required: [external_results]
+              properties:
+                external_results:
+                  contains:
+                    properties:
+                      status: {const: found}
     ExternalNutrientResult:
       type: object
       additionalProperties: false
@@ -2126,8 +2148,8 @@ components:
       properties:
         source:
           type: string
-          const: open_food_facts
-          description: Данные Open Food Facts, ODbL 1.0.
+          enum: [open_food_facts, usda_food_data_central]
+          description: Данные Open Food Facts по ODbL 1.0 или открытые данные USDA FoodData Central.
         status:
           type: string
           enum: [found, not_found, identity_mismatch, no_supported_values, no_additional_values, unavailable]

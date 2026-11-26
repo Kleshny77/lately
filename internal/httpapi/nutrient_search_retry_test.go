@@ -76,6 +76,10 @@ func TestNutrientSearchHTTPShowsRetryTimeAndRemainingGaps(t *testing.T) {
 		WHERE account_id=$1 AND product_id=$2`, owner, product.ID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, `UPDATE product_nutrient_search_source_attempts SET next_attempt_at=statement_timestamp()-interval '1 second'
+		WHERE search_id=$1 AND source='open_food_facts'`, queued.ID); err != nil {
+		t.Fatal(err)
+	}
 	fixture.unavailable = false
 	if processed, err := store.ProcessNextExternalNutrientSearch(ctx, fixture); err != nil || !processed {
 		t.Fatalf("second attempt: %t, %v", processed, err)

@@ -81,6 +81,9 @@ var manualStockPurchasesSchema string
 //go:embed schema_nutrient_search_retries.sql
 var nutrientSearchRetriesSchema string
 
+//go:embed schema_nutrient_source_attempts.sql
+var nutrientSourceAttemptsSchema string
+
 var (
 	ErrNotFound            = errors.New("meal not found")
 	ErrOperationReuse      = errors.New("operation ID was already used for another command")
@@ -150,7 +153,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
 			pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema, preparedPortionsSchema,
 			householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
-			manualStockPurchasesSchema, nutrientSearchRetriesSchema,
+			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)

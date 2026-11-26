@@ -14,7 +14,9 @@ import (
 func requireRetryCount(t *testing.T, fixture *inventoryFixture, jobID string, want int) {
 	t.Helper()
 	var count int
-	err := fixture.pool.QueryRow(t.Context(), "SELECT automatic_retry_count FROM product_nutrient_searches WHERE id=$1", jobID).Scan(&count)
+	err := fixture.pool.QueryRow(t.Context(), `SELECT COALESCE((
+		SELECT automatic_retry_count FROM product_nutrient_search_source_attempts WHERE search_id=$1 AND source=$2
+	),0)`, jobID, openFoodFactsSource).Scan(&count)
 	if err != nil || count != want {
 		t.Fatalf("retry count=%d, want %d: %v", count, want, err)
 	}
@@ -22,10 +24,22 @@ func requireRetryCount(t *testing.T, fixture *inventoryFixture, jobID string, wa
 
 func makeNutrientRetryDue(t *testing.T, fixture *inventoryFixture, jobID string) {
 	t.Helper()
-	if _, err := fixture.pool.Exec(t.Context(), `UPDATE product_nutrient_searches
-		SET next_attempt_at=statement_timestamp()-interval '1 second' WHERE id=$1`, jobID); err != nil {
+	if _, err := fixture.pool.Exec(t.Context(), `WITH due AS (
+		UPDATE product_nutrient_search_source_attempts SET next_attempt_at=statement_timestamp()-interval '1 second'
+		WHERE search_id=$1 AND source=$2 RETURNING next_attempt_at
+	)
+	UPDATE product_nutrient_searches SET next_attempt_at=(SELECT next_attempt_at FROM due) WHERE id=$1`, jobID, openFoodFactsSource); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func hasNutrientRetryDelay(search NutrientSearch, want time.Duration) bool {
+	if search.NextAttemptAt == nil {
+		return false
+	}
+	// A source checkpoint starts the pause, then the worker publishes the result.
+	delay := search.NextAttemptAt.Sub(search.UpdatedAt)
+	return delay <= want && delay >= want-time.Second
 }
 
 func TestExternalNutrientSearchPersistsAndLimitsAutomaticRetries(t *testing.T) {
@@ -58,7 +72,7 @@ func TestExternalNutrientSearchPersistsAndLimitsAutomaticRetries(t *testing.T) {
 	restarted := NewStore(f.pool)
 	requireExternalSearchProcessed(t, f.store, source, true)
 	first := requireSearch(t, restarted, inventoryOwner, product.ID, "found")
-	if first.ID != queued.ID || first.Priority || first.NextAttemptAt == nil || first.NextAttemptAt.Sub(first.UpdatedAt) != time.Minute ||
+	if first.ID != queued.ID || first.Priority || !hasNutrientRetryDelay(first, time.Minute) ||
 		first.CompositionVersionID == nil || *first.CompositionVersionID != version.ID ||
 		first.ExternalResult == nil || first.ExternalResult.Status != "unavailable" ||
 		!slices.Equal(first.MissingNutrientCodes, []string{"fiber", "iodine"}) {
@@ -81,7 +95,7 @@ func TestExternalNutrientSearchPersistsAndLimitsAutomaticRetries(t *testing.T) {
 	temporary.RetryAfter = 7*time.Minute + time.Nanosecond
 	requireExternalSearchProcessed(t, restarted, source, true)
 	second := requireSearch(t, f.store, inventoryOwner, product.ID, "found")
-	if second.NextAttemptAt == nil || second.NextAttemptAt.Sub(second.UpdatedAt) != 7*time.Minute+time.Microsecond || !second.Priority {
+	if !hasNutrientRetryDelay(second, 7*time.Minute+time.Microsecond) || !second.Priority {
 		t.Fatalf("second attempt ignored minimum retry hint or lost priority: %+v", second)
 	}
 	requireRetryCount(t, f, queued.ID, 2)
@@ -101,8 +115,7 @@ func TestExternalNutrientSearchPersistsAndLimitsAutomaticRetries(t *testing.T) {
 	requireRetryCount(t, f, queued.ID, 0)
 	temporary.RetryAfter = 0
 	requireExternalSearchProcessed(t, restarted, source, true)
-	if retry := requireSearch(t, f.store, inventoryOwner, product.ID, "found"); retry.NextAttemptAt == nil ||
-		retry.NextAttemptAt.Sub(retry.UpdatedAt) != time.Minute || calls != 4 {
+	if retry := requireSearch(t, f.store, inventoryOwner, product.ID, "found"); !hasNutrientRetryDelay(retry, time.Minute) || calls != 4 {
 		t.Fatalf("manual cycle did not have a fresh first retry: %+v, calls=%d", retry, calls)
 	}
 }
@@ -204,7 +217,7 @@ func TestExternalNutrientSearchDoesNotSpendRetryOnCancellation(t *testing.T) {
 	}
 	requireExternalSearchProcessed(t, restarted, source, true)
 	after := requireSearch(t, f.store, inventoryOwner, product.ID, "no_local_evidence")
-	if after.NextAttemptAt == nil || after.NextAttemptAt.Sub(after.UpdatedAt) != 5*time.Minute {
+	if !hasNutrientRetryDelay(after, 5*time.Minute) {
 		t.Fatalf("abandoned retry was consumed: %+v", after)
 	}
 	requireRetryCount(t, f, job.ID, 2)
