@@ -80,53 +80,60 @@ func (s *Store) ReceiveStockLot(ctx context.Context, account string, input Recei
 	var lot StockLot
 	created := false
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `INSERT INTO inventory_lots
-			(account_id, receipt_id, item_position, received_quantity_milli, remaining_quantity_milli, quantity_unit)
-			SELECT i.account_id, i.receipt_id, i.position, i.quantity_milli, i.quantity_milli, i.quantity_unit
-			FROM food_receipt_items i
-			JOIN food_receipts r ON (r.account_id, r.id) = (i.account_id, i.receipt_id)
-			WHERE i.account_id = $1 AND i.receipt_id = $2 AND i.position = $3
-			  AND r.purchased_at <= transaction_timestamp()
-			ON CONFLICT (account_id, receipt_id, item_position) DO NOTHING RETURNING `+stockLotColumns,
-			account, input.ReceiptID, input.ItemPosition)
 		var err error
-		lot, err = readStockLot(row)
-		if err == nil {
-			created = true
-			return nil
-		}
-		if !errors.Is(err, ErrStockLotNotFound) {
+		lot, created, err = saveStockLot(ctx, tx, account, input)
+		if err != nil || !created {
 			return err
 		}
-
-		// A conflict can wait on a concurrent insert. The next statement sees
-		// the committed lot, including any depletion since it was received.
-		lot, err = readStockLot(tx.QueryRow(ctx, `SELECT `+stockLotColumns+` FROM inventory_lots
-			WHERE account_id = $1 AND receipt_id = $2 AND item_position = $3`,
-			account, input.ReceiptID, input.ItemPosition))
-		if !errors.Is(err, ErrStockLotNotFound) {
-			return err
-		}
-
-		var future bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT 1 FROM food_receipt_items i
-			JOIN food_receipts r ON (r.account_id, r.id) = (i.account_id, i.receipt_id)
-			WHERE i.account_id = $1 AND i.receipt_id = $2 AND i.position = $3
-			  AND r.purchased_at > transaction_timestamp()
-		)`, account, input.ReceiptID, input.ItemPosition).Scan(&future)
-		if err != nil {
-			return err
-		}
-		if future {
-			return ErrReceiptInFuture
-		}
-		return ErrReceiptItemNotFound
+		return enqueueReceiptNutrientSearches(ctx, tx, account, input.ReceiptID, &input.ItemPosition)
 	})
 	if err != nil {
 		return StockLot{}, false, err
 	}
 	return lot, created, nil
+}
+
+func saveStockLot(ctx context.Context, tx pgx.Tx, account string, input ReceiveStockLot) (StockLot, bool, error) {
+	row := tx.QueryRow(ctx, `INSERT INTO inventory_lots
+		(account_id, receipt_id, item_position, received_quantity_milli, remaining_quantity_milli, quantity_unit)
+		SELECT i.account_id, i.receipt_id, i.position, i.quantity_milli, i.quantity_milli, i.quantity_unit
+		FROM food_receipt_items i
+		JOIN food_receipts r ON (r.account_id, r.id) = (i.account_id, i.receipt_id)
+		WHERE i.account_id = $1 AND i.receipt_id = $2 AND i.position = $3
+		  AND r.purchased_at <= transaction_timestamp()
+		ON CONFLICT (account_id, receipt_id, item_position) DO NOTHING RETURNING `+stockLotColumns,
+		account, input.ReceiptID, input.ItemPosition)
+	lot, err := readStockLot(row)
+	if err == nil {
+		return lot, true, nil
+	}
+	if !errors.Is(err, ErrStockLotNotFound) {
+		return StockLot{}, false, err
+	}
+
+	// A conflict can wait on a concurrent insert. The next statement sees
+	// the committed lot, including any depletion since it was received.
+	lot, err = readStockLot(tx.QueryRow(ctx, `SELECT `+stockLotColumns+` FROM inventory_lots
+		WHERE account_id = $1 AND receipt_id = $2 AND item_position = $3`,
+		account, input.ReceiptID, input.ItemPosition))
+	if !errors.Is(err, ErrStockLotNotFound) {
+		return lot, false, err
+	}
+
+	var future bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM food_receipt_items i
+		JOIN food_receipts r ON (r.account_id, r.id) = (i.account_id, i.receipt_id)
+		WHERE i.account_id = $1 AND i.receipt_id = $2 AND i.position = $3
+		  AND r.purchased_at > transaction_timestamp()
+	)`, account, input.ReceiptID, input.ItemPosition).Scan(&future)
+	if err != nil {
+		return StockLot{}, false, err
+	}
+	if future {
+		return StockLot{}, false, ErrReceiptInFuture
+	}
+	return StockLot{}, false, ErrReceiptItemNotFound
 }
 
 func recordStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, debit StockDebit) error {
