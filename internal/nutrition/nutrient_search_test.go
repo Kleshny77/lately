@@ -79,7 +79,7 @@ func TestNutrientSearchStartsWithPurchaseAndKeepsOneJob(t *testing.T) {
 	if _, _, err := f.store.CreateReceipt(ctx, inventoryOwner, searchTestReceipt("2", past, firstIdentity)); err != nil {
 		t.Fatal(err)
 	}
-	if got := requireSearch(t, f.store, inventoryOwner, first.ID, "queued"); got != original {
+	if got := requireSearch(t, f.store, inventoryOwner, first.ID, "queued"); !reflect.DeepEqual(got, original) {
 		t.Fatalf("repeat purchase changed the job: %+v", got)
 	}
 
@@ -94,7 +94,7 @@ func TestNutrientSearchStartsWithPurchaseAndKeepsOneJob(t *testing.T) {
 	if _, created, err := f.store.ReceiveStockLot(ctx, inventoryOwner, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1}); err != nil || !created {
 		t.Fatalf("lot confirmation created=%t: %v", created, err)
 	}
-	if got := requireSearch(t, f.store, inventoryOwner, first.ID, "queued"); got != original {
+	if got := requireSearch(t, f.store, inventoryOwner, first.ID, "queued"); !reflect.DeepEqual(got, original) {
 		t.Fatalf("lot confirmation changed an existing job: %+v", got)
 	}
 
@@ -252,7 +252,7 @@ func TestNutrientSearchRollsBackReceiptAndLotWhenEnqueueFails(t *testing.T) {
 	if _, created, err := f.store.CreateReceipt(ctx, inventoryOwner, receipt); err != nil || !created {
 		t.Fatalf("retrying receipt created=%t: %v", created, err)
 	}
-	if same := requireSearch(t, f.store, inventoryOwner, product.ID, "queued"); same != original {
+	if same := requireSearch(t, f.store, inventoryOwner, product.ID, "queued"); !reflect.DeepEqual(same, original) {
 		t.Fatalf("successful retry duplicated the confirmed lot search: %+v", same)
 	}
 }
