@@ -89,9 +89,13 @@ func readPreparedBatch(row pgx.Row) (PreparedBatch, error) {
 	return batch, nil
 }
 
-func readPreparedBatchWithIngredients(ctx context.Context, tx pgx.Tx, account, id string) (PreparedBatch, error) {
-	batch, err := readPreparedBatch(tx.QueryRow(ctx, `SELECT `+preparedBatchColumns+` FROM prepared_batches
+func readPreparedBatchHeader(ctx context.Context, tx pgx.Tx, account, id string) (PreparedBatch, error) {
+	return readPreparedBatch(tx.QueryRow(ctx, `SELECT `+preparedBatchColumns+` FROM prepared_batches
 		WHERE account_id=$1 AND id=$2`, account, id))
+}
+
+func readPreparedBatchWithIngredients(ctx context.Context, tx pgx.Tx, account, id string) (PreparedBatch, error) {
+	batch, err := readPreparedBatchHeader(ctx, tx, account, id)
 	if err != nil {
 		return PreparedBatch{}, err
 	}

@@ -113,6 +113,8 @@ internal class HistoryApi(private val http: HttpClient) {
                         throw CorrectionRevisionConflict(current)
                     }
                     "operation_id_reused" -> throw CorrectionRejected(PortionCorrectionRejection.OPERATION_KEY_REUSED)
+                    "prepared_portion_requires_fraction" ->
+                        throw CorrectionRejected(PortionCorrectionRejection.PREPARED_PORTION_REQUIRES_FRACTION)
                 }
             }
         }

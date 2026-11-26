@@ -59,6 +59,7 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("GET "+stockCountsPath+"/{id}", api.withSession(api.getStockCount))
 	mux.HandleFunc("POST "+preparedBatchesPath, api.withSession(api.createPreparedBatch))
 	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}", api.withSession(api.getPreparedBatch))
+	mux.HandleFunc("POST "+preparedBatchesPath+"/{id}/portions", api.withSession(api.createPreparedPortion))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
@@ -121,6 +122,12 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusNotFound, apiError{Code: "stock_count_not_found"}
 	case errors.Is(err, nutrition.ErrPreparedBatchNotFound):
 		return http.StatusNotFound, apiError{Code: "prepared_batch_not_found"}
+	case errors.Is(err, nutrition.ErrInsufficientPreparedBatch):
+		return http.StatusConflict, apiError{Code: "insufficient_prepared_batch"}
+	case errors.Is(err, nutrition.ErrPreparedFractionLimit):
+		return http.StatusConflict, apiError{Code: "prepared_fraction_limit"}
+	case errors.Is(err, nutrition.ErrPreparedPortionRequiresFraction):
+		return http.StatusConflict, apiError{Code: "prepared_portion_requires_fraction"}
 	case errors.Is(err, nutrition.ErrStockCountConflict):
 		return http.StatusConflict, apiError{Code: "stock_count_conflict"}
 	case errors.Is(err, nutrition.ErrStockUnitMismatch):

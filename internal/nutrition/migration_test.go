@@ -53,6 +53,27 @@ func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	return pool
 }
 
+func snapshotBeforePreparedPortions(t *testing.T, pool *pgxpool.Pool, account string) SyncSnapshot {
+	t.Helper()
+	ctx := t.Context()
+	var snapshot SyncSnapshot
+	if err := pool.QueryRow(ctx, `SELECT sync_cursor FROM accounts WHERE id=$1`, account).Scan(&snapshot.Cursor); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := pool.Query(ctx, `SELECT `+newWeightMealColumns+` FROM meals
+		WHERE account_id=$1 AND deleted_at IS NULL ORDER BY id`, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Meals, err = pgx.AppendRows([]Meal{}, rows, func(row pgx.CollectableRow) (Meal, error) {
+		return readMeal(row)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
 func TestUpgradeReceiptAndProductIdentity(t *testing.T) {
 	ctx := t.Context()
 	pool := openNutritionTestPool(t, ctx)
@@ -153,10 +174,7 @@ func TestUpgradeConfirmedStockFromVersionTen(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(gotFingerprint, wantFingerprint[:]) {
 		t.Fatalf("existing fingerprint = %x, want %x (error: %v)", gotFingerprint, wantFingerprint, err)
 	}
-	before, err := store.Snapshot(ctx, account)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := snapshotBeforePreparedPortions(t, pool, account)
 
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -164,7 +182,7 @@ func TestUpgradeConfirmedStockFromVersionTen(t *testing.T) {
 	var version, lots, debits int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM inventory_lots), (SELECT count(*) FROM meal_stock_debits)`).Scan(&version, &lots, &debits)
-	if err != nil || version != 15 || lots != 0 || debits != 0 {
+	if err != nil || version != 16 || lots != 0 || debits != 0 {
 		t.Fatalf("upgrade yielded version=%d, lots=%d, debits=%d, error=%v", version, lots, debits, err)
 	}
 	replay, err := store.Create(ctx, account, operation, input)
@@ -222,10 +240,7 @@ func TestUpgradeDeferredStockFromVersionEleven(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := store.Snapshot(ctx, account)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := snapshotBeforePreparedPortions(t, pool, account)
 	writtenBeforeUpgrade := fmt.Sprintf(`{"name":"Test meal","date":"2026-11-24","grams":180,"protein_mg_per_100g":null,"stock_debit":{"lot_id":%q,"quantity_milli":1000,"quantity_unit":"piece"}}`, lot.ID)
 	wantFingerprint := sha256.Sum256([]byte("create_meal\n" + writtenBeforeUpgrade))
 	var fingerprint []byte
@@ -257,7 +272,7 @@ func TestUpgradeDeferredStockFromVersionEleven(t *testing.T) {
 	var version, pending int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM meal_pending_stock_debits)`).Scan(&version, &pending)
-	if err != nil || version != 15 || pending != 0 {
+	if err != nil || version != 16 || pending != 0 {
 		t.Fatalf("upgrade yielded version=%d pending=%d: %v", version, pending, err)
 	}
 }
@@ -303,10 +318,7 @@ func TestUpgradePhysicalStockCountsFromVersionTwelve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := store.Snapshot(ctx, account)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := snapshotBeforePreparedPortions(t, pool, account)
 
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -314,7 +326,7 @@ func TestUpgradePhysicalStockCountsFromVersionTwelve(t *testing.T) {
 	var version, counts int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM inventory_counts)`).Scan(&version, &counts)
-	if err != nil || version != 15 || counts != 0 {
+	if err != nil || version != 16 || counts != 0 {
 		t.Fatalf("upgrade yielded version=%d counts=%d: %v", version, counts, err)
 	}
 	saved, err := store.Receipt(ctx, account, receipt.ID)
@@ -378,10 +390,7 @@ func TestUpgradeCurrentInventoryFromVersionThirteen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := store.Snapshot(ctx, inventoryOwner)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := snapshotBeforePreparedPortions(t, pool, inventoryOwner)
 	beforeLot, err := store.StockLot(ctx, inventoryOwner, lot.ID)
 	if err != nil || beforeLot.RemainingQuantityMilli != 3500 {
 		t.Fatalf("unexpected v13 balance: %+v: %v", beforeLot, err)
@@ -392,7 +401,7 @@ func TestUpgradeCurrentInventoryFromVersionThirteen(t *testing.T) {
 	var version, adjustments int
 	err = pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM inventory_lot_adjustments)`).Scan(&version, &adjustments)
-	if err != nil || version != 15 || adjustments != 0 {
+	if err != nil || version != 16 || adjustments != 0 {
 		t.Fatalf("upgrade yielded version=%d adjustments=%d: %v", version, adjustments, err)
 	}
 	actualReceipt, err := store.Receipt(ctx, inventoryOwner, receipt.ID)
@@ -445,6 +454,7 @@ func TestUpgradePreparedBatchesFromVersionFourteen(t *testing.T) {
 	f.spend(lot, "preexisting-adjustment", 750)
 	f.consume(lot, "preexisting-meal", 250)
 	before := snapshotRecoveryRehearsal(t, pool)
+	beforeMeals := snapshotBeforePreparedPortions(t, pool, inventoryOwner)
 
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -452,10 +462,15 @@ func TestUpgradePreparedBatchesFromVersionFourteen(t *testing.T) {
 	var version, batches, ingredients int
 	err := pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 		(SELECT count(*) FROM prepared_batches), (SELECT count(*) FROM prepared_batch_ingredients)`).Scan(&version, &batches, &ingredients)
-	if err != nil || version != 15 || batches != 0 || ingredients != 0 {
+	if err != nil || version != 16 || batches != 0 || ingredients != 0 {
 		t.Fatalf("upgrade yielded version=%d batches=%d ingredients=%d: %v", version, batches, ingredients, err)
 	}
-	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, pool))
+	upgraded := snapshotRecoveryRehearsal(t, pool)
+	expectRecoverySnapshot(t, before, upgraded, "meals")
+	upgradedMeals, err := store.Snapshot(ctx, inventoryOwner)
+	if err != nil || !reflect.DeepEqual(beforeMeals, upgradedMeals) {
+		t.Fatalf("legacy meals changed after adding the prepared portion fields: %+v: %v", upgradedMeals, err)
+	}
 	expectPreparedLotBalance(t, store, lot, 4000)
 	f.expectInventory(name, "piece", "calculated", 4000, 4250, &count)
 
@@ -467,7 +482,80 @@ func TestUpgradePreparedBatchesFromVersionFourteen(t *testing.T) {
 	}
 	expectPreparedLotBalance(t, store, lot, 3500)
 	f.expectInventory(name, "piece", "calculated", 3500, 3750, &count)
-	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, pool), "inventory_lots")
+	expectRecoverySnapshot(t, upgraded, snapshotRecoveryRehearsal(t, pool), "inventory_lots")
+}
+
+func TestUpgradePreparedPortionsFromVersionFifteen(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPool(t, ctx)
+	for _, schema := range []string{
+		initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
+		productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
+		pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema,
+		`CREATE TABLE schema_migrations (version integer PRIMARY KEY);
+		 INSERT INTO schema_migrations (version) SELECT generate_series(1, 15)`,
+	} {
+		if _, err := pool.Exec(ctx, schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := NewStore(pool)
+	if err := store.EnsureAccount(ctx, inventoryOwner); err != nil {
+		t.Fatal(err)
+	}
+	f := inventoryFixture{t: t, store: store, pool: pool}
+	purchasedAt := time.Now().UTC().Add(-time.Hour)
+	lot := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый ингредиент", "piece", 2000, purchasedAt), time.Time{})
+	cook := CreatePreparedBatch{
+		Name: "Тестовое блюдо", YieldGrams: new(1000),
+		Ingredients: []StockDebit{{LotID: lot.ID, QuantityMilli: 500, QuantityUnit: "piece"}},
+	}
+	batch, err := store.CreatePreparedBatch(ctx, inventoryOwner, "original-batch", cook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := CreateMeal{
+		Name: "Тестовая порция", Date: "2026-11-24", Grams: 180, ProteinMgPer100g: new(7500),
+		StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 500, QuantityUnit: "piece"},
+	}
+	meal, err := store.Create(ctx, inventoryOwner, "original-weight-meal", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotBeforePreparedPortions(t, pool, inventoryOwner)
+	tablesBefore := snapshotRecoveryRehearsal(t, pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 16 {
+		t.Fatalf("prepared portion migration version = %d: %v", version, err)
+	}
+	got, err := store.Snapshot(ctx, inventoryOwner)
+	if err != nil || !reflect.DeepEqual(got, before) {
+		t.Fatalf("v15 snapshot changed from %+v to %+v: %v", before, got, err)
+	}
+	// v16 adds only nullable prepared fields to the original meals.
+	expectRecoverySnapshot(t, tablesBefore, snapshotRecoveryRehearsal(t, pool), "meals")
+	replay, err := store.Create(ctx, inventoryOwner, "original-weight-meal", input)
+	if err != nil || !reflect.DeepEqual(replay, meal) {
+		t.Fatalf("v15 meal replay changed from %+v to %+v: %v", meal, replay, err)
+	}
+	batchReplay, err := store.CreatePreparedBatch(ctx, inventoryOwner, "original-batch", cook)
+	if err != nil || !reflect.DeepEqual(batchReplay, batch) {
+		t.Fatalf("v15 batch replay changed from %+v to %+v: %v", batch, batchReplay, err)
+	}
+	corrected, err := store.Correct(ctx, inventoryOwner, "correct-original-weight-meal", meal.ID, CorrectPortion{Revision: meal.Revision, Grams: 100})
+	if err != nil || corrected.Grams != 100 || corrected.ProteinMg == nil || *corrected.ProteinMg != 7500 || corrected.PreparedPortion != nil {
+		t.Fatalf("v15 meal could not be corrected: %+v: %v", corrected, err)
+	}
+	portion, err := store.CreatePreparedPortion(ctx, inventoryOwner, "new-fraction", batch.ID, CreatePreparedPortion{
+		Date: meal.Date, Basis: "whole", Fraction: PreparedBatchFraction{Numerator: 1, Denominator: 4},
+	})
+	if err != nil || portion.Grams != 250 || portion.PreparedPortion == nil {
+		t.Fatalf("v15 batch could not supply a portion: %+v: %v", portion, err)
+	}
+	expectPreparedLotBalance(t, store, lot, 1000)
 }
 
 func TestUpgradeFromInitialSchema(t *testing.T) {
@@ -559,8 +647,8 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		}
 	}
 	err = pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version)
-	if err != nil || version != 15 {
-		t.Fatalf("migration version = %d, want 15 (error: %v)", version, err)
+	if err != nil || version != 16 {
+		t.Fatalf("migration version = %d, want 16 (error: %v)", version, err)
 	}
 	var grantCount int
 	err = pool.QueryRow(ctx, `SELECT count(*) FROM mcp_grants`).Scan(&grantCount)
