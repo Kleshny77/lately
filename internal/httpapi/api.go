@@ -23,9 +23,9 @@ type sessions interface {
 }
 
 type api struct {
-	store          *nutrition.Store
-	sessions       sessions
-	nutrientSource nutrition.ExternalNutrientSource
+	store           *nutrition.Store
+	sessions        sessions
+	nutrientSources []nutrition.ExternalNutrientSource
 }
 
 var (
@@ -34,11 +34,11 @@ var (
 )
 
 func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
-	return NewHandlerWithNutrientSource(store, sessions, nil)
+	return NewHandlerWithNutrientSource(store, sessions)
 }
 
-func NewHandlerWithNutrientSource(store *nutrition.Store, sessions sessions, nutrientSource nutrition.ExternalNutrientSource) http.Handler {
-	api := api{store: store, sessions: sessions, nutrientSource: nutrientSource}
+func NewHandlerWithNutrientSource(store *nutrition.Store, sessions sessions, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
+	api := api{store: store, sessions: sessions, nutrientSources: nutrientSources}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/auth/challenges", api.challenge)
 	mux.HandleFunc("POST /v1/auth/sessions", api.login)
