@@ -1129,6 +1129,7 @@ paths:
           description: |
             Ключ уже использован для другой команды либо версия записи изменилась.
             Для долевой порции готового блюда сервер возвращает `prepared_portion_requires_fraction`.
+            Её доля меняется через `PATCH /v1/meals/{id}/prepared-portion`.
             При конфликте версий сверяйте изменение с `current` и отправляйте
             новую команду с её текущей версией и новым ключом.
           content:
@@ -1157,6 +1158,76 @@ paths:
                       protein_mg_per_100g: 12500
                       protein_mg: 3500
                       revision: 2
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/meals/{id}/prepared-portion:
+    parameters:
+      - $ref: '#/components/parameters/MealId'
+    patch:
+      operationId: correctPreparedPortion
+      summary: Исправить долю готового блюда
+      description: |
+        Исправляет тот же приём пищи и возвращает обновлённую версию. Для `whole`
+        новая доля отсчитывается от целой партии. Для `remaining` она отсчитывается
+        от остатка партии после возврата старой доли этой записи.
+        Сервер пересчитывает массу и белок, сохраняя дату и время записи.
+        Повтор принятого запроса с эквивалентной дробью возвращает первоначальный результат.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CorrectPreparedPortion'
+            example: {revision: 1, basis: remaining, fraction: {numerator: 1, denominator: 2}}
+      responses:
+        '200':
+          description: Исправленный приём пищи или сохранённый результат той же команды.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meal'
+              example:
+                id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+                name: Рис с овощами
+                date: '2026-11-24'
+                recorded_at: '2026-11-24T18:30:00Z'
+                grams: 180
+                protein_mg_per_100g: null
+                protein_mg: 5250
+                revision: 2
+                prepared_portion:
+                  batch_id: 1190cba9-3056-4e65-93fd-b3509e21656d
+                  fraction: {numerator: 3, denominator: 10}
+        '400':
+          description: Некорректный ключ, тело запроса, ревизия, база или доля.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: fraction}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/MealNotFound'
+        '409':
+          description: |
+            Ключ уже использован, версия записи изменилась, у приёма нет доли,
+            доступного количества недостаточно или точная дробь выходит за предел представления.
+            При конфликте версии ответ содержит `current` с актуальной записью.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/OperationKeyReusedError'
+                  - $ref: '#/components/schemas/RevisionConflictError'
+                  - type: object
+                    required: [code]
+                    additionalProperties: false
+                    properties:
+                      code: {type: string, enum: [meal_has_no_prepared_portion, insufficient_prepared_batch, prepared_fraction_limit]}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/meals/{id}/revisions:
@@ -1950,6 +2021,9 @@ components:
       $ref: '#/components/schemas/PreparedBatchFraction'
       properties:
         numerator: {minimum: 1}
+    PreparedPortionBasis:
+      type: string
+      enum: [whole, remaining]
     CreatePreparedPortion:
       type: object
       required: [date, basis, fraction]
@@ -1958,8 +2032,19 @@ components:
         date:
           $ref: '#/components/schemas/CalendarDate'
         basis:
-          type: string
-          enum: [whole, remaining]
+          $ref: '#/components/schemas/PreparedPortionBasis'
+        fraction:
+          $ref: '#/components/schemas/PositivePreparedBatchFraction'
+    CorrectPreparedPortion:
+      type: object
+      required: [revision, basis, fraction]
+      additionalProperties: false
+      properties:
+        revision:
+          $ref: '#/components/schemas/Revision'
+          maximum: 9007199254740990
+        basis:
+          $ref: '#/components/schemas/PreparedPortionBasis'
         fraction:
           $ref: '#/components/schemas/PositivePreparedBatchFraction'
     PreparedPortion:
