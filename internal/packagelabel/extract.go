@@ -46,12 +46,14 @@ var nutrientAliases = map[string]string{
 	"total carbohydrate": "carbohydrate", "total carbohydrates": "carbohydrate", "carbs": "carbohydrate",
 	"сахар": "sugar", "сахара": "sugar", "из них сахара": "sugar", "sugar": "sugar", "sugars": "sugar",
 	"total sugars": "sugar", "of which sugars": "sugar", "added sugars": "added_sugar", "добавленные сахара": "added_sugar",
+	"сахароза": "sucrose", "сахарозы": "sucrose",
 	"клетчатка": "fiber", "пищевые волокна": "fiber", "пищевые волокна (клетчатка)": "fiber",
 	"fiber": "fiber", "fibre": "fiber", "dietary fiber": "fiber", "dietary fibre": "fiber",
 	"энергетическая ценность": "energy", "калорийность": "energy", "энергия": "energy", "energy value": "energy",
 	"energy": "energy", "calories": "energy",
 	"натрий": "sodium", "sodium": "sodium", "соль": "salt", "salt": "salt",
 	"железо": "iron", "iron": "iron", "йод": "iodine", "иод": "iodine", "iodine": "iodine",
+	"содержание йода": "iodine", "содержание йода в соли": "iodine",
 	"кальций": "calcium", "calcium": "calcium", "магний": "magnesium", "magnesium": "magnesium",
 	"калий": "potassium", "potassium": "potassium", "фосфор": "phosphorus", "phosphorus": "phosphorus",
 	"цинк": "zinc", "zinc": "zinc", "селен": "selenium", "selenium": "selenium",
@@ -84,7 +86,7 @@ func compileNutrientLinePattern() *regexp.Regexp {
 	})
 	// Match from the start and prefer the specific label, such as "vitamin b12"
 	// or "total carbohydrate", over a shorter prefix.
-	return regexp.MustCompile(`^(?:[•●] *)?(?:(?:contains|содержит) )?(` + strings.Join(aliases, "|") + `)($|[ :;,=(–—-].*)`)
+	return regexp.MustCompile(`^(?:[•●] *)?(?:(?:contains|содержит) |в том числе(?: *: *| ))?(` + strings.Join(aliases, "|") + `)($|[ :;,=(–—-].*)`)
 }
 
 func normalized(line string) string {

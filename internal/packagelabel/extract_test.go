@@ -152,6 +152,9 @@ func TestExtractDoesNotInheritBasisAcrossUnresolvedHeadings(t *testing.T) {
 		heading, newHeading, protein, fiber, reason string
 	}{
 		{"На 100 г", "В одной порции", "Белки 4 г", "Клетчатка 2 г", reasonAmbiguous},
+		{"На 100 г", "В том числе на 1 порцию:", "Белки 4 г", "Клетчатка 2 г", reasonAmbiguous},
+		{"На 100 г", "В том числе: (на 1 порцию)", "Белки 4 г", "Клетчатка 2 г", reasonAmbiguous},
+		{"На 100 г", "В том числе — Пищевая ценность на 1 порцию", "Белки 4 г", "Клетчатка 2 г", reasonAmbiguous},
 		{"Nutrition per 100 g", "In 100 ml | 1 serving", "Protein 4 g", "Fibre 2 g", reasonAmbiguous},
 		{"Nutrition per 100 g", "Nutrition facts", "Protein 4 g", "Fibre 2 g", reasonMissing},
 		{"Nutrition per 100 g", "Nutrition Facts—per serving", "Protein 4 g", "Fibre 2 g", reasonAmbiguous},
@@ -165,6 +168,103 @@ func TestExtractDoesNotInheritBasisAcrossUnresolvedHeadings(t *testing.T) {
 				reviewClaim(1, 4, test.fiber, "fiber", test.reason),
 			})
 		})
+	}
+}
+
+func TestExtractIodizedSaltToleranceWithPrintedBasis(t *testing.T) {
+	const quote = "Содержание йода в соли (40±15) мкг/г."
+	const zeroMinimum = "Йод: ( 0,5 ± 0,5 ) мкг / 1 г"
+	got := Extract([]Panel{
+		{Text: "Йодированная соль"},
+		{Text: quote + "\r\n" + zeroMinimum},
+	})
+	assertClaims(t, got, []Claim{
+		rangeClaim(2, 1, quote, "iodine", "ug", 25_000, 55_000, "g", 1_000),
+		rangeClaim(2, 2, zeroMinimum, "iodine", "ug", 0, 1_000, "g", 1_000),
+	})
+}
+
+func TestExtractDoesNotGuessMalformedToleranceOrBasis(t *testing.T) {
+	for _, test := range []struct {
+		line, reason string
+	}{
+		{"Содержание йода в соли (5±10) мкг/г.", reasonAmount},
+		{"Содержание йода в соли (9223372036854775±1) мкг/г.", reasonAmount},
+		{"Содержание йода в соли (40±) мкг/г.", reasonAmount},
+		{"Содержание йода в соли (40±-15) мкг/г.", reasonAmount},
+		{"Содержание йода в соли (40 мкг±15 мг)/г.", reasonAmount},
+		{"Содержание йода в соли 40±15 мкг/г.", reasonAmount},
+		{"Содержание йода в соли (40±15) мкг/.", reasonAmount},
+		{"Содержание йода в соли (40±15) мкг/г/мл", reasonAmount},
+		{"Содержание йода в соли (40±15) мкг/г продукта", reasonAmount},
+		{"Содержание йода в соли (40±15) мкг", reasonMissing},
+	} {
+		t.Run(test.line, func(t *testing.T) {
+			assertClaims(t, Extract([]Panel{{Text: test.line}}), []Claim{reviewClaim(1, 1, test.line, "iodine", test.reason)})
+		})
+	}
+}
+
+func TestExtractSucroseAndEnergyFromCondensedMilk(t *testing.T) {
+	lines := []string{
+		"Пищевая ценность на 100 г продукта",
+		"Белки 8,0 г",
+		"Жиры 8,5 г",
+		"Углеводы 56,0 г",
+		"В том числе сахарозы 43,5 г",
+		"Энергетическая ценность 330 ккал",
+		"В том числе: сахара 5 г",
+		"В том числе неразмеченное вещество 1 г на порцию",
+		"Энергетическая ценность: 1380 кДж / 330 ккал",
+	}
+	assertClaims(t, Extract([]Panel{{Text: strings.Join(lines, "\n")}}), []Claim{
+		pointClaim(1, 2, lines[1], "protein", "g", 8_000, "g", 100_000),
+		pointClaim(1, 3, lines[2], "fat", "g", 8_500, "g", 100_000),
+		pointClaim(1, 4, lines[3], "carbohydrate", "g", 56_000, "g", 100_000),
+		pointClaim(1, 5, lines[4], "sucrose", "g", 43_500, "g", 100_000),
+		pointClaim(1, 6, lines[5], "energy", "kcal", 330_000, "g", 100_000),
+		pointClaim(1, 7, lines[6], "sugar", "g", 5_000, "g", 100_000),
+		pointClaim(1, 9, lines[8], "energy", "kj", 1_380_000, "g", 100_000),
+		pointClaim(1, 9, lines[8], "energy", "kcal", 330_000, "g", 100_000),
+	})
+}
+
+func TestExtractSubordinateServingHeadingLeavesEnergyAmbiguous(t *testing.T) {
+	const energy = "Энергетическая ценность 120 ккал"
+	assertClaims(t, Extract([]Panel{{Text: "На 100 г\nВ том числе на 1 порцию:\n" + energy}}),
+		[]Claim{reviewClaim(1, 3, energy, "energy", reasonAmbiguous)})
+}
+
+func TestExtractSubordinateHeadingWithValuesDoesNotCarryBasis(t *testing.T) {
+	const protein = "Белки 4 г"
+	for _, heading := range []string{
+		"В том числе значения на 1 порцию:",
+		"В том числе значения на 1 порцию",
+	} {
+		t.Run(heading, func(t *testing.T) {
+			assertClaims(t, Extract([]Panel{{Text: "На 100 г\n" + heading + "\n" + protein}}),
+				[]Claim{reviewClaim(1, 3, protein, "protein", reasonAmbiguous)})
+		})
+	}
+	assertClaims(t, Extract([]Panel{{Text: "На 100 г\nВ том числе неразмеченное вещество 1 г на порцию\n" + protein}}),
+		[]Claim{pointClaim(1, 3, protein, "protein", "g", 4000, "g", 100000)})
+}
+
+func TestExtractSubordinateRowDoesNotEstablishBasis(t *testing.T) {
+	lines := []string{
+		"В том числе сахарозы 43,5 г на 100 г",
+		"Энергетическая ценность 330 ккал",
+	}
+	assertClaims(t, Extract([]Panel{{Text: strings.Join(lines, "\n")}}), []Claim{
+		pointClaim(1, 1, lines[0], "sucrose", "g", 43_500, "g", 100_000),
+		reviewClaim(1, 2, lines[1], "energy", reasonMissing),
+	})
+}
+
+func rangeClaim(panel, line int, quote, nutrient, unit string, min, max int64, basisUnit string, basis int64) Claim {
+	return Claim{
+		PanelIndex: panel, LineNumber: line, Quote: quote, NutrientCode: nutrient, Status: statusExtracted,
+		Unit: unit, MinMilli: new(min), MaxMilli: new(max), BasisMilli: new(basis), BasisUnit: basisUnit,
 	}
 }
 
