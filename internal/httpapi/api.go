@@ -42,6 +42,7 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("GET /v1/meals/{id}", api.withSession(api.getMeal))
 	mux.HandleFunc("DELETE /v1/meals/{id}", api.withSession(api.deleteMeal))
 	mux.HandleFunc("PATCH /v1/meals/{id}/portion", api.withSession(api.correctPortion))
+	mux.HandleFunc("PATCH /v1/meals/{id}/prepared-portion", api.withSession(api.correctPreparedPortion))
 	mux.HandleFunc("GET /v1/meals/{id}/revisions", api.withSession(api.getHistory))
 	mux.HandleFunc("GET /v1/meals/{id}/stock-debit", api.withSession(api.getMealStockDebit))
 	mux.HandleFunc("PUT /v1/meals/{id}/stock-debit", api.withSession(api.completeMealStockDebit))
@@ -128,6 +129,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "prepared_fraction_limit"}
 	case errors.Is(err, nutrition.ErrPreparedPortionRequiresFraction):
 		return http.StatusConflict, apiError{Code: "prepared_portion_requires_fraction"}
+	case errors.Is(err, nutrition.ErrMealHasNoPreparedPortion):
+		return http.StatusConflict, apiError{Code: "meal_has_no_prepared_portion"}
 	case errors.Is(err, nutrition.ErrStockCountConflict):
 		return http.StatusConflict, apiError{Code: "stock_count_conflict"}
 	case errors.Is(err, nutrition.ErrStockUnitMismatch):
