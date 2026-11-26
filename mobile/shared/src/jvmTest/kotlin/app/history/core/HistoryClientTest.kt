@@ -27,6 +27,68 @@ import kotlin.test.assertTrue
 
 class HistoryClientTest {
     @Test
+    fun keepsHouseholdMeasureAndEvidenceAfterOpeningCacheAgain() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(original)))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val mealId = "41012899-1082-4af2-a513-729f564bfb8f"
+            val household = MealEntry(
+                id = mealId,
+                name = "Йогурт",
+                date = original.date,
+                recordedAt = "2026-11-24T12:00:00Z",
+                proteinMgPer100g = 10000,
+                proteinMg = null,
+                revision = 1,
+                householdPortion = HouseholdPortion(
+                    unit = "tablespoon",
+                    quantityMinMilli = 2000,
+                    quantityMaxMilli = 2000,
+                    sourceText = "Две ложки йогурта",
+                    massStatus = "estimated",
+                    evidence = HouseholdMeasureEvidence("personal_measure", "Моя ложка", AmountRange(12000, 16000)),
+                    massMilliGrams = AmountRange(24000, 32000),
+                    estimatedProteinMg = AmountRange(2400, 3200),
+                ),
+            )
+            val changes = """
+                {
+                    "cursor":"26","has_more":false,"changes":[{
+                        "cursor":"26","kind":"upsert","meal_id":"$mealId","meal":{
+                            "id":"$mealId","name":"Йогурт","date":"2026-11-24","recorded_at":"2026-11-24T12:00:00Z",
+                            "protein_mg_per_100g":10000,"protein_mg":null,"revision":1,
+                            "household_portion":{
+                                "unit":"tablespoon","quantity_min_milli":2000,"quantity_max_milli":2000,
+                                "source_text":"Две ложки йогурта","mass_status":"estimated",
+                                "evidence":{"kind":"personal_measure","description":"Моя ложка",
+                                            "mass_per_unit_milli_grams":{"min":12000,"max":16000}},
+                                "mass_milli_grams":{"min":24000,"max":32000},
+                                "estimated_protein_mg":{"min":2400,"max":3200}
+                            }
+                        }
+                    }]
+                }
+            """.trimIndent()
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/sync/changes", request.url.encodedPath)
+                assertEquals("25", request.url.parameters["after"])
+                respond(changes)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HistoryState(true, listOf(household, original), HistoryStatus.READY), client.refresh())
+            }
+            withHttp(MockEngine { error("Opening the cache should not use the network") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HistoryState(true, listOf(household, original), HistoryStatus.CACHED), client.cached())
+                assertEquals("26", cache.cursor(scope))
+            }
+        }
+    }
+
+    @Test
     fun keepsPreparedFractionWithoutGramsAfterSyncAndCacheReopen() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)

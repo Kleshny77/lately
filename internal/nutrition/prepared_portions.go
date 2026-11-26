@@ -115,7 +115,7 @@ func (s *Store) CreatePreparedPortion(ctx context.Context, account, operation, b
 		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
 			(account_id, name, event_date, grams, prepared_batch_id, prepared_fraction_numerator,
 			 prepared_fraction_denominator, prepared_protein_mg)
-			VALUES ($1, $2, $3::text::date, $4, $5, $6, $7, $8) RETURNING `+mealColumns,
+			VALUES ($1, $2, $3::text::date, $4, $5, $6, $7, $8) RETURNING `+newPreparedMealColumns,
 			account, batch.Name, input.Date, grams, batchID, absolute.Numerator, absolute.Denominator, protein))
 	})
 	if err != nil {
