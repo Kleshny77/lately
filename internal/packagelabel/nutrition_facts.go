@@ -9,6 +9,7 @@ var nutritionFactsServingHeading = regexp.MustCompile(`^(?:amount )?per serving(
 var servingsPerContainer = regexp.MustCompile(`^(?:about )?` + printedNumber + ` servings? per container$`)
 var dailyValueHeading = regexp.MustCompile(`^% *(?:daily value|dv)($|[ *:(/|].*)`)
 var nutritionFactsAmountToken = regexp.MustCompile(`(?:^|[ (,;:=])(` + printedNumber + `) *` + printedUnit + `(?:$|[ ),;*])`)
+var detachedDailyValue = regexp.MustCompile(`^[0-9]+ *%$`)
 var dailyValueSuffix = regexp.MustCompile(` +` + printedNumber + ` *%(?: *(?:dv|daily value))? *\*?$`)
 
 func isServingSize(text string) bool {

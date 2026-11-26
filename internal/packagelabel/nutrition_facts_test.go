@@ -188,3 +188,60 @@ func TestExtractNutritionFactsDoesNotInheritAcrossVisibleColumnBreaks(t *testing
 		})
 	}
 }
+
+func TestExtractNutritionFactsKeepsBasisThroughRecognizedOCRNoise(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		noise []string
+	}{
+		{"detached percentage", []string{"0%"}},
+		{"detached percentage with more than three digits", []string{"1000%"}},
+		{"damaged cholesterol row", []string{"Cholesteroi Umg"}},
+		{"retained OCR fragment", []string{"0%", "Cholesteroi Umg"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			lines := []string{"Nutrition Facts", "Amount per serving", "Calories 160", "Trans Fat 0g"}
+			want := []Claim{
+				pointClaim(1, 3, "Calories 160", "energy", "kcal", 160_000, "serving", 1_000),
+				pointClaim(1, 4, "Trans Fat 0g", "trans_fat", "g", 0, "serving", 1_000),
+			}
+			for _, noise := range test.noise {
+				lines = append(lines, noise)
+				if noise == "Cholesteroi Umg" {
+					want = append(want, reviewClaim(1, len(lines), noise, "cholesterol", reasonAmount))
+				}
+			}
+			line := len(lines) + 1
+			lines = append(lines, "Sodium 0mg 0%", "Dietary Fiber 2g 7%", "Protein 4g")
+			want = append(want,
+				pointClaim(1, line, "Sodium 0mg 0%", "sodium", "mg", 0, "serving", 1_000),
+				pointClaim(1, line+1, "Dietary Fiber 2g 7%", "fiber", "g", 2_000, "serving", 1_000),
+				pointClaim(1, line+2, "Protein 4g", "protein", "g", 4_000, "serving", 1_000),
+			)
+			assertClaims(t, Extract([]Panel{{Text: strings.Join(lines, "\n")}}), want)
+		})
+	}
+}
+
+func TestExtractNutritionFactsOCRNoiseCannotResolveMixedColumns(t *testing.T) {
+	const text = "Nutrition Facts\nAmount per serving\n% Daily Value per serving | % Daily Value per container\n" +
+		"0%\nCholesteroi Umg\nAmount per serving\nProtein 4g\nSodium 0mg 0%"
+	assertClaims(t, Extract([]Panel{{Text: text}}), []Claim{
+		reviewClaim(1, 5, "Cholesteroi Umg", "cholesterol", reasonAmount),
+		reviewClaim(1, 7, "Protein 4g", "protein", reasonAmbiguous),
+		reviewClaim(1, 8, "Sodium 0mg 0%", "sodium", reasonAmount),
+	})
+}
+
+func TestExtractNutritionFactsOCRNoiseCannotCrossTableBoundary(t *testing.T) {
+	for _, boundary := range []string{"Ingredients: almonds", "Cooking instructions", "0% 0%"} {
+		t.Run(boundary, func(t *testing.T) {
+			text := "Nutrition Facts\nAmount per serving\n" + boundary +
+				"\n0%\nCholesteroi Umg\nSodium 0mg 0%\nProtein 4g"
+			assertClaims(t, Extract([]Panel{{Text: text}}), []Claim{
+				reviewClaim(1, 6, "Sodium 0mg 0%", "sodium", reasonAmount),
+				reviewClaim(1, 7, "Protein 4g", "protein", reasonMissing),
+			})
+		})
+	}
+}
