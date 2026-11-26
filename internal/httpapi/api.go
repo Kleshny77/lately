@@ -57,6 +57,8 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 	mux.HandleFunc("POST "+stockCountsPath, api.withSession(api.createStockCount))
 	mux.HandleFunc("GET "+stockCountsPath, api.withSession(api.getLatestStockCount))
 	mux.HandleFunc("GET "+stockCountsPath+"/{id}", api.withSession(api.getStockCount))
+	mux.HandleFunc("POST "+preparedBatchesPath, api.withSession(api.createPreparedBatch))
+	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}", api.withSession(api.getPreparedBatch))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
@@ -117,6 +119,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusNotFound, apiError{Code: "stock_lot_not_found"}
 	case errors.Is(err, nutrition.ErrStockCountNotFound):
 		return http.StatusNotFound, apiError{Code: "stock_count_not_found"}
+	case errors.Is(err, nutrition.ErrPreparedBatchNotFound):
+		return http.StatusNotFound, apiError{Code: "prepared_batch_not_found"}
 	case errors.Is(err, nutrition.ErrStockCountConflict):
 		return http.StatusConflict, apiError{Code: "stock_count_conflict"}
 	case errors.Is(err, nutrition.ErrStockUnitMismatch):

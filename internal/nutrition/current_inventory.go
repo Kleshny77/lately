@@ -37,10 +37,20 @@ const inventoryLotsQuery = `WITH lots AS (
 	FROM inventory_lot_adjustments a JOIN lots l ON l.id = a.lot_id
 	WHERE a.account_id = $1 AND a.adjusted_at > $3::timestamptz
 	GROUP BY a.lot_id
+), preparations AS (
+	SELECT i.lot_id, sum(i.quantity_milli) AS quantity
+	FROM prepared_batch_ingredients i
+	JOIN prepared_batches b ON (b.account_id, b.id) = (i.account_id, i.batch_id)
+	JOIN lots l ON l.id = i.lot_id
+	WHERE i.account_id = $1 AND b.prepared_at > $3::timestamptz
+	GROUP BY i.lot_id
 )
 SELECT l.name, l.purchased_at, l.received_at, l.remaining_quantity_milli,
-	COALESCE(d.quantity, 0)::text, COALESCE(a.quantity, 0)::text
-FROM lots l LEFT JOIN meal_debits d ON d.lot_id = l.id LEFT JOIN adjustments a ON a.lot_id = l.id`
+	COALESCE(d.quantity, 0)::text, (COALESCE(a.quantity, 0) + COALESCE(p.quantity, 0))::text
+FROM lots l
+LEFT JOIN meal_debits d ON d.lot_id = l.id
+LEFT JOIN adjustments a ON a.lot_id = l.id
+LEFT JOIN preparations p ON p.lot_id = l.id`
 
 func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit string) (CurrentInventory, error) {
 	name, key, err := stockCountName(rawName)
@@ -74,10 +84,10 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 
 		hasLot, adjusted := false, false
 		for rows.Next() {
-			var lotName, mealSum, adjustmentSum string
+			var lotName, mealSum, exactSum string
 			var purchasedAt, receivedAt time.Time
 			var remaining int64
-			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &mealSum, &adjustmentSum); err != nil {
+			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &mealSum, &exactSum); err != nil {
 				return err
 			}
 			if stockCountNameKey(lotName) != key {
@@ -93,22 +103,22 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 				upper.Add(&upper, big.NewInt(remaining))
 				adjusted = true
 			default:
-				var mealDebits, adjustments big.Int
+				var mealDebits, exactDebits big.Int
 				if _, ok := mealDebits.SetString(mealSum, 10); !ok {
 					return errors.New("invalid meal debit total")
 				}
-				if _, ok := adjustments.SetString(adjustmentSum, 10); !ok {
-					return errors.New("invalid stock adjustment total")
+				if _, ok := exactDebits.SetString(exactSum, 10); !ok {
+					return errors.New("invalid exact stock debit total")
 				}
 				lower.Sub(&lower, &mealDebits)
-				lower.Sub(&lower, &adjustments)
+				lower.Sub(&lower, &exactDebits)
 				if receivedAt.After(*countedAt) {
 					// A late confirmation can have been counted manually or have arrived afterwards.
 					upper.Add(&upper, big.NewInt(remaining))
 					adjusted = true
 				} else {
-					upper.Sub(&upper, &adjustments)
-					adjusted = adjusted || mealDebits.Sign() != 0 || adjustments.Sign() != 0
+					upper.Sub(&upper, &exactDebits)
+					adjusted = adjusted || mealDebits.Sign() != 0 || exactDebits.Sign() != 0
 				}
 			}
 		}
