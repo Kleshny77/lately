@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lately/internal/accounts"
+	"lately/internal/fooddatacentral"
 	"lately/internal/httpapi"
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
@@ -30,6 +31,7 @@ const (
 	mcpOAuthClientSetting         = "DAILY_MCP_OAUTH_CLIENT_ID"
 	mcpOAuthSubjectSetting        = "DAILY_MCP_OAUTH_SUBJECT"
 	openFoodFactsUserAgentSetting = "DAILY_OPEN_FOOD_FACTS_USER_AGENT"
+	foodDataCentralAPIKeySetting  = "DAILY_FOOD_DATA_CENTRAL_API_KEY"
 )
 
 func main() {
@@ -51,13 +53,20 @@ func run() error {
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("DAILY_HTTP_ADDR must be a loopback address with a port")
 	}
-	var externalNutrients nutrition.ExternalNutrientSource
+	var externalNutrients []nutrition.ExternalNutrientSource
 	if userAgent := os.Getenv(openFoodFactsUserAgentSetting); userAgent != "" {
 		client, err := openfoodfacts.New(userAgent)
 		if err != nil {
 			return fmt.Errorf("invalid %s: %w", openFoodFactsUserAgentSetting, err)
 		}
-		externalNutrients = client
+		externalNutrients = append(externalNutrients, client)
+	}
+	if apiKey := os.Getenv(foodDataCentralAPIKeySetting); apiKey != "" {
+		client, err := fooddatacentral.New(apiKey)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %w", foodDataCentralAPIKeySetting, err)
+		}
+		externalNutrients = append(externalNutrients, client)
 	}
 	authMode := os.Getenv("DAILY_AUTH_MODE")
 	mcpReadHash, err := localMCPTokenHash(authMode, mcpReadHashSetting, os.Getenv(mcpReadHashSetting))
@@ -94,9 +103,9 @@ func run() error {
 	defer pool.Close()
 	store := nutrition.NewStore(pool)
 	processNutrientSearch := store.ProcessNextNutrientSearch
-	if externalNutrients != nil {
+	if len(externalNutrients) > 0 {
 		processNutrientSearch = func(ctx context.Context) (bool, error) {
-			return store.ProcessNextExternalNutrientSearch(ctx, externalNutrients)
+			return store.ProcessNextExternalNutrientSearch(ctx, externalNutrients...)
 		}
 	}
 	if err := store.Migrate(ctx); err != nil {
@@ -109,7 +118,7 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	sessions := accounts.NewService(pool, verifier, devAccount)
-	mux.Handle("/", httpapi.NewHandlerWithNutrientSource(store, sessions, externalNutrients))
+	mux.Handle("/", httpapi.NewHandlerWithNutrientSource(store, sessions, externalNutrients...))
 	if mcpReadHash != nil || mcpWriteHash != nil {
 		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, mcpReadHash, mcpWriteHash))
 	}
