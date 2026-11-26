@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -13,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"lately/internal/nutrition"
 )
@@ -38,6 +39,7 @@ type Client struct {
 	origin string
 	apiKey string
 	budget requestBudget
+	reads  singleflight.Group
 	now    func() time.Time
 }
 
@@ -142,42 +144,9 @@ func equivalentGTINQuery(canonical string) string {
 }
 
 func (c *Client) get(ctx context.Context, path string, query url.Values, target any) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if err := c.cooldownError(); err != nil {
-		return false, err
-	}
-	query.Set("api_key", c.apiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+path+"?"+query.Encode(), nil)
-	if err != nil {
-		return false, errors.New("could not construct USDA FoodData Central request")
-	}
-	req.Header.Set("Accept", "application/json")
-	response, err := c.http.Do(req)
-	if err != nil {
-		return false, &nutrition.TemporaryNutrientSourceError{Err: errors.New("USDA FoodData Central request failed")}
-	}
-	defer response.Body.Close()
-	switch response.StatusCode {
-	case http.StatusNotFound:
-		return false, nil
-	case http.StatusOK:
-	default:
-		now := c.now()
-		err := responseError(response.StatusCode, response.Header.Get("Retry-After"), now)
-		var temporary *nutrition.TemporaryNutrientSourceError
-		if response.StatusCode == http.StatusTooManyRequests && errors.As(err, &temporary) {
-			temporary.RetryAfter = c.budget.pause(now, temporary.RetryAfter)
-		}
-		return false, err
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseSize+1))
-	if len(body) > maxResponseSize {
-		return false, errors.New("USDA FoodData Central response exceeds size limit")
-	}
-	if err != nil {
-		return false, &nutrition.TemporaryNutrientSourceError{Err: errors.New("USDA FoodData Central response read failed")}
+	body, found, err := c.read(ctx, path, query)
+	if err != nil || !found {
+		return found, err
 	}
 	if json.Unmarshal(body, target) != nil {
 		return false, errors.New("invalid USDA FoodData Central response")
