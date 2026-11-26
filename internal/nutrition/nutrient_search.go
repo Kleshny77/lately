@@ -3,11 +3,10 @@ package nutrition
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 var (
@@ -16,21 +15,22 @@ var (
 )
 
 type NutrientSearch struct {
-	ID                   string                  `json:"id"`
-	ProductID            string                  `json:"product_id"`
-	Status               string                  `json:"status"`
-	Priority             bool                    `json:"priority"`
-	QueuedAt             time.Time               `json:"queued_at"`
-	UpdatedAt            time.Time               `json:"updated_at"`
-	CompositionVersionID *string                 `json:"composition_version_id,omitempty"`
-	PackageReadingID     *string                 `json:"package_reading_id,omitempty"`
-	ExternalResult       *ExternalNutrientResult `json:"external_result,omitempty"`
-	NextAttemptAt        *time.Time              `json:"next_attempt_at,omitempty"`
-	MissingNutrientCodes []string                `json:"missing_nutrient_codes,omitempty"`
+	ID                   string                   `json:"id"`
+	ProductID            string                   `json:"product_id"`
+	Status               string                   `json:"status"`
+	Priority             bool                     `json:"priority"`
+	QueuedAt             time.Time                `json:"queued_at"`
+	UpdatedAt            time.Time                `json:"updated_at"`
+	CompositionVersionID *string                  `json:"composition_version_id,omitempty"`
+	PackageReadingID     *string                  `json:"package_reading_id,omitempty"`
+	ExternalResult       *ExternalNutrientResult  `json:"external_result,omitempty"`
+	ExternalResults      []ExternalNutrientResult `json:"external_results,omitempty"`
+	NextAttemptAt        *time.Time               `json:"next_attempt_at,omitempty"`
+	MissingNutrientCodes []string                 `json:"missing_nutrient_codes,omitempty"`
 }
 
 const nutrientSearchColumns = `id::text, product_id::text, status, priority, queued_at, updated_at,
-	composition_version_id::text, package_reading_id::text, external_result, next_attempt_at, missing_nutrient_codes`
+	composition_version_id::text, package_reading_id::text, external_result, external_results, next_attempt_at, missing_nutrient_codes`
 
 const nutrientSearchQuery = `SELECT ` + nutrientSearchColumns + ` FROM product_nutrient_searches
 	WHERE account_id=$1 AND product_id=$2`
@@ -38,7 +38,7 @@ const nutrientSearchQuery = `SELECT ` + nutrientSearchColumns + ` FROM product_n
 func readNutrientSearch(row pgx.Row) (NutrientSearch, error) {
 	var search NutrientSearch
 	err := row.Scan(&search.ID, &search.ProductID, &search.Status, &search.Priority, &search.QueuedAt, &search.UpdatedAt,
-		&search.CompositionVersionID, &search.PackageReadingID, &search.ExternalResult, &search.NextAttemptAt, &search.MissingNutrientCodes)
+		&search.CompositionVersionID, &search.PackageReadingID, &search.ExternalResult, &search.ExternalResults, &search.NextAttemptAt, &search.MissingNutrientCodes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return NutrientSearch{}, ErrNutrientSearchNotFound
 	}
@@ -69,18 +69,15 @@ func lockNutrientSearchProduct(ctx context.Context, tx pgx.Tx, account, productI
 }
 
 func (s *Store) PrioritizeNutrientSearch(ctx context.Context, account, productID string) (NutrientSearch, error) {
-	return s.PrioritizeNutrientSearchWithSource(ctx, account, productID, nil)
+	return s.PrioritizeNutrientSearchWithSource(ctx, account, productID)
 }
 
-func (s *Store) PrioritizeNutrientSearchWithSource(ctx context.Context, account, productID string, source ExternalNutrientSource) (NutrientSearch, error) {
+func (s *Store) PrioritizeNutrientSearchWithSource(ctx context.Context, account, productID string, sources ...ExternalNutrientSource) (NutrientSearch, error) {
 	productID, valid := canonicalUUID(productID)
 	if !valid {
 		return NutrientSearch{}, ErrProductNotFound
 	}
-	var supported []string
-	if source != nil {
-		supported = source.SupportedNutrients()
-	}
+	configured := configuredNutrientSources(sources)
 	var search NutrientSearch
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		product, err := lockNutrientSearchProduct(ctx, tx, account, productID)
@@ -91,7 +88,7 @@ func (s *Store) PrioritizeNutrientSearchWithSource(ctx context.Context, account,
 			return ErrNutrientSearchNeedsIdentity
 		}
 
-		search, err = prioritizeNutrientSearch(ctx, tx, account, product, supported)
+		search, err = prioritizeNutrientSearch(ctx, tx, account, product, configured)
 		return err
 	})
 	if err != nil {
@@ -100,7 +97,7 @@ func (s *Store) PrioritizeNutrientSearchWithSource(ctx context.Context, account,
 	return search, nil
 }
 
-func prioritizeNutrientSearch(ctx context.Context, tx pgx.Tx, account string, product Product, supported []string) (NutrientSearch, error) {
+func prioritizeNutrientSearch(ctx context.Context, tx pgx.Tx, account string, product Product, configured []configuredNutrientSource) (NutrientSearch, error) {
 	current, err := readNutrientSearch(tx.QueryRow(ctx, nutrientSearchQuery+` FOR UPDATE`, account, product.ID))
 	if errors.Is(err, ErrNutrientSearchNotFound) {
 		return readNutrientSearch(tx.QueryRow(ctx, `INSERT INTO product_nutrient_searches (account_id, product_id, priority)
@@ -119,21 +116,49 @@ func prioritizeNutrientSearch(ctx context.Context, tx pgx.Tx, account string, pr
 			WHERE account_id=$1 AND product_id=$2 RETURNING `+nutrientSearchColumns, account, product.ID))
 	}
 
-	retry := current.Status == "no_local_evidence" || (current.ExternalResult != nil && current.ExternalResult.Status == "unavailable")
-	if !retry && len(supported) != 0 && current.ExternalResult == nil && externalNutrientIdentity(product.Identity) {
+	attempts, err := readNutrientSourceAttempts(ctx, tx, current.ID)
+	if err != nil {
+		return NutrientSearch{}, err
+	}
+	var resetSources []string
+	expanding := false
+	if len(configured) > 0 && externalNutrientIdentity(product.Identity) {
 		local, err := readLocalNutrientEvidence(ctx, tx, nutrientSearchJob{account: account, productID: product.ID})
 		if err != nil {
 			return NutrientSearch{}, err
 		}
-		retry = len(missingNutrientCodes(supported, local.coveredCodes, nil)) > 0
+		_, covered := projectNutrientSourceAttempts(local, configured, attempts)
+		for _, source := range configured {
+			if len(missingNutrientCodes(source.supported, covered)) == 0 {
+				continue
+			}
+			attempt, tried := attempts[source.name]
+			if !tried {
+				expanding = true
+			} else if attempt.result.Status == "unavailable" {
+				resetSources = append(resetSources, source.name)
+			}
+		}
 	}
-	if !retry {
+
+	resetAll := current.Status == "no_local_evidence" && !expanding
+	// The original local/manual endpoint may explicitly reset an unavailable OFF result.
+	if len(configured) == 0 && current.ExternalResult != nil && current.ExternalResult.Status == "unavailable" {
+		resetSources = append(resetSources, openFoodFactsSource)
+	}
+	if !resetAll && !expanding && len(resetSources) == 0 {
 		return current, nil
 	}
+	if !expanding && (resetAll || len(resetSources) != 0) {
+		if _, err := tx.Exec(ctx, `DELETE FROM product_nutrient_search_source_attempts
+			WHERE search_id=$1 AND ($2::boolean OR source=ANY($3))`, current.ID, resetAll, resetSources); err != nil {
+			return NutrientSearch{}, err
+		}
+	}
 	return readNutrientSearch(tx.QueryRow(ctx, `UPDATE product_nutrient_searches
-		SET status='queued', priority=true, external_result=NULL, composition_version_id=NULL, package_reading_id=NULL,
-			queued_at=statement_timestamp(), updated_at=GREATEST(updated_at, statement_timestamp()),
-			automatic_retry_count=0, missing_nutrient_codes=NULL
+		SET status='queued', priority=true, external_result=NULL, external_results=NULL,
+			composition_version_id=NULL, package_reading_id=NULL, next_attempt_at=NULL,
+			queued_at=statement_timestamp(), updated_at=GREATEST(updated_at, statement_timestamp()), missing_nutrient_codes=NULL
 		WHERE account_id=$1 AND product_id=$2 RETURNING `+nutrientSearchColumns, account, product.ID))
 }
 
@@ -161,13 +186,16 @@ func requeueNutrientSearch(ctx context.Context, tx pgx.Tx, account, productID st
 	if _, err := lockNutrientSearchProduct(ctx, tx, account, productID); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE product_nutrient_searches SET
+	_, err := tx.Exec(ctx, `WITH requeued AS (
+		UPDATE product_nutrient_searches SET
 		priority=CASE WHEN status='queued' THEN priority ELSE false END,
 		queued_at=CASE WHEN status='queued' THEN queued_at ELSE statement_timestamp() END,
 		updated_at=CASE WHEN status='queued' THEN updated_at ELSE GREATEST(updated_at, statement_timestamp()) END,
-		status='queued', composition_version_id=NULL, package_reading_id=NULL, external_result=NULL,
-		claim_token=NULL, claim_until=NULL, automatic_retry_count=0, next_attempt_at=NULL, missing_nutrient_codes=NULL
-		WHERE account_id=$1 AND product_id=$2`, account, productID)
+		status='queued', composition_version_id=NULL, package_reading_id=NULL, external_result=NULL, external_results=NULL,
+		claim_token=NULL, claim_until=NULL, next_attempt_at=NULL, missing_nutrient_codes=NULL
+		WHERE account_id=$1 AND product_id=$2 RETURNING id
+	)
+	DELETE FROM product_nutrient_search_source_attempts WHERE search_id IN (SELECT id FROM requeued)`, account, productID)
 	return err
 }
 
@@ -198,16 +226,19 @@ type localNutrientEvidence struct {
 
 type nutrientSearchJob struct {
 	id, account, productID string
-	automaticRetryCount    int
 }
 
-func nextNutrientSearch(ctx context.Context, tx pgx.Tx, includeRetries bool) (nutrientSearchJob, error) {
+func nextNutrientSearch(ctx context.Context, tx pgx.Tx, configuredSources []string) (nutrientSearchJob, error) {
 	var job nutrientSearchJob
-	err := tx.QueryRow(ctx, `SELECT id::text, account_id, product_id::text, automatic_retry_count FROM product_nutrient_searches
-		WHERE (status='queued' OR ($1::boolean AND next_attempt_at <= statement_timestamp()))
-			AND (claim_until IS NULL OR claim_until <= statement_timestamp())
-		ORDER BY priority DESC, queued_at, id LIMIT 1 FOR UPDATE SKIP LOCKED`, includeRetries).
-		Scan(&job.id, &job.account, &job.productID, &job.automaticRetryCount)
+	err := tx.QueryRow(ctx, `SELECT j.id::text, j.account_id, j.product_id::text FROM product_nutrient_searches j
+		WHERE (j.status='queued' OR (cardinality($1::text[]) > 0 AND j.next_attempt_at <= statement_timestamp()
+			AND (j.claim_token IS NOT NULL OR EXISTS (
+				SELECT 1 FROM product_nutrient_search_source_attempts a WHERE a.search_id=j.id
+					AND a.source=ANY($1) AND a.next_attempt_at <= statement_timestamp()
+			))))
+			AND (j.claim_until IS NULL OR j.claim_until <= statement_timestamp())
+		ORDER BY j.priority DESC, j.queued_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`, configuredSources).
+		Scan(&job.id, &job.account, &job.productID)
 	return job, err
 }
 
@@ -219,44 +250,35 @@ func readLocalNutrientEvidence(ctx context.Context, tx pgx.Tx, job nutrientSearc
 }
 
 type nutrientSearchOutcome struct {
-	external     *ExternalNutrientResult
-	claimToken   *string
-	missingCodes []string
-	retryDelay   time.Duration
+	external        *ExternalNutrientResult
+	externalResults []ExternalNutrientResult
+	claimToken      *string
+	missingCodes    []string
+	nextAttemptAt   *time.Time
 }
 
-func finishNutrientSearch(ctx context.Context, db interface {
-	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-}, job nutrientSearchJob, local localNutrientEvidence, outcome nutrientSearchOutcome) error {
+func finishNutrientSearch(ctx context.Context, tx pgx.Tx, job nutrientSearchJob, local localNutrientEvidence, outcome nutrientSearchOutcome) (bool, error) {
 	status := "no_local_evidence"
 	if local.compositionVersionID != nil || local.packageReadingID != nil ||
-		(outcome.external != nil && outcome.external.Status == "found" && len(outcome.external.Nutrients) > 0) {
+		(outcome.external != nil && len(outcome.external.Nutrients) > 0) ||
+		slices.ContainsFunc(outcome.externalResults, func(result ExternalNutrientResult) bool { return len(result.Nutrients) > 0 }) {
 		status = "found"
 	}
-	var delay pgtype.Interval
-	if outcome.retryDelay > 0 {
-		microseconds := outcome.retryDelay.Microseconds()
-		if outcome.retryDelay%time.Microsecond != 0 {
-			microseconds++
-		}
-		delay = pgtype.Interval{Microseconds: microseconds, Valid: true}
-	}
-	_, err := db.Exec(ctx, `UPDATE product_nutrient_searches SET
-		status=$4, priority=priority AND $10::interval IS NOT NULL, composition_version_id=$5, package_reading_id=$6,
-		external_result=$7, claim_token=NULL, claim_until=NULL, updated_at=GREATEST(updated_at, statement_timestamp()),
-		missing_nutrient_codes=$9, next_attempt_at=statement_timestamp()+$10::interval,
-		automatic_retry_count=automatic_retry_count+CASE WHEN $10::interval IS NULL THEN 0 ELSE 1 END
+	tag, err := tx.Exec(ctx, `UPDATE product_nutrient_searches SET
+		status=$4, priority=priority AND $11::timestamptz IS NOT NULL, composition_version_id=$5, package_reading_id=$6,
+		external_result=$7, external_results=$8, claim_token=NULL, claim_until=NULL,
+		updated_at=GREATEST(updated_at, statement_timestamp()), missing_nutrient_codes=$10, next_attempt_at=$11
 		WHERE account_id=$1 AND product_id=$2 AND id=$3 AND (status='queued' OR next_attempt_at IS NOT NULL)
-		  AND ($8::uuid IS NULL OR (claim_token=$8 AND claim_until > statement_timestamp()))`,
+		  AND ($9::uuid IS NULL OR (claim_token=$9 AND claim_until > statement_timestamp()))`,
 		job.account, job.productID, job.id, status, local.compositionVersionID, local.packageReadingID,
-		outcome.external, outcome.claimToken, outcome.missingCodes, delay)
-	return err
+		outcome.external, outcome.externalResults, outcome.claimToken, outcome.missingCodes, outcome.nextAttemptAt)
+	return tag.RowsAffected() > 0, err
 }
 
 func (s *Store) ProcessNextNutrientSearch(ctx context.Context) (bool, error) {
 	processed := false
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		job, err := nextNutrientSearch(ctx, tx, false)
+		job, err := nextNutrientSearch(ctx, tx, nil)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -268,8 +290,12 @@ func (s *Store) ProcessNextNutrientSearch(ctx context.Context) (bool, error) {
 		if err != nil {
 			return err
 		}
-		err = finishNutrientSearch(ctx, tx, job, local, nutrientSearchOutcome{})
-		processed = err == nil
+		attempts, err := readNutrientSourceAttempts(ctx, tx, job.id)
+		if err != nil {
+			return err
+		}
+		outcome, _ := nutrientSourceOutcome(local, nil, attempts)
+		processed, err = finishNutrientSearch(ctx, tx, job, local, outcome)
 		return err
 	})
 	return processed && err == nil, err
