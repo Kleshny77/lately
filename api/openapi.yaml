@@ -339,9 +339,10 @@ paths:
       operationId: prioritizeNutrientSearch
       summary: Запустить или ускорить поиск нутриентов
       description: |
-        Отправьте пустой запрос. Пустой локальный результат можно проверить повторно.
-        У ожидающей задачи повышается приоритет. Если источники уже найдены,
-        сервер возвращает сохранённый результат. Повтор использует тот же ID задачи.
+        Отправьте пустой запрос. Можно повторить проверку с пустым результатом
+        или если внешний источник был временно недоступен. После включения внешнего
+        каталога команда проверяет подходящий товар с неполным локальным результатом.
+        У ожидающей задачи повышается приоритет. Повтор использует тот же ID задачи.
       responses:
         '200':
           $ref: '#/components/responses/NutrientSearchResult'
@@ -2000,7 +2001,7 @@ components:
         status:
           type: string
           enum: [queued, found, no_local_evidence]
-          description: При no_local_evidence проверка завершилась и в сохранённых источниках нет чисел.
+          description: При no_local_evidence проверка завершилась без численного результата. Финал внешней проверки доступен в external_result, если она проводилась.
         priority:
           type: boolean
           description: Задачи с повышенным приоритетом обрабатываются первыми.
@@ -2014,6 +2015,8 @@ components:
           type: string
           format: uuid
           description: Кандидаты с этикетки, доступные по /v1/products/{id}/package-readings/{reading_id}.
+        external_result:
+          $ref: '#/components/schemas/ExternalNutrientResult'
       if:
         properties:
           status: {const: found}
@@ -2021,11 +2024,60 @@ components:
         anyOf:
           - required: [composition_version_id]
           - required: [package_reading_id]
+          - required: [external_result]
+            properties:
+              external_result:
+                properties:
+                  status: {const: found}
       else:
         not:
           anyOf:
             - required: [composition_version_id]
             - required: [package_reading_id]
+            - required: [external_result]
+              properties:
+                external_result:
+                  properties:
+                    status: {const: found}
+    ExternalNutrientResult:
+      type: object
+      additionalProperties: false
+      required: [source, status]
+      properties:
+        source:
+          type: string
+          const: open_food_facts
+          description: Данные Open Food Facts, ODbL 1.0.
+        status:
+          type: string
+          enum: [found, not_found, identity_mismatch, no_supported_values, no_additional_values, unavailable]
+        source_url:
+          type: string
+          format: uri
+          description: Страница товара в каталоге, если доступна.
+        nutrients:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ExternalNutrientCandidate'
+      if:
+        properties:
+          status: {const: found}
+      then:
+        required: [source_url, nutrients]
+      else:
+        not: {required: [nutrients]}
+    ExternalNutrientCandidate:
+      type: object
+      additionalProperties: false
+      required: [nutrient_code, unit, amount_milli, basis_unit, basis_milli]
+      description: Кандидат из внешнего каталога в тысячных долях указанной единицы на 100 г.
+      properties:
+        nutrient_code: {type: string, pattern: '^[a-z][a-z0-9_]{0,63}$'}
+        unit: {type: string, enum: [g, mg, ug, kcal, kj]}
+        amount_milli: {type: integer, format: int64, minimum: 0}
+        basis_unit: {type: string, const: g}
+        basis_milli: {type: integer, const: 100000}
     ProductComposition:
       type: object
       required: [id, product_id, source_url, recorded_at, nutrients]

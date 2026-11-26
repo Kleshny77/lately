@@ -32,7 +32,7 @@ func (a api) prioritizeNutrientSearch(w http.ResponseWriter, r *http.Request, ac
 	if !readEmptyBody(w, r) {
 		return
 	}
-	job, err := a.store.PrioritizeNutrientSearch(r.Context(), account, productID)
+	job, err := a.store.PrioritizeNutrientSearchWithSource(r.Context(), account, productID, a.nutrientSource)
 	if err != nil {
 		writeError(w, err)
 		return
