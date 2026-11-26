@@ -13,12 +13,22 @@ var (
 	ErrInsufficientPreparedBatch       = errors.New("prepared batch has insufficient quantity")
 	ErrPreparedFractionLimit           = errors.New("prepared fraction exceeds the exact representation limit")
 	ErrPreparedPortionRequiresFraction = errors.New("prepared portion requires a fraction correction")
+	ErrMealHasNoPreparedPortion        = errors.New("meal has no prepared portion")
 )
 
-const maxPreparedFractionPart = 9_007_199_254_740_991
+const (
+	maxPreparedFractionPart    = 9_007_199_254_740_991
+	maxPreparedPortionRevision = maxPreparedFractionPart - 1
+)
 
 type CreatePreparedPortion struct {
 	Date     string                `json:"date"`
+	Basis    string                `json:"basis"`
+	Fraction PreparedBatchFraction `json:"fraction"`
+}
+
+type CorrectPreparedPortion struct {
+	Revision int64                 `json:"revision"`
 	Basis    string                `json:"basis"`
 	Fraction PreparedBatchFraction `json:"fraction"`
 }
@@ -40,28 +50,43 @@ func checkedPreparedFraction(value *big.Rat) (PreparedBatchFraction, error) {
 	return PreparedBatchFraction{Numerator: num.Int64(), Denominator: denom.Int64()}, nil
 }
 
-func normalizePreparedPortion(input CreatePreparedPortion) (CreatePreparedPortion, error) {
-	date, err := time.Parse(time.DateOnly, input.Date)
-	fraction := input.Fraction
+func normalizePreparedFraction(basis string, fraction PreparedBatchFraction) (PreparedBatchFraction, error) {
 	switch {
-	case err != nil || date.Year() < 1 || date.Format(time.DateOnly) != input.Date:
-		return CreatePreparedPortion{}, InvalidStockInput{Field: "date"}
-	case input.Basis != "whole" && input.Basis != "remaining":
-		return CreatePreparedPortion{}, InvalidStockInput{Field: "basis"}
+	case basis != "whole" && basis != "remaining":
+		return PreparedBatchFraction{}, InvalidStockInput{Field: "basis"}
 	case fraction.Numerator < 1 || fraction.Numerator > fraction.Denominator || fraction.Denominator > maxPreparedFractionPart:
-		return CreatePreparedPortion{}, InvalidStockInput{Field: "fraction"}
+		return PreparedBatchFraction{}, InvalidStockInput{Field: "fraction"}
 	}
 	// Reducing valid positive input cannot increase the denominator.
-	input.Fraction, err = checkedPreparedFraction(fraction.rational())
-	return input, err
+	return checkedPreparedFraction(fraction.rational())
+}
+
+func allocatePreparedFraction(available *big.Rat, basis string, requested PreparedBatchFraction) (consumed, remaining PreparedBatchFraction, err error) {
+	eaten := requested.rational()
+	if basis == "remaining" {
+		eaten.Mul(eaten, available)
+	}
+	if eaten.Sign() == 0 || eaten.Cmp(available) > 0 {
+		return PreparedBatchFraction{}, PreparedBatchFraction{}, ErrInsufficientPreparedBatch
+	}
+	consumed, err = checkedPreparedFraction(eaten)
+	if err != nil {
+		return PreparedBatchFraction{}, PreparedBatchFraction{}, err
+	}
+	remaining, err = checkedPreparedFraction(new(big.Rat).Sub(available, eaten))
+	return consumed, remaining, err
 }
 
 func (s *Store) CreatePreparedPortion(ctx context.Context, account, operation, batchID string, input CreatePreparedPortion) (Meal, error) {
-	input, err := normalizePreparedPortion(input)
+	date, err := time.Parse(time.DateOnly, input.Date)
+	if err != nil || date.Year() < 1 || date.Format(time.DateOnly) != input.Date {
+		return Meal{}, InvalidStockInput{Field: "date"}
+	}
+	input.Fraction, err = normalizePreparedFraction(input.Basis, input.Fraction)
 	if err != nil {
 		return Meal{}, err
 	}
-	batchID, valid := canonicalPreparedBatchUUID(batchID)
+	batchID, valid := canonicalUUID(batchID)
 	if !valid {
 		return Meal{}, ErrPreparedBatchNotFound
 	}
@@ -70,30 +95,18 @@ func (s *Store) CreatePreparedPortion(ctx context.Context, account, operation, b
 		if err != nil {
 			return Meal{}, err
 		}
-		remainder := batch.RemainingFraction.rational()
-		eaten := input.Fraction.rational()
-		if input.Basis == "remaining" {
-			eaten.Mul(eaten, remainder)
-		}
-		if eaten.Sign() == 0 || eaten.Cmp(remainder) > 0 {
-			return Meal{}, ErrInsufficientPreparedBatch
-		}
-		absolute, err := checkedPreparedFraction(eaten)
+		absolute, stored, err := allocatePreparedFraction(batch.RemainingFraction.rational(), input.Basis, input.Fraction)
 		if err != nil {
 			return Meal{}, err
 		}
-		remainder.Sub(remainder, eaten)
-		stored, err := checkedPreparedFraction(remainder)
-		if err != nil {
-			return Meal{}, err
-		}
-		if err := checkPreparedPortionDenominators(ctx, tx, account, batchID, absolute.Denominator); err != nil {
+		if err := checkPreparedPortionDenominators(ctx, tx, account, batchID, nil, absolute.Denominator); err != nil {
 			return Meal{}, err
 		}
 		if err := updatePreparedRemainder(ctx, tx, account, batchID, stored); err != nil {
 			return Meal{}, err
 		}
 
+		eaten := absolute.rational()
 		grams := preparedPortionGrams(batch.YieldGrams, eaten)
 		protein, err := preparedPortionProtein(ctx, tx, account, batchID, eaten)
 		if err != nil {
@@ -111,9 +124,71 @@ func (s *Store) CreatePreparedPortion(ctx context.Context, account, operation, b
 	return meal, nil
 }
 
-func checkPreparedPortionDenominators(ctx context.Context, tx pgx.Tx, account, batchID string, newDenominator int64) error {
+func (s *Store) CorrectPreparedPortion(ctx context.Context, account, operation, mealID string, input CorrectPreparedPortion) (Meal, error) {
+	if input.Revision < 1 || input.Revision > maxPreparedPortionRevision {
+		return Meal{}, InvalidStockInput{Field: "revision"}
+	}
+	fraction, err := normalizePreparedFraction(input.Basis, input.Fraction)
+	if err != nil {
+		return Meal{}, err
+	}
+	input.Fraction = fraction
+	mealID, valid := canonicalUUID(mealID)
+	if !valid {
+		return Meal{}, ErrNotFound
+	}
+	meal, err := s.apply(ctx, account, operation, "correct_prepared_portion/"+mealID, input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+		current, err := readMeal(tx.QueryRow(ctx, `SELECT `+mealColumns+` FROM meals
+			WHERE account_id=$1 AND id=$2 AND deleted_at IS NULL`, account, mealID))
+		if err != nil {
+			return Meal{}, err
+		}
+		previous := current.PreparedPortion
+		if previous == nil {
+			return Meal{}, ErrMealHasNoPreparedPortion
+		}
+		if current.Revision != input.Revision {
+			return Meal{}, VersionConflict{Current: current}
+		}
+		batch, err := readPreparedBatchHeader(ctx, tx, account, previous.BatchID)
+		if err != nil {
+			return Meal{}, err
+		}
+
+		available := new(big.Rat).Add(batch.RemainingFraction.rational(), previous.Fraction.rational())
+		absolute, remainder, err := allocatePreparedFraction(available, input.Basis, input.Fraction)
+		if err != nil {
+			return Meal{}, err
+		}
+		if err := checkPreparedPortionDenominators(ctx, tx, account, batch.ID, &mealID, absolute.Denominator); err != nil {
+			return Meal{}, err
+		}
+		if err := updatePreparedRemainder(ctx, tx, account, batch.ID, remainder); err != nil {
+			return Meal{}, err
+		}
+
+		eaten := absolute.rational()
+		grams := preparedPortionGrams(batch.YieldGrams, eaten)
+		protein, err := preparedPortionProtein(ctx, tx, account, batch.ID, eaten)
+		if err != nil {
+			return Meal{}, err
+		}
+		row := tx.QueryRow(ctx, `UPDATE meals SET grams=$3, prepared_fraction_numerator=$4,
+			prepared_fraction_denominator=$5, prepared_protein_mg=$6, revision=revision+1
+			WHERE account_id=$1 AND id=$2 AND revision=$7 AND deleted_at IS NULL RETURNING `+mealColumns,
+			account, mealID, grams, absolute.Numerator, absolute.Denominator, protein, input.Revision)
+		return readChangedMeal(ctx, tx, account, mealID, row)
+	})
+	if err != nil {
+		return Meal{}, err
+	}
+	return meal, nil
+}
+
+func checkPreparedPortionDenominators(ctx context.Context, tx pgx.Tx, account, batchID string, replacedMealID *string, newDenominator int64) error {
 	rows, err := tx.Query(ctx, `SELECT prepared_fraction_denominator FROM meals
-		WHERE account_id=$1 AND prepared_batch_id=$2 AND deleted_at IS NULL`, account, batchID)
+		WHERE account_id=$1 AND prepared_batch_id=$2 AND deleted_at IS NULL AND id IS DISTINCT FROM $3::uuid`,
+		account, batchID, replacedMealID)
 	if err != nil {
 		return err
 	}
