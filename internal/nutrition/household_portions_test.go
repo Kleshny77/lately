@@ -35,6 +35,16 @@ func expectHouseholdSummary(t *testing.T, f *inventoryFixture, mealCount, protei
 	t.Helper()
 	got, err := f.store.Summary(t.Context(), inventoryOwner, testPreparedDate)
 	want := Summary{Date: testPreparedDate, MealCount: mealCount, ProteinCount: proteinCount, KnownProtein: exact, EstimatedProteinMg: estimated}
+	if estimated != nil {
+		want.TotalProteinMg = new(*estimated)
+	}
+	if exact != nil {
+		if want.TotalProteinMg == nil {
+			want.TotalProteinMg = &AmountRange{}
+		}
+		want.TotalProteinMg.Min += *exact
+		want.TotalProteinMg.Max += *exact
+	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("summary = %+v, want %+v: %v", got, want, err)
 	}

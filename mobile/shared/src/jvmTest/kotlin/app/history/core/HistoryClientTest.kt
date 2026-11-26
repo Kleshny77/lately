@@ -27,6 +27,63 @@ import kotlin.test.assertTrue
 
 class HistoryClientTest {
     @Test
+    fun replacesCachedProteinEstimateWhenCompositionIsConfirmed() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val productId = "9faa81b5-8808-4650-8a74-da9bdfdfb019"
+            val versionId = "2bdc1dea-98e0-4cb3-b48e-9ecd943ac263"
+            val estimate = original.copy(
+                id = "2ebb8b3a-38a8-4227-8c9e-14bc1ff6481a",
+                name = "Йогурт",
+                grams = 100,
+                proteinMgPer100g = null,
+                proteinMg = null,
+                productId = productId,
+                proteinEstimate = ProteinEstimate(4800, "https://example.test/reference"),
+                estimatedProteinMg = AmountRange(4800, 4800),
+            )
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(estimate)))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val changes = """
+                {
+                    "cursor":"26","has_more":false,"changes":[{
+                        "cursor":"26","kind":"upsert","meal_id":"${estimate.id}","meal":{
+                            "id":"${estimate.id}","name":"${estimate.name}","date":"${estimate.date}",
+                            "recorded_at":"${estimate.recordedAt}","grams":100,"revision":${estimate.revision + 1},
+                            "product_id":"$productId","composition_version_id":"$versionId",
+                            "protein_mg_per_100g":5200,"protein_mg":5200
+                        }
+                    }]
+                }
+            """.trimIndent()
+            val confirmed = estimate.copy(
+                revision = estimate.revision + 1,
+                proteinMgPer100g = 5200,
+                proteinMg = 5200,
+                compositionVersionId = versionId,
+                proteinEstimate = null,
+                estimatedProteinMg = null,
+            )
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/sync/changes", request.url.encodedPath)
+                assertEquals("25", request.url.parameters["after"])
+                respond(changes)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(listOf(estimate), client.cached().meals)
+                assertEquals(listOf(confirmed), client.refresh().meals)
+            }
+            withHttp(MockEngine { error("Opening the cache should not use the network") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(listOf(confirmed), client.cached().meals)
+                assertEquals("26", cache.cursor(scope))
+            }
+        }
+    }
+
+    @Test
     fun keepsHouseholdMeasureAndEvidenceAfterOpeningCacheAgain() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)

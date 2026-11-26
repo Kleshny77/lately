@@ -52,6 +52,8 @@ type CreateHouseholdMeal struct {
 	HouseholdPortion     *HouseholdPortionInput `json:"household_portion"`
 	ProteinMgPer100g     *int                   `json:"protein_mg_per_100g,omitempty"`
 	CompositionVersionID *string                `json:"composition_version_id,omitempty"`
+	ProductID            *string                `json:"product_id,omitempty"`
+	ProteinEstimate      *ProteinEstimate       `json:"protein_estimate,omitempty"`
 }
 
 func validHouseholdUnit(unit string) bool {
@@ -151,6 +153,11 @@ func (s *Store) CreateHouseholdMeal(ctx context.Context, account, operation stri
 		return Meal{}, err
 	}
 	input.HouseholdPortion = &portion
+	productID, err := normalizeMealProduct(input.ProductID, input.ProteinEstimate, input.ProteinMgPer100g, input.CompositionVersionID)
+	if err != nil {
+		return Meal{}, err
+	}
+	input.ProductID = productID
 	var version pgtype.UUID
 	if input.CompositionVersionID != nil {
 		versionID, valid := canonicalUUID(*input.CompositionVersionID)
@@ -163,6 +170,23 @@ func (s *Store) CreateHouseholdMeal(ctx context.Context, account, operation stri
 		input.CompositionVersionID = &versionID
 	}
 	meal, err := s.apply(ctx, account, operation, "create_household_meal", input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+		if input.ProductID != nil {
+			source, err := readMealProductProtein(ctx, tx, account, *input.ProductID, input.ProteinEstimate)
+			if err != nil {
+				return Meal{}, err
+			}
+			density, estimateURL := source.estimateFields()
+			portionProtein := source.exact
+			if source.estimate != nil {
+				portionProtein = density
+			}
+			return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
+				(account_id, name, event_date, protein_mg_per_100g, composition_version_id, household_portion,
+					product_id, protein_estimate_mg_per_100g, protein_estimate_source_url)
+				VALUES ($1,$2,$3::text::date,$4,$5,$6,$7,$8,$9) RETURNING `+mealColumns,
+				account, input.Name, input.Date, source.exact, source.versionID, estimateHouseholdPortion(portion, portionProtein),
+				input.ProductID, density, estimateURL))
+		}
 		protein := input.ProteinMgPer100g
 		if version.Valid {
 			var err error
@@ -174,7 +198,7 @@ func (s *Store) CreateHouseholdMeal(ctx context.Context, account, operation stri
 		estimate := estimateHouseholdPortion(portion, protein)
 		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
 			(account_id, name, event_date, protein_mg_per_100g, composition_version_id, household_portion)
-			VALUES ($1,$2,$3::text::date,$4,$5,$6) RETURNING `+mealColumns,
+			VALUES ($1,$2,$3::text::date,$4,$5,$6) RETURNING `+householdMealColumns+absentMealProductColumns,
 			account, input.Name, input.Date, protein, version, estimate))
 	})
 	if err != nil {
