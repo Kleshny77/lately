@@ -90,7 +90,7 @@ func normalizeProductIdentity(input *ProductIdentity) (*ProductIdentity, error) 
 		return nil, ErrInvalidProductIdentity
 	}
 	if identity.GTIN != "" {
-		code, valid := canonicalGTIN(identity.GTIN)
+		code, valid := CanonicalProductGTIN(identity.GTIN)
 		if !valid {
 			return nil, ErrInvalidProductIdentity
 		}
@@ -119,7 +119,8 @@ func validProductUnit(unit string) bool {
 
 const canonicalGTINLength = 14
 
-func canonicalGTIN(code string) (string, bool) {
+// CanonicalProductGTIN checks the digit count and checksum and pads a valid GTIN to 14 digits.
+func CanonicalProductGTIN(code string) (string, bool) {
 	switch len(code) {
 	case 8, 12, 13, canonicalGTINLength:
 	default:
