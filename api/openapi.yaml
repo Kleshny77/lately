@@ -805,6 +805,85 @@ paths:
                 $ref: '#/components/schemas/PreparedBatchNotFoundError'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/prepared-batches/{id}/portions:
+    post:
+      operationId: createPreparedPortion
+      summary: Записать съеденную долю готового блюда
+      description: |
+        Доля отсчитывается от целой партии (`whole`) или её текущего остатка (`remaining`).
+        Ответ содержит съеденную долю от целой партии. При известном выходе блюда
+        масса округляется до грамма. Если выход неизвестен или результат округлился
+        до нуля, поле `grams` отсутствует. Повтор с теми же датой, базой и долей
+        для той же партии возвращает первоначальный результат 201.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePreparedPortion'
+            examples:
+              fromWhole:
+                value: {date: '2026-11-24', basis: whole, fraction: {numerator: 1, denominator: 5}}
+              fromRemaining:
+                value: {date: '2026-11-24', basis: remaining, fraction: {numerator: 1, denominator: 2}}
+      responses:
+        '201':
+          description: Созданный приём пищи или сохранённый результат той же команды.
+          headers:
+            Location:
+              description: Относительный путь для чтения приёма пищи.
+              schema:
+                type: string
+              example: /v1/meals/0e4694f6-7d0a-40f1-95d5-998c720d631d
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meal'
+              example:
+                id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+                name: Рис с овощами
+                date: '2026-11-24'
+                recorded_at: '2026-11-24T18:30:00Z'
+                protein_mg_per_100g: null
+                protein_mg: 3500
+                revision: 1
+                prepared_portion:
+                  batch_id: 1190cba9-3056-4e65-93fd-b3509e21656d
+                  fraction: {numerator: 2, denominator: 5}
+        '400':
+          description: Некорректный ключ, тело запроса, дата, база или доля.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: fraction}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или партия недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedBatchNotFoundError'
+        '409':
+          description: Ключ уже использован для другой команды, остатка недостаточно или точная дробь превышает предел.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, enum: [operation_id_reused, insufficient_prepared_batch, prepared_fraction_limit]}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals:
     post:
       operationId: createMeal
@@ -908,6 +987,7 @@ paths:
         Запись исчезает из истории и сводки владельца. В журнале появляется
         событие `delete`. Повтор той же команды возвращает исходный `204`.
         Если при записи приёма пищи было списание, удаление возвращает его количество в партию.
+        Удаление приёма с `prepared_portion` возвращает съеденную долю в партию готового блюда.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - name: revision
@@ -1048,6 +1128,7 @@ paths:
         '409':
           description: |
             Ключ уже использован для другой команды либо версия записи изменилась.
+            Для долевой порции готового блюда сервер возвращает `prepared_portion_requires_fraction`.
             При конфликте версий сверяйте изменение с `current` и отправляйте
             новую команду с её текущей версией и новым ключом.
           content:
@@ -1056,6 +1137,11 @@ paths:
                 oneOf:
                   - $ref: '#/components/schemas/OperationKeyReusedError'
                   - $ref: '#/components/schemas/RevisionConflictError'
+                  - type: object
+                    required: [code]
+                    additionalProperties: false
+                    properties:
+                      code: {type: string, const: prepared_portion_requires_fraction}
               examples:
                 operationKeyReused:
                   value: {code: operation_id_reused}
@@ -1841,12 +1927,7 @@ components:
         prepared_at: {type: string, format: date-time}
         yield_grams: {type: integer, minimum: 1, maximum: 100000}
         remaining_fraction:
-          type: object
-          required: [numerator, denominator]
-          additionalProperties: false
-          properties:
-            numerator: {type: integer, format: int64, minimum: 0, maximum: 9223372036854775807}
-            denominator: {type: integer, format: int64, minimum: 1, maximum: 9223372036854775807}
+          $ref: '#/components/schemas/PreparedBatchFraction'
           description: Доля от целой партии. При приготовлении равна 1/1.
         ingredients:
           $ref: '#/components/schemas/PreparedBatchIngredients'
@@ -1857,6 +1938,39 @@ components:
       items:
         $ref: '#/components/schemas/StockDebit'
       description: Каждая партия ингредиента указывается один раз. Порядок строк сохраняется.
+    PreparedBatchFraction:
+      type: object
+      required: [numerator, denominator]
+      additionalProperties: false
+      properties:
+        numerator: {type: integer, format: int64, minimum: 0, maximum: 9007199254740991}
+        denominator: {type: integer, format: int64, minimum: 1, maximum: 9007199254740991}
+      description: Числитель не превышает знаменатель.
+    PositivePreparedBatchFraction:
+      $ref: '#/components/schemas/PreparedBatchFraction'
+      properties:
+        numerator: {minimum: 1}
+    CreatePreparedPortion:
+      type: object
+      required: [date, basis, fraction]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        basis:
+          type: string
+          enum: [whole, remaining]
+        fraction:
+          $ref: '#/components/schemas/PositivePreparedBatchFraction'
+    PreparedPortion:
+      type: object
+      required: [batch_id, fraction]
+      additionalProperties: false
+      properties:
+        batch_id: {type: string, format: uuid}
+        fraction:
+          $ref: '#/components/schemas/PositivePreparedBatchFraction'
+          description: Съеденная доля от целой партии.
     StockDebitPendingReason:
       type: string
       enum: [lot_unknown, unit_unknown]
@@ -1920,8 +2034,11 @@ components:
           $ref: '#/components/schemas/Revision'
     Meal:
       type: object
-      required: [id, name, date, recorded_at, grams, protein_mg_per_100g, protein_mg, revision]
+      required: [id, name, date, recorded_at, protein_mg_per_100g, protein_mg, revision]
       additionalProperties: false
+      anyOf:
+        - required: [grams]
+        - required: [prepared_portion]
       properties:
         id:
           $ref: '#/components/schemas/MealId'
@@ -1937,6 +2054,7 @@ components:
           description: Время создания записи в UTC. Исправление массы его не меняет.
         grams:
           $ref: '#/components/schemas/PortionGrams'
+          description: Масса порции в граммах. Для порции готового блюда поле присутствует при известной положительной массе.
         protein_mg_per_100g:
           $ref: '#/components/schemas/ProteinPer100Grams'
         protein_mg:
@@ -1949,6 +2067,8 @@ components:
           allOf:
             - $ref: '#/components/schemas/MealId'
           description: Версия состава, использованная при записи. При исправлении массы сохраняется.
+        prepared_portion:
+          $ref: '#/components/schemas/PreparedPortion'
     NutritionDay:
       type: object
       required: [date, meal_count, meals_with_protein, known_protein_mg]
@@ -2007,6 +2127,8 @@ components:
             - stock_debit_pending_reason
             - yield_grams
             - ingredients
+            - basis
+            - fraction
     OperationKeyReusedError:
       type: object
       required: [code]

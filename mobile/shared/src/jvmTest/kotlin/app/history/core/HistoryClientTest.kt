@@ -27,6 +27,64 @@ import kotlin.test.assertTrue
 
 class HistoryClientTest {
     @Test
+    fun keepsPreparedFractionWithoutGramsAfterSyncAndCacheReopen() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val mealId = "41012899-1082-4af2-a513-729f564bfb8f"
+            val batchId = "00000000-0000-0000-0000-000000000001"
+            val prepared = MealEntry(
+                id = mealId,
+                name = "Рагу",
+                date = "2026-11-24",
+                recordedAt = "2026-11-24T12:00:00Z",
+                proteinMgPer100g = null,
+                proteinMg = 5000,
+                revision = 1,
+                preparedPortion = PreparedPortion(batchId, BatchFraction(2, 5)),
+            )
+            val changes = """
+                {
+                    "cursor":"26","has_more":false,"changes":[{
+                        "cursor":"26","kind":"upsert","meal_id":"$mealId","meal":{
+                            "id":"$mealId","name":"Рагу","date":"2026-11-24","recorded_at":"2026-11-24T12:00:00Z",
+                            "protein_mg_per_100g":null,"protein_mg":5000,"revision":1,
+                            "prepared_portion":{"batch_id":"$batchId","fraction":{"numerator":2,"denominator":5}}
+                        }
+                    }]
+                }
+            """.trimIndent()
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/sync/changes", request.url.encodedPath)
+                assertEquals("25", request.url.parameters["after"])
+                respond(changes)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(
+                    HistoryState(true, listOf(prepared, mealBeforeCorrection), HistoryStatus.READY), client.refresh(),
+                )
+            }
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/meals/$mealId/portion", request.url.encodedPath)
+                respond("""{"code":"prepared_portion_requires_fraction"}""", HttpStatusCode.Conflict)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(
+                    HistoryState(true, listOf(prepared, mealBeforeCorrection), HistoryStatus.CACHED), client.cached(),
+                )
+                assertEquals(
+                    PortionCorrectionResult.Rejected(PortionCorrectionRejection.PREPARED_PORTION_REQUIRES_FRACTION),
+                    client.correctPortion(correction.copy(mealId = mealId)),
+                )
+                assertEquals("26", cache.cursor(scope))
+            }
+        }
+    }
+
+    @Test
     fun restoresOfflineCorrectionWithoutChangingConfirmedHistory() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)

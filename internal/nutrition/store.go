@@ -60,6 +60,9 @@ var stockAdjustmentsSchema string
 //go:embed schema_prepared_batches.sql
 var preparedBatchesSchema string
 
+//go:embed schema_prepared_portions.sql
+var preparedPortionsSchema string
+
 var (
 	ErrNotFound            = errors.New("meal not found")
 	ErrOperationReuse      = errors.New("operation ID was already used for another command")
@@ -71,15 +74,16 @@ type VersionConflict struct{ Current Meal }
 func (VersionConflict) Error() string { return "meal version has changed" }
 
 type Meal struct {
-	ID                   string    `json:"id"`
-	Name                 string    `json:"name"`
-	Date                 string    `json:"date"`
-	RecordedAt           time.Time `json:"recorded_at"`
-	Grams                int       `json:"grams"`
-	ProteinMgPer100g     *int      `json:"protein_mg_per_100g"`
-	ProteinMg            *int      `json:"protein_mg"`
-	Revision             int64     `json:"revision"`
-	CompositionVersionID *string   `json:"composition_version_id,omitempty"`
+	ID                   string           `json:"id"`
+	Name                 string           `json:"name"`
+	Date                 string           `json:"date"`
+	RecordedAt           time.Time        `json:"recorded_at"`
+	Grams                int              `json:"grams,omitempty"`
+	ProteinMgPer100g     *int             `json:"protein_mg_per_100g"`
+	ProteinMg            *int             `json:"protein_mg"`
+	Revision             int64            `json:"revision"`
+	CompositionVersionID *string          `json:"composition_version_id,omitempty"`
+	PreparedPortion      *PreparedPortion `json:"prepared_portion,omitempty"`
 }
 
 type CreateMeal struct {
@@ -124,7 +128,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		migrations := [...]string{
 			initialSchema, accountsSchema, syncSchema, mcpGrantsSchema, productNutrientsSchema, productNutrientRangeSchema,
 			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
-			pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema,
+			pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema, preparedPortionsSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -147,12 +151,17 @@ func (s *Store) EnsureAccount(ctx context.Context, account string) error {
 	return err
 }
 
-const mealColumns = `id::text, name, to_char(event_date, 'YYYY-MM-DD'), recorded_at, grams, protein_mg_per_100g, revision, composition_version_id::text`
+const weightMealColumns = `id::text, name, to_char(event_date, 'YYYY-MM-DD'), recorded_at, grams, protein_mg_per_100g, revision, composition_version_id::text`
+const mealColumns = weightMealColumns + `, prepared_batch_id::text, prepared_fraction_numerator, prepared_fraction_denominator, prepared_protein_mg`
+const newWeightMealColumns = weightMealColumns + `, NULL::text, NULL::bigint, NULL::bigint, NULL::integer`
 
 func readMeal(row pgx.Row) (Meal, error) {
 	var meal Meal
-	err := row.Scan(&meal.ID, &meal.Name, &meal.Date, &meal.RecordedAt, &meal.Grams, &meal.ProteinMgPer100g, &meal.Revision,
-		&meal.CompositionVersionID)
+	var grams, preparedProtein *int
+	var batchID *string
+	var numerator, denominator *int64
+	err := row.Scan(&meal.ID, &meal.Name, &meal.Date, &meal.RecordedAt, &grams, &meal.ProteinMgPer100g, &meal.Revision,
+		&meal.CompositionVersionID, &batchID, &numerator, &denominator, &preparedProtein)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meal{}, ErrNotFound
 	}
@@ -160,7 +169,13 @@ func readMeal(row pgx.Row) (Meal, error) {
 		return Meal{}, err
 	}
 	meal.RecordedAt = meal.RecordedAt.UTC()
-	if meal.ProteinMgPer100g != nil {
+	if grams != nil {
+		meal.Grams = *grams
+	}
+	if batchID != nil {
+		meal.PreparedPortion = &PreparedPortion{BatchID: *batchID, Fraction: PreparedBatchFraction{Numerator: *numerator, Denominator: *denominator}}
+		meal.ProteinMg = preparedProtein
+	} else if meal.ProteinMgPer100g != nil {
 		value := (int64(meal.Grams)*int64(*meal.ProteinMgPer100g) + 50) / 100
 		protein := int(value)
 		meal.ProteinMg = &protein
@@ -198,7 +213,7 @@ func (s *Store) Create(ctx context.Context, account, operation string, input Cre
 		}
 		meal, err := readMeal(tx.QueryRow(ctx, `INSERT INTO meals
 			(account_id, name, event_date, grams, protein_mg_per_100g, composition_version_id)
-			VALUES ($1, $2, $3::text::date, $4, $5, $6) RETURNING `+mealColumns,
+			VALUES ($1, $2, $3::text::date, $4, $5, $6) RETURNING `+newWeightMealColumns,
 			account, input.Name, input.Date, input.Grams, protein, version))
 		if err != nil {
 			return Meal{}, err
@@ -222,9 +237,14 @@ func (s *Store) Create(ctx context.Context, account, operation string, input Cre
 func (s *Store) Correct(ctx context.Context, account, operation, id string, input CorrectPortion) (Meal, error) {
 	return s.apply(ctx, account, operation, "correct_portion/"+id, input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
 		row := tx.QueryRow(ctx, `UPDATE meals SET grams=$4, revision=revision+1
-			WHERE account_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+mealColumns,
+			WHERE account_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL AND prepared_batch_id IS NULL RETURNING `+mealColumns,
 			account, id, input.Revision, input.Grams)
-		return readChangedMeal(ctx, tx, account, id, row)
+		meal, err := readChangedMeal(ctx, tx, account, id, row)
+		var conflict VersionConflict
+		if errors.As(err, &conflict) && conflict.Current.PreparedPortion != nil {
+			return Meal{}, ErrPreparedPortionRequiresFraction
+		}
+		return meal, err
 	})
 }
 
@@ -236,6 +256,9 @@ func (s *Store) Delete(ctx context.Context, account, operation, id string, revis
 		meal, err := readChangedMeal(ctx, tx, account, id, row)
 		if err != nil {
 			return Meal{}, err
+		}
+		if meal.PreparedPortion != nil {
+			return meal, restorePreparedPortion(ctx, tx, account, *meal.PreparedPortion)
 		}
 		if err := restoreStockDebit(ctx, tx, account, id); err != nil {
 			return Meal{}, err
@@ -338,9 +361,11 @@ func (s *Store) History(ctx context.Context, account, id string) ([]Meal, error)
 func (s *Store) Summary(ctx context.Context, account, date string) (Summary, error) {
 	result := Summary{Date: date}
 	// Round each serving before summing so the total matches the visible entries.
-	err := s.db.QueryRow(ctx, `SELECT count(*), count(protein_mg_per_100g),
-		sum((grams::bigint*protein_mg_per_100g+50)/100)::bigint
-		FROM meals WHERE account_id=$1 AND event_date=$2::text::date AND deleted_at IS NULL`, account, date).
+	err := s.db.QueryRow(ctx, `SELECT count(*), count(protein_mg), sum(protein_mg)::bigint
+		FROM (
+			SELECT COALESCE(prepared_protein_mg, (grams::bigint*protein_mg_per_100g+50)/100) AS protein_mg
+			FROM meals WHERE account_id=$1 AND event_date=$2::text::date AND deleted_at IS NULL
+		) AS portions`, account, date).
 		Scan(&result.MealCount, &result.ProteinCount, &result.KnownProtein)
 	return result, err
 }
