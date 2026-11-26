@@ -112,6 +112,7 @@ def smoke(env):
         assert (status, [row["grams"] for row in revisions]) == (200, [56, 28]), revisions
         assert request(env, SUMMARY_PATH, token=second_token) == (200, {
             "date": DATE, "meal_count": 1, "meals_with_protein": 1, "known_protein_mg": 3500,
+            "total_protein_mg": {"min": 3500, "max": 3500},
         })
         assert request(env, SNAPSHOT_PATH, token=second_token) == (200, {"cursor": "2", "meals": [corrected]})
         for after, cursor, has_more, meal in [
