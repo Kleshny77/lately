@@ -9,18 +9,18 @@ import (
 
 const maxPreparedProteinMg = 100_000_000
 
-// Select one version per verified receipt product and read every ingredient in one snapshot.
+// Select one version per verified product and read every ingredient in one snapshot.
 const preparedPortionProteinQuery = `SELECT i.quantity_milli, i.quantity_unit, n.amount_milli, n.unit, n.basis_milli, n.basis_unit
 	FROM prepared_batch_ingredients i
 	JOIN inventory_lots l ON (l.account_id, l.id) = (i.account_id, i.lot_id)
-	JOIN food_receipt_items r ON (r.account_id, r.receipt_id, r.position) = (l.account_id, l.receipt_id, l.item_position)
+	LEFT JOIN food_receipt_items r ON (r.account_id, r.receipt_id, r.position) = (l.account_id, l.receipt_id, l.item_position)
 	LEFT JOIN LATERAL (
 		SELECT v.id FROM food_product_composition_versions v
-		WHERE v.account_id=r.account_id AND v.product_id=r.product_id
+		WHERE v.account_id=l.account_id AND v.product_id=COALESCE(l.manual_product_id, r.product_id)
 		ORDER BY v.recorded_at DESC, v.id DESC LIMIT 1
 	) latest ON true
 	LEFT JOIN food_product_nutrients n ON (n.account_id, n.product_id, n.composition_version_id) =
-		(r.account_id, r.product_id, latest.id) AND n.nutrient_code='protein'
+		(l.account_id, COALESCE(l.manual_product_id, r.product_id), latest.id) AND n.nutrient_code='protein'
 	WHERE i.account_id=$1 AND i.batch_id=$2`
 
 func preparedPortionProtein(ctx context.Context, tx pgx.Tx, account, batchID string, eaten *big.Rat) (*int, error) {

@@ -18,6 +18,20 @@ func (a api) receiveStockLot(w http.ResponseWriter, r *http.Request, account str
 	}
 	input.ReceiptID = receiptID
 	lot, created, err := a.store.ReceiveStockLot(r.Context(), account, input)
+	writeStockLotResult(w, lot, created, err)
+}
+
+func (a api) receiveManualStockLot(w http.ResponseWriter, r *http.Request, account string) {
+	var input nutrition.CreateManualStockLot
+	operation, ok := readCommand(w, r, &input)
+	if !ok {
+		return
+	}
+	lot, created, err := a.store.ReceiveManualStockLot(r.Context(), account, operation, input)
+	writeStockLotResult(w, lot, created, err)
+}
+
+func writeStockLotResult(w http.ResponseWriter, lot nutrition.StockLot, created bool, err error) {
 	if err != nil {
 		writeError(w, err)
 		return
