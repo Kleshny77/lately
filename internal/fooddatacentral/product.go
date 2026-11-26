@@ -30,10 +30,23 @@ type searchPage struct {
 }
 
 type searchHit struct {
-	ID            int64  `json:"fdcId"`
-	GTIN          string `json:"gtinUpc"`
-	DataType      string `json:"dataType"`
-	PublishedDate string `json:"publishedDate"`
+	ID              int64  `json:"fdcId"`
+	GTIN            string `json:"gtinUpc"`
+	DataType        string `json:"dataType"`
+	PublicationDate string `json:"publicationDate"`
+	PublishedDate   string `json:"publishedDate"`
+	MarketCountry   string `json:"marketCountry"`
+}
+
+func (hit searchHit) publicationDay() time.Time {
+	if hit.PublicationDate == "" {
+		return publicationDay(hit.PublishedDate)
+	}
+	day := publicationDay(hit.PublicationDate)
+	if hit.PublishedDate != "" && !day.Equal(publicationDay(hit.PublishedDate)) {
+		return time.Time{}
+	}
+	return day
 }
 
 func (page searchPage) valid() bool {
@@ -54,18 +67,50 @@ func (page searchPage) complete() bool {
 		((*page.TotalHits == 0 && *page.TotalPages == 0) || (*page.TotalHits > 0 && *page.TotalPages == 1))
 }
 
-func (page searchPage) exactHit(code string) (*searchHit, bool) {
-	var exact *searchHit
-	for i, hit := range page.Foods {
+type searchRevision struct {
+	id            int64
+	published     time.Time
+	earlier       map[int64]time.Time
+	marketCountry string
+}
+
+func (page searchPage) latestExactRevision(code string, today time.Time) (*searchRevision, bool) {
+	occurrences := make(map[int64]int, len(page.Foods))
+	for _, hit := range page.Foods {
+		occurrences[hit.ID]++
+	}
+	revision := searchRevision{earlier: make(map[int64]time.Time)}
+	tiedLatest := false
+	for _, hit := range page.Foods {
 		if hit.DataType != "Branded" || !matchesGTIN(hit.GTIN, code) {
 			continue
 		}
-		if exact != nil {
+		day := hit.publicationDay()
+		if day.IsZero() || day.After(today) || occurrences[hit.ID] > 1 ||
+			!consistentMarketCountry(&revision.marketCountry, hit.MarketCountry) {
 			return nil, true
 		}
-		exact = &page.Foods[i]
+		revision.earlier[hit.ID] = day
+		switch {
+		case revision.id == 0 || day.After(revision.published):
+			revision.id, revision.published, tiedLatest = hit.ID, day, false
+		case day.Equal(revision.published):
+			tiedLatest = true
+		}
 	}
-	return exact, false
+	if revision.id == 0 || tiedLatest {
+		return nil, tiedLatest
+	}
+	delete(revision.earlier, revision.id)
+	return &revision, false
+}
+
+type foodRevision struct {
+	ID              int64  `json:"fdcId"`
+	PublicationDate string `json:"publicationDate"`
+	GTIN            string `json:"gtinUpc"`
+	DataType        string `json:"dataType"`
+	MarketCountry   string `json:"marketCountry"`
 }
 
 type brandedFood struct {
@@ -83,18 +128,16 @@ type brandedFood struct {
 	HouseholdServing string          `json:"householdServingFullText"`
 	PreparationState string          `json:"preparationStateCode"`
 	FoodNutrients    []foodNutrient  `json:"foodNutrients"`
-	FoodUpdateLog    []struct {
-		ID              int64  `json:"fdcId"`
-		PublicationDate string `json:"publicationDate"`
-	} `json:"foodUpdateLog"`
+	FoodUpdateLog    []foodRevision  `json:"foodUpdateLog"`
+	MarketCountry    string          `json:"marketCountry"`
 }
 
-func (food brandedFood) matchesCurrentHit(hit searchHit, code string, variant *nutrition.ProductVariant) bool {
+func (food brandedFood) matchesCurrentRevision(revision searchRevision, code string, variant *nutrition.ProductVariant) bool {
 	brand := normalizeLabel(food.BrandName)
 	if brand == "" {
 		brand = normalizeLabel(food.BrandOwner)
 	}
-	if food.ID != hit.ID || food.DataType != "Branded" || !matchesGTIN(food.GTIN, code) ||
+	if food.ID != revision.id || food.DataType != "Branded" || !matchesGTIN(food.GTIN, code) ||
 		strings.TrimSpace(food.DiscontinuedDate) != "" || brand != normalizeLabel(variant.Brand) ||
 		normalizeLabel(food.Description) != normalizeLabel(variant.Name) {
 		return false
@@ -104,9 +147,19 @@ func (food brandedFood) matchesCurrentHit(hit searchHit, code string, variant *n
 		return false
 	}
 	published := publicationDay(food.PublicationDate)
-	if published.IsZero() || !published.Equal(publicationDay(hit.PublishedDate)) ||
-		published.After(time.Now().UTC().Truncate(24*time.Hour)) {
+	if !published.Equal(revision.published) {
 		return false
+	}
+	marketCountry := revision.marketCountry
+	if !consistentMarketCountry(&marketCountry, food.MarketCountry) {
+		return false
+	}
+
+	// Only the selected catalogue record can prove that other search hits are its revisions.
+	requiresHistoryProof := len(revision.earlier) != 0
+	var historyDates map[int64]time.Time
+	if requiresHistoryProof {
+		historyDates = make(map[int64]time.Time, len(food.FoodUpdateLog))
 	}
 	for _, history := range food.FoodUpdateLog {
 		date := publicationDay(history.PublicationDate)
@@ -115,8 +168,34 @@ func (food brandedFood) matchesCurrentHit(hit searchHit, code string, variant *n
 			(history.ID != food.ID && !date.Before(published)) {
 			return false
 		}
+		if !requiresHistoryProof {
+			continue
+		}
+		if (history.GTIN != "" && !matchesGTIN(history.GTIN, code)) ||
+			(history.DataType != "" && history.DataType != "Branded") ||
+			!consistentMarketCountry(&marketCountry, history.MarketCountry) {
+			return false
+		}
+		if observed, repeated := historyDates[history.ID]; repeated && !observed.Equal(date) {
+			return false
+		}
+		historyDates[history.ID] = date
+	}
+	for id, day := range revision.earlier {
+		if !historyDates[id].Equal(day) {
+			return false
+		}
 	}
 	return true
+}
+
+func consistentMarketCountry(accumulated *string, raw string) bool {
+	country := normalizeLabel(raw)
+	if *accumulated == "" {
+		*accumulated = country
+		return true
+	}
+	return country == "" || country == *accumulated
 }
 
 func matchesGTIN(raw, expected string) bool {
@@ -130,7 +209,7 @@ func normalizeLabel(raw string) string {
 
 func publicationDay(raw string) time.Time {
 	for _, layout := range []string{time.DateOnly, "1/2/2006"} {
-		if day, err := time.Parse(layout, raw); err == nil {
+		if day, err := time.Parse(layout, raw); err == nil && day.Year() > 0 {
 			return day
 		}
 	}

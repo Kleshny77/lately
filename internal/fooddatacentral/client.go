@@ -86,16 +86,16 @@ func (c *Client) Lookup(ctx context.Context, identity nutrition.ProductIdentity)
 	if !search.complete() {
 		return result, nil
 	}
-	hit, ambiguous := search.exactHit(code)
+	revision, ambiguous := search.latestExactRevision(code, time.Now().UTC().Truncate(24*time.Hour))
 	if ambiguous {
 		return result, nil
 	}
-	if hit == nil {
+	if revision == nil {
 		result.Status = "not_found"
 		return result, nil
 	}
 	var detail brandedFood
-	id := strconv.FormatInt(hit.ID, 10)
+	id := strconv.FormatInt(revision.id, 10)
 	found, err = c.get(lookupCtx, "/fdc/v1/food/"+id, url.Values{"format": {"full"}}, &detail)
 	if err != nil || ctx.Err() != nil {
 		return result, lookupError(ctx, err)
@@ -107,7 +107,7 @@ func (c *Client) Lookup(ctx context.Context, identity nutrition.ProductIdentity)
 	if detail.ID <= 0 || detail.DataType == "" || normalizeLabel(detail.Description) == "" {
 		return result, errors.New("invalid USDA FoodData Central product response")
 	}
-	if !detail.matchesCurrentHit(*hit, code, variant) {
+	if !detail.matchesCurrentRevision(*revision, code, variant) {
 		return result, nil
 	}
 	result.SourceURL = productOrigin + id + "/nutrients"
