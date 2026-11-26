@@ -100,8 +100,17 @@ func Extract(panels []Panel) []Claim {
 		lines := strings.Split(panel.Text, "\n")
 		var basis basisSelection
 		nutritionFacts := false
-		for lineIndex, line := range lines {
+		for lineIndex := 0; lineIndex < len(lines); lineIndex++ {
+			line := lines[lineIndex]
 			text := normalized(line)
+			if paragraph, consumed, matched := readRussianNutritionParagraph(text, lines[lineIndex:], panelIndex+1, lineIndex+1); matched {
+				claims = append(claims, paragraph...)
+				lineIndex += consumed
+				if strings.HasPrefix(text, russianNutritionHeading) {
+					basis, nutritionFacts = basisSelection{}, false
+				}
+				continue
+			}
 			switch {
 			case text == "nutrition facts" || text == "nutrition facts:":
 				basis, nutritionFacts = basisSelection{}, true
@@ -188,15 +197,21 @@ func Extract(panels []Panel) []Claim {
 				claims = append(claims, claim)
 				continue
 			}
-			claim.Status = statusExtracted
-			claim.BasisMilli = new(ownBasis.value.milli)
-			claim.BasisUnit = ownBasis.value.unit
-			for _, amount := range amounts {
-				claim.Unit = amount.unit
-				claim.AmountMilli, claim.MinMilli, claim.MaxMilli = amount.point, amount.min, amount.max
-				claims = append(claims, claim)
-			}
+			claims = appendAmountClaims(claims, claim, ownBasis.value, amounts)
 		}
+	}
+	return claims
+}
+
+func appendAmountClaims(claims []Claim, claim Claim, basis basisValue, amounts []amountValue) []Claim {
+	claim.Status = statusExtracted
+	claim.Reason = ""
+	claim.BasisMilli = new(basis.milli)
+	claim.BasisUnit = basis.unit
+	for _, amount := range amounts {
+		claim.Unit = amount.unit
+		claim.AmountMilli, claim.MinMilli, claim.MaxMilli = amount.point, amount.min, amount.max
+		claims = append(claims, claim)
 	}
 	return claims
 }
