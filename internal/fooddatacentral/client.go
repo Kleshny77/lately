@@ -37,6 +37,8 @@ type Client struct {
 	http   *http.Client
 	origin string
 	apiKey string
+	budget requestBudget
+	now    func() time.Time
 }
 
 func New(apiKey string) (*Client, error) {
@@ -53,6 +55,7 @@ func New(apiKey string) (*Client, error) {
 		},
 		origin: apiOrigin,
 		apiKey: apiKey,
+		now:    time.Now,
 	}, nil
 }
 
@@ -139,6 +142,12 @@ func equivalentGTINQuery(canonical string) string {
 }
 
 func (c *Client) get(ctx context.Context, path string, query url.Values, target any) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := c.cooldownError(); err != nil {
+		return false, err
+	}
 	query.Set("api_key", c.apiKey)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+path+"?"+query.Encode(), nil)
 	if err != nil {
@@ -155,7 +164,13 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, target 
 		return false, nil
 	case http.StatusOK:
 	default:
-		return false, responseError(response.StatusCode, response.Header.Get("Retry-After"), time.Now())
+		now := c.now()
+		err := responseError(response.StatusCode, response.Header.Get("Retry-After"), now)
+		var temporary *nutrition.TemporaryNutrientSourceError
+		if response.StatusCode == http.StatusTooManyRequests && errors.As(err, &temporary) {
+			temporary.RetryAfter = c.budget.pause(now, temporary.RetryAfter)
+		}
+		return false, err
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseSize+1))
 	if len(body) > maxResponseSize {
