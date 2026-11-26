@@ -54,7 +54,7 @@ func normalizePreparedBatch(input CreatePreparedBatch) (CreatePreparedBatch, err
 	input.Ingredients = slices.Clone(input.Ingredients)
 	seen := make(map[string]struct{}, len(input.Ingredients))
 	for index, ingredient := range input.Ingredients {
-		id, valid := canonicalPreparedBatchUUID(ingredient.LotID)
+		id, valid := canonicalUUID(ingredient.LotID)
 		if !valid || ingredient.validate("") != nil {
 			return CreatePreparedBatch{}, InvalidStockInput{Field: "ingredients"}
 		}
@@ -67,7 +67,7 @@ func normalizePreparedBatch(input CreatePreparedBatch) (CreatePreparedBatch, err
 	return input, nil
 }
 
-func canonicalPreparedBatchUUID(raw string) (string, bool) {
+func canonicalUUID(raw string) (string, bool) {
 	id := strings.ToLower(raw)
 	var parsed pgtype.UUID
 	return id, len(id) == 36 && parsed.Scan(id) == nil && parsed.String() == id
@@ -116,7 +116,7 @@ func readPreparedBatchWithIngredients(ctx context.Context, tx pgx.Tx, account, i
 }
 
 func (s *Store) PreparedBatch(ctx context.Context, account, id string) (PreparedBatch, error) {
-	id, valid := canonicalPreparedBatchUUID(id)
+	id, valid := canonicalUUID(id)
 	if !valid {
 		return PreparedBatch{}, ErrPreparedBatchNotFound
 	}

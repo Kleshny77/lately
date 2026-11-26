@@ -58,3 +58,25 @@ func (a api) createPreparedPortion(w http.ResponseWriter, r *http.Request, accou
 	w.Header().Set("Location", "/v1/meals/"+meal.ID)
 	writeJSON(w, http.StatusCreated, meal)
 }
+
+func (a api) correctPreparedPortion(w http.ResponseWriter, r *http.Request, account string) {
+	id, ok := readMealID(w, r)
+	if !ok {
+		return
+	}
+	var input *nutrition.CorrectPreparedPortion
+	operation, ok := readCommand(w, r, &input)
+	if !ok {
+		return
+	}
+	if input == nil {
+		invalid(w, "body")
+		return
+	}
+	meal, err := a.store.CorrectPreparedPortion(r.Context(), account, operation, id, *input)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, meal)
+}
