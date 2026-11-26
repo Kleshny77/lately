@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	ScopeRead  = "meals:read"
-	ScopeWrite = "meals:write"
+	ScopeRead           = "meals:read"
+	ScopeWrite          = "meals:write"
+	ScopeInventoryWrite = "inventory:write"
 )
 
 var (
@@ -42,7 +43,7 @@ func ValidGrantSubject(subject string) bool { return validIdentifier(subject) }
 
 // Set issues a grant for the exact account identity or narrows its live scopes.
 func (s *GrantStore) Set(ctx context.Context, ownerAccountID string, binding GrantBinding, scopes []string) (Grant, error) {
-	read, write, err := grantScopes(scopes)
+	read, write, inventoryWrite, err := grantScopes(scopes)
 	if err != nil {
 		return Grant{}, err
 	}
@@ -50,18 +51,20 @@ func (s *GrantStore) Set(ctx context.Context, ownerAccountID string, binding Gra
 	// concurrent scope reduction or revocation cannot be undone by this write.
 	var accountID string
 	err = s.db.QueryRow(ctx, `
-		INSERT INTO mcp_grants AS current_grant (issuer, subject, account_id, client_id, resource, can_read, can_write)
-		SELECT identity.issuer, identity.subject, identity.account_id, $4, $5, $6, $7
+		INSERT INTO mcp_grants AS current_grant (issuer, subject, account_id, client_id, resource, can_read, can_write, can_inventory_write)
+		SELECT identity.issuer, identity.subject, identity.account_id, $4, $5, $6, $7, $8
 		FROM account_identities AS identity
 		WHERE identity.account_id = $1 AND identity.issuer = $2 AND identity.subject = $3
 		ON CONFLICT (issuer, client_id) DO UPDATE
-		SET can_read = EXCLUDED.can_read, can_write = EXCLUDED.can_write
+		SET can_read = EXCLUDED.can_read, can_write = EXCLUDED.can_write,
+		    can_inventory_write = EXCLUDED.can_inventory_write
 		WHERE current_grant.account_id = EXCLUDED.account_id AND current_grant.subject = EXCLUDED.subject
 		  AND current_grant.resource = EXCLUDED.resource AND current_grant.revoked_at IS NULL
 		  AND (NOT EXCLUDED.can_read OR current_grant.can_read)
 		  AND (NOT EXCLUDED.can_write OR current_grant.can_write)
+		  AND (NOT EXCLUDED.can_inventory_write OR current_grant.can_inventory_write)
 		RETURNING account_id`,
-		ownerAccountID, binding.Issuer, binding.Subject, binding.ClientID, binding.Resource, read, write,
+		ownerAccountID, binding.Issuer, binding.Subject, binding.ClientID, binding.Resource, read, write, inventoryWrite,
 	).Scan(&accountID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Grant{}, ErrGrantDenied
@@ -69,7 +72,7 @@ func (s *GrantStore) Set(ctx context.Context, ownerAccountID string, binding Gra
 	if err != nil {
 		return Grant{}, err
 	}
-	return grantWithScopes(accountID, read, write), nil
+	return grantWithScopes(accountID, read, write, inventoryWrite), nil
 }
 
 func (s *GrantStore) Revoke(ctx context.Context, ownerAccountID string, binding GrantBinding) error {
@@ -95,9 +98,9 @@ func (s *GrantStore) Revoke(ctx context.Context, ownerAccountID string, binding 
 // Resolve reads the current grant for a verified principal and intersects the scopes.
 func (s *GrantStore) Resolve(ctx context.Context, resource string, principal Principal) (Grant, error) {
 	var accountID string
-	var read, write, revoked bool
+	var read, write, inventoryWrite, revoked bool
 	err := s.db.QueryRow(ctx, `
-		SELECT owner_grant.account_id, owner_grant.can_read, owner_grant.can_write,
+		SELECT owner_grant.account_id, owner_grant.can_read, owner_grant.can_write, owner_grant.can_inventory_write,
 		       owner_grant.revoked_at IS NOT NULL
 		FROM mcp_grants AS owner_grant
 		JOIN account_identities AS identity ON identity.issuer = owner_grant.issuer
@@ -105,7 +108,7 @@ func (s *GrantStore) Resolve(ctx context.Context, resource string, principal Pri
 		WHERE owner_grant.issuer = $1 AND owner_grant.subject = $2
 		  AND owner_grant.client_id = $3 AND owner_grant.resource = $4`,
 		principal.Issuer, principal.Subject, principal.ClientID, resource,
-	).Scan(&accountID, &read, &write, &revoked)
+	).Scan(&accountID, &read, &write, &inventoryWrite, &revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Grant{}, ErrGrantDenied
 	}
@@ -120,6 +123,7 @@ func (s *GrantStore) Resolve(ctx context.Context, resource string, principal Pri
 		accountID,
 		read && slices.Contains(principal.Scopes, ScopeRead),
 		write && slices.Contains(principal.Scopes, ScopeWrite),
+		inventoryWrite && slices.Contains(principal.Scopes, ScopeInventoryWrite),
 	)
 	if len(grant.Scopes) == 0 {
 		return Grant{}, ErrInsufficientGrantScope
@@ -127,36 +131,44 @@ func (s *GrantStore) Resolve(ctx context.Context, resource string, principal Pri
 	return grant, nil
 }
 
-func grantScopes(scopes []string) (read, write bool, err error) {
-	if len(scopes) == 0 || len(scopes) > 2 {
-		return false, false, ErrInvalidGrantScopes
+func grantScopes(scopes []string) (read, write, inventoryWrite bool, err error) {
+	if len(scopes) == 0 || len(scopes) > 3 {
+		return false, false, false, ErrInvalidGrantScopes
 	}
 	for _, scope := range scopes {
 		switch scope {
 		case ScopeRead:
 			if read {
-				return false, false, ErrInvalidGrantScopes
+				return false, false, false, ErrInvalidGrantScopes
 			}
 			read = true
 		case ScopeWrite:
 			if write {
-				return false, false, ErrInvalidGrantScopes
+				return false, false, false, ErrInvalidGrantScopes
 			}
 			write = true
+		case ScopeInventoryWrite:
+			if inventoryWrite {
+				return false, false, false, ErrInvalidGrantScopes
+			}
+			inventoryWrite = true
 		default:
-			return false, false, ErrInvalidGrantScopes
+			return false, false, false, ErrInvalidGrantScopes
 		}
 	}
-	return read, write, nil
+	return read, write, inventoryWrite, nil
 }
 
-func grantWithScopes(accountID string, read, write bool) Grant {
+func grantWithScopes(accountID string, read, write, inventoryWrite bool) Grant {
 	grant := Grant{AccountID: accountID}
 	if read {
 		grant.Scopes = append(grant.Scopes, ScopeRead)
 	}
 	if write {
 		grant.Scopes = append(grant.Scopes, ScopeWrite)
+	}
+	if inventoryWrite {
+		grant.Scopes = append(grant.Scopes, ScopeInventoryWrite)
 	}
 	return grant
 }

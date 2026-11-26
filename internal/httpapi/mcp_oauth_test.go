@@ -54,7 +54,7 @@ func TestOAuthMCPMetadataAndChallenge(t *testing.T) {
 	wantMetadata := protectedResourceMetadata{
 		Resource:             origin + "/mcp",
 		AuthorizationServers: []string{issuer},
-		ScopesSupported:      []string{"meals:read", "meals:write"},
+		ScopesSupported:      []string{"meals:read", "meals:write", "inventory:write"},
 	}
 	if !reflect.DeepEqual(metadata, wantMetadata) {
 		t.Fatalf("metadata = %+v, want %+v", metadata, wantMetadata)
