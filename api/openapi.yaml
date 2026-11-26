@@ -309,6 +309,105 @@ paths:
                   code: {type: string, const: product_not_found}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/products/{id}/package-readings:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    post:
+      operationId: recordPackageReading
+      summary: Разобрать и сохранить сведения с упаковки товара
+      description: |
+        Принимает распознанный или переписанный текст панелей упаковки. Адрес изображения
+        хранится как источник. Результат содержит кандидатов из явно напечатанных значений
+        и строки для проверки. Состав товара и записи питания не меняются.
+        Ключ действует для записей разбора упаковки в пределах аккаунта. Повтор с тем же
+        ключом и теми же данными возвращает сохранённую запись.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 640 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PackageReadingInput'
+      responses:
+        '201':
+          description: Сохранённый результат разбора.
+          headers:
+            Location:
+              description: Относительный путь сохранённого разбора.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PackageReading'
+        '400':
+          description: Некорректное тело, поле упаковки или ключ операции.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Товар или версия состава недоступны для этой записи.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, enum: [product_not_found, composition_version_not_found]}
+        '409':
+          description: Известный штрихкод или фасовка не совпадают с данными упаковки, либо ключ уже использован с другими данными.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, enum: [package_identity_mismatch, operation_id_reused]}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/products/{id}/package-readings/{reading_id}:
+    get:
+      operationId: getPackageReading
+      summary: Прочитать сохранённый разбор упаковки своего товара
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: reading_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Сохранённый результат со ссылками на строки этикетки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PackageReading'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или разбор недоступен для товара и аккаунта.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: package_reading_not_found}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/receipts:
     post:
       operationId: createReceipt
@@ -1783,6 +1882,119 @@ components:
         name: {type: string, maxLength: 160}
         identity:
           $ref: '#/components/schemas/ProductIdentity'
+    PackageLabelPanel:
+      type: object
+      required: [side, source_url, text]
+      additionalProperties: false
+      properties:
+        side: {type: string, enum: [front, back, side]}
+        source_url:
+          type: string
+          format: uri
+          pattern: '^[Hh][Tt][Tt][Pp][Ss]?://'
+          maxLength: 2048
+          description: Ссылка на изображение панели. Сервер её не загружает.
+        text:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: Текст панели. Переносы строк сохраняются для ссылок на этикетку.
+        image_sha256:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+          description: SHA-256 исходного изображения, если хэш известен отправителю.
+    PackageLabelClaim:
+      type: object
+      additionalProperties: false
+      required: [panel_index, line_number, quote, nutrient_code, status]
+      properties:
+        panel_index:
+          type: integer
+          minimum: 1
+          maximum: 6
+          description: Номер панели в переданном массиве, начиная с 1.
+        line_number:
+          type: integer
+          minimum: 1
+          description: Номер строки внутри текста панели, начиная с 1.
+        quote: {type: string}
+        nutrient_code: {type: string, pattern: '^[a-z][a-z0-9_]{0,63}$'}
+        status: {type: string, enum: [extracted, needs_review]}
+        reason: {type: string, enum: [basis_missing, ambiguous_basis, unsupported_or_ambiguous_amount]}
+        unit: {type: string, enum: [g, mg, ug, kcal, kj]}
+        amount_milli: {type: integer, format: int64, minimum: 0}
+        min_milli: {type: integer, format: int64, minimum: 0}
+        max_milli: {type: integer, format: int64, minimum: 0}
+        basis_milli: {type: integer, format: int64, minimum: 1}
+        basis_unit: {type: string, enum: [g, ml, serving, package, piece]}
+      description: |
+        Числа представлены в тысячных долях своей единицы. Значение 25000 с единицей ug
+        означает 25 мкг. Для однозначного значения возвращается amount_milli, для
+        напечатанного диапазона возвращаются min_milli и max_milli.
+      if:
+        properties:
+          status: {const: extracted}
+      then:
+        required: [unit, basis_milli, basis_unit]
+        oneOf:
+          - required: [amount_milli]
+            not:
+              anyOf:
+                - required: [min_milli]
+                - required: [max_milli]
+          - required: [min_milli, max_milli]
+            not: {required: [amount_milli]}
+        not: {required: [reason]}
+      else:
+        required: [reason]
+        not:
+          anyOf:
+            - required: [unit]
+            - required: [amount_milli]
+            - required: [min_milli]
+            - required: [max_milli]
+            - required: [basis_milli]
+            - required: [basis_unit]
+    PackageReadingFields:
+      type: object
+      required: [package_revision, identity, panels]
+      properties:
+        package_revision:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Явный идентификатор редакции упаковки от отправителя.
+        identity:
+          $ref: '#/components/schemas/ProductIdentity'
+          required: [variant]
+          description: Фасовка обязательна. Если в карточке указан штрихкод, он должен совпасть.
+        panels:
+          type: array
+          minItems: 1
+          maxItems: 6
+          items:
+            $ref: '#/components/schemas/PackageLabelPanel'
+        composition_version_id:
+          type: string
+          format: uuid
+          description: Ссылка на уже существующую версию состава этого товара, если она известна.
+    PackageReadingInput:
+      $ref: '#/components/schemas/PackageReadingFields'
+      unevaluatedProperties: false
+    PackageReading:
+      allOf:
+        - $ref: '#/components/schemas/PackageReadingFields'
+        - type: object
+          required: [id, product_id, recorded_at, claims]
+          properties:
+            id: {type: string, format: uuid}
+            product_id: {type: string, format: uuid}
+            recorded_at: {type: string, format: date-time}
+            claims:
+              type: array
+              items:
+                $ref: '#/components/schemas/PackageLabelClaim'
+      unevaluatedProperties: false
     PurchasedProductResolution:
       type: object
       required: [status, candidates]
@@ -2401,6 +2613,8 @@ components:
             - counted_at
             - line_total_kopecks
             - identity
+            - package_revision
+            - panels
             - receipt_id
             - item_position
             - lot_id
