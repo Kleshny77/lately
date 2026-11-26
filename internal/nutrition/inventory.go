@@ -26,13 +26,14 @@ type ReceiveStockLot struct {
 }
 
 type StockLot struct {
-	ID                     string    `json:"id"`
-	ReceiptID              string    `json:"receipt_id"`
-	ItemPosition           int       `json:"item_position"`
-	ReceivedQuantityMilli  int64     `json:"received_quantity_milli"`
-	RemainingQuantityMilli int64     `json:"remaining_quantity_milli"`
-	QuantityUnit           string    `json:"quantity_unit"`
-	ReceivedAt             time.Time `json:"received_at"`
+	ID                     string               `json:"id"`
+	ReceiptID              string               `json:"receipt_id,omitempty"`
+	ItemPosition           int                  `json:"item_position,omitempty"`
+	ReceivedQuantityMilli  int64                `json:"received_quantity_milli"`
+	RemainingQuantityMilli int64                `json:"remaining_quantity_milli"`
+	QuantityUnit           string               `json:"quantity_unit"`
+	ReceivedAt             time.Time            `json:"received_at"`
+	ManualPurchase         *ManualStockPurchase `json:"manual_purchase,omitempty"`
 }
 
 type StockDebit struct {
@@ -51,13 +52,17 @@ func (debit StockDebit) validate(fieldPrefix string) error {
 	return nil
 }
 
-const stockLotColumns = `id::text, receipt_id::text, item_position, received_quantity_milli,
-	remaining_quantity_milli, quantity_unit, received_at`
+const stockLotBaseColumns = `id::text, COALESCE(receipt_id::text, ''), COALESCE(item_position, 0),
+	received_quantity_milli, remaining_quantity_milli, quantity_unit, received_at`
+const receiptStockLotColumns = stockLotBaseColumns + `, NULL::text, NULL::text, NULL::timestamptz`
+const stockLotColumns = stockLotBaseColumns + `, manual_product_id::text, manual_name, manual_purchased_at`
 
 func readStockLot(row pgx.Row) (StockLot, error) {
 	var lot StockLot
+	var manualProductID, manualName *string
+	var manualPurchasedAt *time.Time
 	err := row.Scan(&lot.ID, &lot.ReceiptID, &lot.ItemPosition, &lot.ReceivedQuantityMilli,
-		&lot.RemainingQuantityMilli, &lot.QuantityUnit, &lot.ReceivedAt)
+		&lot.RemainingQuantityMilli, &lot.QuantityUnit, &lot.ReceivedAt, &manualProductID, &manualName, &manualPurchasedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return StockLot{}, ErrStockLotNotFound
 	}
@@ -65,6 +70,9 @@ func readStockLot(row pgx.Row) (StockLot, error) {
 		return StockLot{}, err
 	}
 	lot.ReceivedAt = lot.ReceivedAt.UTC()
+	if manualProductID != nil {
+		lot.ManualPurchase = &ManualStockPurchase{ProductID: *manualProductID, Name: *manualName, PurchasedAt: manualPurchasedAt.UTC()}
+	}
 	return lot, nil
 }
 
@@ -101,7 +109,7 @@ func saveStockLot(ctx context.Context, tx pgx.Tx, account string, input ReceiveS
 		JOIN food_receipts r ON (r.account_id, r.id) = (i.account_id, i.receipt_id)
 		WHERE i.account_id = $1 AND i.receipt_id = $2 AND i.position = $3
 		  AND r.purchased_at <= transaction_timestamp()
-		ON CONFLICT (account_id, receipt_id, item_position) DO NOTHING RETURNING `+stockLotColumns,
+		ON CONFLICT (account_id, receipt_id, item_position) DO NOTHING RETURNING `+receiptStockLotColumns,
 		account, input.ReceiptID, input.ItemPosition)
 	lot, err := readStockLot(row)
 	if err == nil {
@@ -113,7 +121,7 @@ func saveStockLot(ctx context.Context, tx pgx.Tx, account string, input ReceiveS
 
 	// A conflict can wait on a concurrent insert. The next statement sees
 	// the committed lot, including any depletion since it was received.
-	lot, err = readStockLot(tx.QueryRow(ctx, `SELECT `+stockLotColumns+` FROM inventory_lots
+	lot, err = readStockLot(tx.QueryRow(ctx, `SELECT `+receiptStockLotColumns+` FROM inventory_lots
 		WHERE account_id = $1 AND receipt_id = $2 AND item_position = $3`,
 		account, input.ReceiptID, input.ItemPosition))
 	if !errors.Is(err, ErrStockLotNotFound) {

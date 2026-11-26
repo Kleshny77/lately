@@ -44,23 +44,52 @@ func (s *Store) CreateProduct(ctx context.Context, account, name string) (Produc
 }
 
 func (s *Store) CreateProductCard(ctx context.Context, account string, input CreateProduct) (Product, error) {
-	name := strings.TrimSpace(input.Name)
-	if !validProductName(name) {
-		return Product{}, ErrInvalidProduct
-	}
-	if input.Identity == nil {
-		// Creating a name-only card also works before the identity columns exist.
-		var product Product
-		err := s.db.QueryRow(ctx, `INSERT INTO food_products (account_id, name)
-			VALUES ($1, $2) RETURNING id::text, name`, account, name).Scan(&product.ID, &product.Name)
-		return product, err
-	}
-	identity, err := normalizeProductIdentity(input.Identity)
+	input, err := normalizeProductCard(input)
 	if err != nil {
 		return Product{}, err
 	}
-	product, err := readProduct(s.db.QueryRow(ctx, `INSERT INTO food_products (account_id, name, identity, variant_key)
-		VALUES ($1, $2, $3, $4) RETURNING id::text, name, identity`, account, name, identity, variantKey(identity.Variant)))
+	if input.Identity == nil {
+		return saveProductCard(ctx, s.db.QueryRow, account, input)
+	}
+	var product Product
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Manual purchases check for a competing identity before creating a card.
+		if err := lockAccountWrites(ctx, tx, account); err != nil {
+			return err
+		}
+		var err error
+		product, err = saveProductCard(ctx, tx.QueryRow, account, input)
+		return err
+	})
+	if err != nil {
+		return Product{}, err
+	}
+	return product, nil
+}
+
+func normalizeProductCard(input CreateProduct) (CreateProduct, error) {
+	input.Name = strings.TrimSpace(input.Name)
+	if !validProductName(input.Name) {
+		return CreateProduct{}, ErrInvalidProduct
+	}
+	identity, err := normalizeProductIdentity(input.Identity)
+	if err != nil {
+		return CreateProduct{}, err
+	}
+	input.Identity = identity
+	return input, nil
+}
+
+func saveProductCard(ctx context.Context, queryRow func(context.Context, string, ...any) pgx.Row, account string, input CreateProduct) (Product, error) {
+	if input.Identity == nil {
+		// Creating a name-only card also works before the identity columns exist.
+		var product Product
+		err := queryRow(ctx, `INSERT INTO food_products (account_id, name)
+			VALUES ($1, $2) RETURNING id::text, name`, account, input.Name).Scan(&product.ID, &product.Name)
+		return product, err
+	}
+	product, err := readProduct(queryRow(ctx, `INSERT INTO food_products (account_id, name, identity, variant_key)
+		VALUES ($1, $2, $3, $4) RETURNING id::text, name, identity`, account, input.Name, input.Identity, variantKey(input.Identity.Variant)))
 	var dbError *pgconn.PgError
 	if errors.As(err, &dbError) && dbError.ConstraintName == "food_products_account_gtin_idx" {
 		return Product{}, ErrProductGTINConflict

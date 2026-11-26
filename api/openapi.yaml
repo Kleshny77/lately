@@ -624,7 +624,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StockLot'
+                $ref: '#/components/schemas/ReceiptStockLot'
         '201':
           description: Поступление подтверждено в полном объёме.
           headers:
@@ -633,7 +633,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StockLot'
+                $ref: '#/components/schemas/ReceiptStockLot'
         '400':
           description: Некорректное тело запроса, UUID чека или номер позиции.
           content:
@@ -663,6 +663,73 @@ paths:
                 additionalProperties: false
                 properties:
                   code: {type: string, const: receipt_in_future}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/inventory/lots/manual:
+    post:
+      operationId: receiveManualStockLot
+      summary: Записать подтверждённую покупку без чека
+      description: |
+        Принимает ID выбранного товара или карточку с подтверждённой идентичностью.
+        Укажите фактическое количество поступления и дату покупки. Сохранение партии
+        ставит товар в очередь фонового поиска нутриентов. Повтор с тем же ключом
+        и теми же данными возвращает текущий остаток сохранённой партии.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateManualStockLot'
+      responses:
+        '200':
+          description: Повтор запроса. Возвращается та же партия с текущим остатком.
+          headers:
+            Location:
+              $ref: '#/components/headers/StockLotLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManualStockLot'
+        '201':
+          description: Покупка и поступление сохранены.
+          headers:
+            Location:
+              $ref: '#/components/headers/StockLotLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManualStockLot'
+        '400':
+          description: Некорректное тело, ключ операции или поле покупки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Выбранный товар отсутствует или недоступен аккаунту.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: product_not_found}
+        '409':
+          description: Товар требует уточнения, время покупки ещё не наступило или ключ уже использован с другими данными.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, enum: [manual_product_unresolved, purchase_in_future, operation_id_reused]}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/inventory/lots/{id}:
@@ -1816,11 +1883,11 @@ components:
         scopes:
           type: array
           minItems: 1
-          maxItems: 2
+          maxItems: 3
           uniqueItems: true
           items:
             type: string
-            enum: ['meals:read', 'meals:write']
+            enum: ['meals:read', 'meals:write', 'inventory:write']
           example: ['meals:read']
     SyncCursor:
       type: string
@@ -2467,14 +2534,59 @@ components:
       properties:
         receipt_id: {type: string, format: uuid}
         item_position: {type: integer, minimum: 1, maximum: 100}
+    CreateManualStockLot:
+      type: object
+      required: [purchased_at, quantity_milli, quantity_unit]
+      additionalProperties: false
+      oneOf:
+        - required: [product_id]
+        - required: [product]
+      properties:
+        product_id: {type: string, format: uuid}
+        product:
+          $ref: '#/components/schemas/CreateProduct'
+          required: [identity]
+          description: Точный штрихкод известного товара или подтверждённая полная фасовка.
+          properties:
+            identity:
+              properties:
+                variant:
+                  properties:
+                    package_quantity_milli: {maximum: 9007199254740991}
+        purchased_at: {type: string, format: date-time}
+        quantity_milli:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740991
+          description: Количество поступления в тысячных долях выбранной единицы.
+        quantity_unit:
+          $ref: '#/components/schemas/StockQuantityUnit'
     StockLot:
       type: object
-      required: [id, receipt_id, item_position, received_quantity_milli, remaining_quantity_milli, quantity_unit, received_at]
+      required: [id, received_quantity_milli, remaining_quantity_milli, quantity_unit, received_at]
       additionalProperties: false
+      oneOf:
+        - required: [receipt_id, item_position]
+          not: {required: [manual_purchase]}
+        - required: [manual_purchase]
+          not:
+            anyOf:
+              - required: [receipt_id]
+              - required: [item_position]
       properties:
         id: {type: string, format: uuid}
         receipt_id: {type: string, format: uuid}
         item_position: {type: integer, minimum: 1, maximum: 100}
+        manual_purchase:
+          type: object
+          required: [product_id, name, purchased_at]
+          additionalProperties: false
+          properties:
+            product_id: {type: string, format: uuid}
+            name:
+              $ref: '#/components/schemas/ProductName'
+            purchased_at: {type: string, format: date-time}
         received_quantity_milli:
           $ref: '#/components/schemas/StockQuantityMilli'
         remaining_quantity_milli:
@@ -2483,6 +2595,12 @@ components:
         quantity_unit:
           $ref: '#/components/schemas/StockQuantityUnit'
         received_at: {type: string, format: date-time}
+    ReceiptStockLot:
+      $ref: '#/components/schemas/StockLot'
+      required: [receipt_id, item_position]
+    ManualStockLot:
+      $ref: '#/components/schemas/StockLot'
+      required: [manual_purchase]
     StockQuantityMilli:
       type: integer
       format: int64
@@ -2841,6 +2959,8 @@ components:
             - counted_at
             - line_total_kopecks
             - identity
+            - product_id
+            - product
             - package_revision
             - panels
             - receipt_id

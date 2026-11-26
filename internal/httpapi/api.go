@@ -63,6 +63,7 @@ func NewHandlerWithNutrientSource(store *nutrition.Store, sessions sessions, nut
 	mux.HandleFunc("POST /v1/receipts", api.withSession(api.createReceipt))
 	mux.HandleFunc("GET /v1/receipts/{id}", api.withSession(api.getReceipt))
 	mux.HandleFunc("POST /v1/inventory/lots", api.withSession(api.receiveStockLot))
+	mux.HandleFunc("POST /v1/inventory/lots/manual", api.withSession(api.receiveManualStockLot))
 	mux.HandleFunc("GET /v1/inventory/lots/{id}", api.withSession(api.getStockLot))
 	mux.HandleFunc("POST /v1/inventory/lots/{id}/adjustments", api.withSession(api.adjustStockLot))
 	mux.HandleFunc("GET /v1/inventory/current", api.withSession(api.getCurrentInventory))
@@ -131,6 +132,10 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusNotFound, apiError{Code: "receipt_item_not_found"}
 	case errors.Is(err, nutrition.ErrReceiptInFuture):
 		return http.StatusConflict, apiError{Code: "receipt_in_future"}
+	case errors.Is(err, nutrition.ErrManualPurchaseInFuture):
+		return http.StatusConflict, apiError{Code: "purchase_in_future"}
+	case errors.Is(err, nutrition.ErrManualProductUnresolved):
+		return http.StatusConflict, apiError{Code: "manual_product_unresolved"}
 	case errors.Is(err, nutrition.ErrStockLotNotFound):
 		return http.StatusNotFound, apiError{Code: "stock_lot_not_found"}
 	case errors.Is(err, nutrition.ErrStockCountNotFound):

@@ -194,3 +194,78 @@ func TestMCPGrantLifecycle(t *testing.T) {
 		t.Fatalf("grant operations changed meals or sync cursor: snapshot=%+v err=%v", snapshot, err)
 	}
 }
+
+func TestMCPInventoryGrantIsIndependentAndCanOnlyNarrow(t *testing.T) {
+	ctx := t.Context()
+	pool := openGrantTestPool(t, ctx)
+	store := nutrition.NewStore(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const owner = "inventory-grant-owner"
+	if err := store.EnsureAccount(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	binding := mcpauth.GrantBinding{Issuer: "https://issuer.example.test", Subject: "owner-subject",
+		ClientID: "inventory-client", Resource: "https://mcp.example.test/mcp"}
+	if _, err := pool.Exec(ctx, `INSERT INTO account_identities (issuer, subject, account_id) VALUES ($1,$2,$3)`,
+		binding.Issuer, binding.Subject, owner); err != nil {
+		t.Fatal(err)
+	}
+	grants := mcpauth.NewGrantStore(pool)
+	all := []string{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite}
+	principal := mcpauth.Principal{Issuer: binding.Issuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: all}
+	grant, err := grants.Set(ctx, owner, binding, []string{mcpauth.ScopeInventoryWrite, mcpauth.ScopeWrite, mcpauth.ScopeRead})
+	if err != nil || !reflect.DeepEqual(grant.Scopes, all) {
+		t.Fatalf("initial grant %+v: %v", grant, err)
+	}
+	principal.Scopes = []string{mcpauth.ScopeInventoryWrite}
+	grant, err = grants.Resolve(ctx, binding.Resource, principal)
+	if err != nil || !reflect.DeepEqual(grant.Scopes, principal.Scopes) {
+		t.Fatalf("inventory-only token %+v: %v", grant, err)
+	}
+	if _, err := grants.Set(ctx, owner, binding, []string{mcpauth.ScopeRead, mcpauth.ScopeWrite}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.Resolve(ctx, binding.Resource, principal); !errors.Is(err, mcpauth.ErrInsufficientGrantScope) {
+		t.Fatalf("removed inventory permission still effective: %v", err)
+	}
+	if _, err := grants.Set(ctx, owner, binding, all); !errors.Is(err, mcpauth.ErrGrantDenied) {
+		t.Fatalf("inventory permission widened: %v", err)
+	}
+	inventoryBinding := binding
+	inventoryBinding.ClientID = "inventory-only-client"
+	if _, err := grants.Set(ctx, owner, inventoryBinding, []string{mcpauth.ScopeInventoryWrite}); err != nil {
+		t.Fatal(err)
+	}
+	principal.ClientID = inventoryBinding.ClientID
+	principal.Scopes = []string{mcpauth.ScopeRead, mcpauth.ScopeWrite}
+	if _, err := grants.Resolve(ctx, inventoryBinding.Resource, principal); !errors.Is(err, mcpauth.ErrInsufficientGrantScope) {
+		t.Fatalf("meal-only token acquired inventory permission: %v", err)
+	}
+	principal.Scopes = all
+	grant, err = grants.Resolve(ctx, inventoryBinding.Resource, principal)
+	if err != nil || !reflect.DeepEqual(grant.Scopes, []string{mcpauth.ScopeInventoryWrite}) {
+		t.Fatalf("inventory-only grant %+v: %v", grant, err)
+	}
+	principal.Subject = "different-subject"
+	if _, err := grants.Resolve(ctx, inventoryBinding.Resource, principal); !errors.Is(err, mcpauth.ErrGrantDenied) {
+		t.Fatalf("foreign subject acquired inventory permission: %v", err)
+	}
+	principal.Subject = binding.Subject
+	if err := grants.Revoke(ctx, owner, inventoryBinding); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.Resolve(ctx, inventoryBinding.Resource, principal); !errors.Is(err, mcpauth.ErrGrantRevoked) {
+		t.Fatalf("inventory permission survived revocation: %v", err)
+	}
+	if _, err := grants.Set(ctx, owner, inventoryBinding, []string{mcpauth.ScopeInventoryWrite}); !errors.Is(err, mcpauth.ErrGrantDenied) {
+		t.Fatalf("revoked inventory permission restored: %v", err)
+	}
+	for _, scopes := range [][]string{{mcpauth.ScopeInventoryWrite, mcpauth.ScopeInventoryWrite},
+		{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite, "profile"}} {
+		if _, err := grants.Set(ctx, owner, binding, scopes); !errors.Is(err, mcpauth.ErrInvalidGrantScopes) {
+			t.Fatalf("invalid inventory scopes accepted: %v", err)
+		}
+	}
+}
