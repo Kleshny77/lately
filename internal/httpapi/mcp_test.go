@@ -119,17 +119,27 @@ func TestReadOneMealThroughMCP(t *testing.T) {
 	}
 
 	zero, positive := 0, 12500
+	product, err := store.CreateProductCard(t.Context(), owner, nutrition.CreateProduct{Name: "Тестовый попкорн"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name    string
-		protein *int
+		name      string
+		protein   *int
+		productID *string
+		estimate  *nutrition.ProteinEstimate
 	}{
 		{name: "unknown"},
 		{name: "zero", protein: &zero},
 		{name: "known", protein: &positive},
+		{name: "estimated", productID: &product.ID, estimate: &nutrition.ProteinEstimate{
+			ProteinMgPer100g: &positive, SourceURL: "https://example.test/reference",
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meal, err := store.Create(t.Context(), owner, "mcp-"+tc.name, nutrition.CreateMeal{
 				Name: "Тестовый попкорн", Date: "2026-11-24", Grams: 56, ProteinMgPer100g: tc.protein,
+				ProductID: tc.productID, ProteinEstimate: tc.estimate,
 			})
 			if err != nil {
 				t.Fatal(err)

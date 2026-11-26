@@ -377,6 +377,53 @@ paths:
                   code: {type: string, const: product_identity_required}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/products/{id}/composition-versions:
+    post:
+      operationId: confirmProductComposition
+      summary: Подтвердить состав своего товара
+      description: Точечное значение белка на 100 г обновляет ожидающие подтверждения приёмы этого товара. ID и время приёма сохраняются, ревизия увеличивается. Повтор команды возвращает ту же версию состава.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 64 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmProductComposition'
+      responses:
+        '201':
+          description: Подтверждённая версия состава, включая повтор той же команды.
+          headers:
+            Location:
+              schema: {type: string}
+              description: Путь для чтения сохранённой версии.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductComposition'
+        '400':
+          description: Некорректный ключ команды, тело или поле состава.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Карточка товара недоступна.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductNotFoundError'
+        '409':
+          $ref: '#/components/responses/OperationKeyReused'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/products/{id}/composition-versions/{version_id}:
     get:
       operationId: getProductComposition
@@ -1162,6 +1209,8 @@ paths:
         Создаёт приём пищи с версией 1. Повтор принятой команды возвращает
         исходный ответ 201 с тем же `Location`. Для примера подойдёт ключ `demo-meal-1`.
         При переданном `composition_version_id` белок берётся из выбранной версии состава.
+        `product_id` связывает приём с карточкой. Пока нет подтверждённого значения,
+        используется переданная оценка или доступное численное значение фонового поиска.
         При переданном `stock_debit` списывает указанное количество из выбранной партии.
         Масса порции и количество списания задаются независимо.
         Поле `stock_debit_pending_reason` позволяет записать приём пищи сразу и отложить списание.
@@ -1170,7 +1219,7 @@ paths:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
-        description: Один объект JSON размером до 4096 байт.
+        description: Один объект JSON размером до 32 КиБ.
         content:
           application/json:
             schema:
@@ -1182,6 +1231,13 @@ paths:
                 value: {name: Тестовый чай, date: '2026-11-24', grams: 200}
               fromComposition:
                 value: {name: Тестовый йогурт, date: '2026-11-24', grams: 150, composition_version_id: '9d625080-e84a-4d42-9233-39e75da43b90'}
+              withProductEstimate:
+                value:
+                  name: Тестовый йогурт
+                  date: '2026-11-24'
+                  grams: 100
+                  product_id: 9faa81b5-8808-4650-8a74-da9bdfdfb019
+                  protein_estimate: {protein_mg_per_100g: 4800, source_url: 'https://example.test/reference'}
               withPendingStockDebit:
                 value: {name: Тестовый творог, date: '2026-11-24', grams: 180, stock_debit_pending_reason: lot_unknown}
       responses:
@@ -1207,11 +1263,12 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: Версия состава или партия недоступна аккаунту.
+          description: Товар, версия состава или партия недоступны аккаунту.
           content:
             application/json:
               schema:
                 oneOf:
+                  - $ref: '#/components/schemas/ProductNotFoundError'
                   - $ref: '#/components/schemas/CompositionVersionNotFoundError'
                   - $ref: '#/components/schemas/StockLotNotFoundError'
         '409':
@@ -1236,12 +1293,13 @@ paths:
         Сохраняет исходное описание порции и диапазон количества в выбранной мере.
         Источник массы относится к одной мере этого продукта. При наличии источника
         вычисляются границы массы. При наличии точечного белка на 100 г вычисляется
-        отдельный диапазон белка. Повтор принятой команды возвращает исходный ответ 201.
+        отдельный диапазон белка. Для указанного товара допускается справочная
+        оценка белка до подтверждения состава. Повтор принятой команды возвращает исходный ответ 201.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
-        description: Один объект JSON размером до 16 КиБ.
+        description: Один объект JSON размером до 64 КиБ.
         content:
           application/json:
             schema:
@@ -1309,11 +1367,13 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: Версия состава недоступна аккаунту.
+          description: Товар или версия состава недоступны аккаунту.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CompositionVersionNotFoundError'
+                oneOf:
+                  - $ref: '#/components/schemas/ProductNotFoundError'
+                  - $ref: '#/components/schemas/CompositionVersionNotFoundError'
         '409':
           $ref: '#/components/responses/OperationKeyReused'
         '500':
@@ -1653,7 +1713,15 @@ paths:
                 $ref: '#/components/schemas/NutritionDay'
               examples:
                 partialProtein:
-                  value: {date: '2026-11-24', meal_count: 2, meals_with_protein: 1, known_protein_mg: 3500}
+                  value: {date: '2026-11-24', meal_count: 2, meals_with_protein: 1, known_protein_mg: 3500, total_protein_mg: {min: 3500, max: 3500}}
+                includesEstimate:
+                  value:
+                    date: '2026-11-24'
+                    meal_count: 2
+                    meals_with_protein: 1
+                    known_protein_mg: 3500
+                    estimated_protein_mg: {min: 4800, max: 4800}
+                    total_protein_mg: {min: 8300, max: 8300}
                 emptyDay:
                   value: {date: '2026-11-25', meal_count: 0, meals_with_protein: 0, known_protein_mg: null}
         '400':
@@ -2180,6 +2248,23 @@ components:
         amount_milli: {type: integer, format: int64, minimum: 0}
         basis_unit: {type: string, const: g}
         basis_milli: {type: integer, const: 100000}
+    ConfirmProductComposition:
+      type: object
+      required: [source_url, nutrients]
+      additionalProperties: false
+      properties:
+        source_url:
+          type: string
+          format: uri
+          pattern: '^[Hh][Tt][Tt][Pp][Ss]?://'
+          maxLength: 2048
+          description: Ссылка на источник подтверждённых значений.
+        nutrients:
+          type: array
+          minItems: 1
+          description: Каждый код нутриента передаётся один раз.
+          items:
+            $ref: '#/components/schemas/ProductCompositionNutrient'
     ProductComposition:
       type: object
       required: [id, product_id, source_url, recorded_at, nutrients]
@@ -2761,6 +2846,8 @@ components:
         properties:
           stock_debit: {type: object}
           stock_debit_pending_reason: {type: string}
+      allOf:
+        - $ref: '#/components/schemas/ProductProteinRules'
       properties:
         name:
           type: string
@@ -2782,6 +2869,14 @@ components:
             Белок берётся из точечного значения в граммах или миллиграммах на 100 г
             и округляется до целого миллиграмма на 100 г. Если подходящего значения нет,
             порция сохраняется с неизвестным белком.
+        product_id:
+          type: [string, 'null']
+          format: uuid
+          description: Свой товар, для которого используется последнее подтверждённое значение или доступная оценка.
+        protein_estimate:
+          oneOf:
+            - $ref: '#/components/schemas/ProteinEstimate'
+            - type: 'null'
         stock_debit:
           oneOf:
             - $ref: '#/components/schemas/StockDebit'
@@ -2801,6 +2896,8 @@ components:
         properties:
           composition_version_id: {type: string}
           protein_mg_per_100g: {type: integer}
+      allOf:
+        - $ref: '#/components/schemas/ProductProteinRules'
       properties:
         name:
           type: string
@@ -2816,6 +2913,44 @@ components:
           oneOf:
             - $ref: '#/components/schemas/MealId'
             - type: 'null'
+        product_id:
+          type: [string, 'null']
+          format: uuid
+          description: Свой товар, для которого используется последнее подтверждённое значение или доступная оценка.
+        protein_estimate:
+          oneOf:
+            - $ref: '#/components/schemas/ProteinEstimate'
+            - type: 'null'
+    ProductProteinRules:
+      if:
+        required: [product_id]
+        properties:
+          product_id: {type: string}
+      then:
+        properties:
+          composition_version_id: {type: 'null'}
+          protein_mg_per_100g: {type: 'null'}
+      else:
+        properties:
+          protein_estimate: {type: 'null'}
+    ProductNotFoundError:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: {type: string, const: product_not_found}
+    ProteinEstimate:
+      type: object
+      required: [protein_mg_per_100g, source_url]
+      additionalProperties: false
+      description: Оценка белка из справочного источника.
+      properties:
+        protein_mg_per_100g: {type: integer, minimum: 0, maximum: 100000}
+        source_url:
+          type: string
+          format: uri
+          pattern: '^[Hh][Tt][Tt][Pp][Ss]?://'
+          maxLength: 2048
     HouseholdPortionFields:
       type: object
       required: [unit, quantity_min_milli, quantity_max_milli, source_text]
@@ -2922,7 +3057,7 @@ components:
         recorded_at:
           type: string
           format: date-time
-          description: Время создания записи в UTC. Исправление массы его не меняет.
+          description: Время создания записи в UTC, общее для всех её ревизий.
         grams:
           $ref: '#/components/schemas/PortionGrams'
           description: Масса порции в граммах. Для порции готового блюда поле присутствует при известной положительной массе.
@@ -2931,13 +3066,20 @@ components:
         protein_mg:
           type: [integer, 'null']
           minimum: 0
-          description: Белок порции в миллиграммах. `null` означает неизвестный состав.
+          description: Известный белок порции в миллиграммах. Для оценок используются estimated_protein_mg и household_portion.
         revision:
           $ref: '#/components/schemas/Revision'
         composition_version_id:
           allOf:
             - $ref: '#/components/schemas/MealId'
-          description: Версия состава, использованная при записи. При исправлении массы сохраняется.
+          description: Версия состава, по которой рассчитан белок записи.
+        product_id:
+          $ref: '#/components/schemas/MealId'
+        protein_estimate:
+          $ref: '#/components/schemas/ProteinEstimate'
+        estimated_protein_mg:
+          $ref: '#/components/schemas/HouseholdAmountRange'
+          description: Оценка белка измеренной порции в миллиграммах. У бытовой порции диапазон находится в household_portion.
         prepared_portion:
           $ref: '#/components/schemas/PreparedPortion'
         household_portion:
@@ -2965,7 +3107,10 @@ components:
           description: Сумма известного белка в миллиграммах. `null` означает отсутствие известных значений.
         estimated_protein_mg:
           $ref: '#/components/schemas/HouseholdAmountRange'
-          description: Суммарная оценка белка по бытовым порциям в миллиграммах.
+          description: Сумма оценочных вкладов для измеренных и бытовых порций в миллиграммах.
+        total_protein_mg:
+          $ref: '#/components/schemas/HouseholdAmountRange'
+          description: Сумма известного белка и оценочных вкладов. При наличии estimated_protein_mg её можно отобразить с «≈».
     InvalidRequestError:
       type: object
       required: [code, field]
@@ -3010,6 +3155,8 @@ components:
             - basis
             - fraction
             - household_portion
+            - protein_estimate
+            - composition
     OperationKeyReusedError:
       type: object
       required: [code]
