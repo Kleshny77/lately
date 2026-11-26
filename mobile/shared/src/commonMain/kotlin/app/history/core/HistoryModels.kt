@@ -121,6 +121,7 @@ data class MealEntry(
     @SerialName("protein_mg") val proteinMg: Int?,
     val revision: Long,
     @SerialName("prepared_portion") val preparedPortion: PreparedPortion? = null,
+    @SerialName("household_portion") val householdPortion: HouseholdPortion? = null,
 )
 
 @Serializable
@@ -131,6 +132,28 @@ data class PreparedPortion(
 
 @Serializable
 data class BatchFraction(val numerator: Long, val denominator: Long)
+
+@Serializable
+data class HouseholdPortion(
+    val unit: String,
+    @SerialName("quantity_min_milli") val quantityMinMilli: Long,
+    @SerialName("quantity_max_milli") val quantityMaxMilli: Long,
+    @SerialName("source_text") val sourceText: String,
+    @SerialName("mass_status") val massStatus: String,
+    val evidence: HouseholdMeasureEvidence? = null,
+    @SerialName("mass_milli_grams") val massMilliGrams: AmountRange? = null,
+    @SerialName("estimated_protein_mg") val estimatedProteinMg: AmountRange? = null,
+)
+
+@Serializable
+data class HouseholdMeasureEvidence(
+    val kind: String,
+    val description: String,
+    @SerialName("mass_per_unit_milli_grams") val massPerUnitMilliGrams: AmountRange,
+)
+
+@Serializable
+data class AmountRange(val min: Long, val max: Long)
 
 internal val historyJson = Json { ignoreUnknownKeys = true }
 
