@@ -28,7 +28,8 @@ const (
 )
 
 var (
-	userAgentPattern = regexp.MustCompile(`^[^[:space:]/()]+/[^[:space:]/()]+ \([^[:space:]@()]+@[^[:space:]@()]+\)$`)
+	userAgentPattern = regexp.MustCompile(`^[^[:space:]/()]+/[^[:space:]/()]+ \(([^[:space:]()]+)\)$`)
+	contactEmail     = regexp.MustCompile(`^[^@]+@[^@]+$`)
 	processGate      = newRequestGate(requestInterval)
 )
 
@@ -39,8 +40,8 @@ type Client struct {
 }
 
 func New(userAgent string) (*Client, error) {
-	if strings.ContainsFunc(userAgent, unicode.IsControl) || !userAgentPattern.MatchString(userAgent) {
-		return nil, errors.New("Open Food Facts User-Agent must include application, version and contact email")
+	if !validUserAgent(userAgent) {
+		return nil, errors.New("Open Food Facts User-Agent must include application, version and contact email or HTTPS URL")
 	}
 	return &Client{
 		http: &http.Client{
@@ -53,6 +54,19 @@ func New(userAgent string) (*Client, error) {
 		userAgent: userAgent,
 		gate:      processGate,
 	}, nil
+}
+
+func validUserAgent(userAgent string) bool {
+	parts := userAgentPattern.FindStringSubmatch(userAgent)
+	if parts == nil || strings.ContainsFunc(userAgent, unicode.IsControl) {
+		return false
+	}
+	contact := parts[1]
+	if !strings.Contains(contact, "://") {
+		return contactEmail.MatchString(contact)
+	}
+	address, err := url.Parse(contact)
+	return err == nil && address.Scheme == "https" && address.Hostname() != "" && address.User == nil
 }
 
 func (*Client) Name() string { return sourceName }

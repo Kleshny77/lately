@@ -1,0 +1,155 @@
+{
+  "packages": [
+    {
+      "id": "agro-alyans-four-grain-400g",
+      "market": "RU",
+      "product": {
+        "name": "Хлопья 4 злака",
+        "identity": {
+          "gtin": "4607072715427",
+          "variant": {
+            "brand": "Агро-Альянс",
+            "name": "Хлопья 4 злака",
+            "package_quantity_milli": 400000,
+            "package_unit": "g"
+          }
+        }
+      },
+      "identity_source_url": "https://www.agro-al.ru/products/agro-aliance-products/khlopya-4-zlaka-agro-alyans/",
+      "panels": [
+        {
+          "side": "back",
+          "source_url": "https://www.mir-krup.ru/produktsiya/khlopya-agro-alyans/khlopya-4-zlaka/",
+          "text": "Пищевая ценность на 100 г продукта\nБелки 12 г\nЖиры 3 г\nУглеводы 73 г\nЭнергетическая ценность 390 ккал"
+        }
+      ],
+      "expected": [
+        {"nutrient_code": "protein", "amount_milli": 12000, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "fat", "amount_milli": 3000, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "carbohydrate", "amount_milli": 73000, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "energy", "amount_milli": 390000, "unit": "kcal", "basis_milli": 100000, "basis_unit": "g", "side": "back"}
+      ]
+    },
+    {
+      "id": "prostokvashino-ryazhenka-930g",
+      "market": "RU",
+      "product": {
+        "name": "Ряженка 3,2%",
+        "identity": {
+          "gtin": "4690502005083",
+          "variant": {
+            "brand": "Простоквашино",
+            "name": "Ряженка 3,2%",
+            "package_quantity_milli": 930000,
+            "package_unit": "g"
+          }
+        }
+      },
+      "identity_source_url": "https://rskrf.ru/goods/ryazhenka-massovaya-dolya-zhira-3-2-prostokvashino/",
+      "panels": [
+        {
+          "side": "back",
+          "source_url": "https://prostokvashino.ru/product/ryazhenka-3-2-930-ml/",
+          "text": "Пищевая ценность на 100 г продукта\nБелки 3,0 г\nЖиры 3,2 г\nУглеводы 4,2 г\nЭнергетическая ценность 58 ккал"
+        }
+      ],
+      "expected": [
+        {"nutrient_code": "protein", "amount_milli": 3000, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "fat", "amount_milli": 3200, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "carbohydrate", "amount_milli": 4200, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "energy", "amount_milli": 58000, "unit": "kcal", "basis_milli": 100000, "basis_unit": "g", "side": "back"}
+      ]
+    },
+    {
+      "id": "rogachev-condensed-milk-380g",
+      "market": "RU",
+      "product": {
+        "name": "Молоко цельное сгущенное с сахаром 8,5%",
+        "identity": {
+          "gtin": "4810065006079",
+          "variant": {
+            "brand": "Рогачевъ",
+            "name": "Молоко цельное сгущенное с сахаром 8,5%",
+            "package_quantity_milli": 380000,
+            "package_unit": "g"
+          }
+        }
+      },
+      "identity_source_url": "https://www.globalfoods.ru/goods/25780/",
+      "panels": [
+        {
+          "side": "back",
+          "source_url": "https://rskrf.ru/goods/moloko-tselnoe-sgushchennoe-s-sakharom-rogachev/",
+          "text": "Пищевая ценность на 100 г продукта\nБелки 8,0 г\nЖиры 8,5 г\nУглеводы 56,0 г\nВ том числе сахарозы 43,5 г\nЭнергетическая ценность 330 ккал"
+        }
+      ],
+      "expected": [
+        {"nutrient_code": "protein", "amount_milli": 8000, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "fat", "amount_milli": 8500, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "carbohydrate", "amount_milli": 56000, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "sucrose", "amount_milli": 43500, "unit": "g", "basis_milli": 100000, "basis_unit": "g", "side": "back"},
+        {"nutrient_code": "energy", "amount_milli": 330000, "unit": "kcal", "basis_milli": 100000, "basis_unit": "g", "side": "back"}
+      ]
+    },
+    {
+      "id": "polesie-iodized-salt-1kg",
+      "market": "RU",
+      "product": {
+        "name": "Соль поваренная пищевая выварочная экстра йодированная",
+        "identity": {
+          "gtin": "4810023000156",
+          "variant": {
+            "brand": "Полесье",
+            "name": "Соль поваренная пищевая выварочная экстра йодированная",
+            "package_quantity_milli": 1000000,
+            "package_unit": "g"
+          }
+        }
+      },
+      "identity_source_url": "https://www.belprodykt.ru/collection/katalog-1/product/sol-yodirovannaya-ekstra-polesie-1kg-mozyrsol",
+      "panels": [
+        {
+          "side": "back",
+          "source_url": "https://cdn.insales-shop.ru/r/uPwfIvTx9zA/rs:fit:1000:1000:1/plain/images/products/1/5132/252883980/%D0%A1%D0%BE%D0%BB%D1%8C_%D0%9F%D0%BE%D0%BB%D0%B5%D1%81%D1%8C%D0%B5_%D0%B9%D0%BE%D0%B4%D0%B8%D1%80%D0%BE%D0%B2%D0%B0%D0%BD%D0%BD%D0%B0%D1%8F_1_%D0%BA._%D1%8D%D1%82%D0%B8%D0%BA%D0%B5%D1%82%D0%BA%D0%B0.jpg@jpg",
+          "text": "Содержание йода в соли (40±15) мкг/г."
+        }
+      ],
+      "expected": [
+        {"nutrient_code": "iodine", "min_milli": 25000, "max_milli": 55000, "unit": "ug", "basis_milli": 1000, "basis_unit": "g", "side": "back"}
+      ]
+    },
+    {
+      "id": "kars-nut-n-berry-850g",
+      "market": "US",
+      "serving_mass_milli": 32000,
+      "product": {
+        "name": "Nut 'N Berry",
+        "identity": {
+          "gtin": "077034018677",
+          "variant": {
+            "brand": "Kar's",
+            "name": "Nut 'N Berry",
+            "package_quantity_milli": 850000,
+            "package_unit": "g"
+          }
+        }
+      },
+      "identity_source_url": "https://secondnaturebrands.com/products/kars_nuts_nut-n-berry-30oz-bag",
+      "panels": [
+        {
+          "side": "back",
+          "source_url": "https://secondnaturebrands.com/products/kars_nuts_nut-n-berry-30oz-bag",
+          "text": "Nutrition Facts\nServing size: About 3 Tbsp (32g)\nAmount per serving\nCalories 160\nDietary Fiber 2g 7%\nProtein 4g\nIron 0.6mg 4%\nVitamin D 0.7mcg 4%\nSodium 0mg 0%"
+        }
+      ],
+      "expected": [
+        {"nutrient_code": "energy", "amount_milli": 160000, "unit": "kcal", "basis_milli": 1000, "basis_unit": "serving", "side": "back"},
+        {"nutrient_code": "fiber", "amount_milli": 2000, "unit": "g", "basis_milli": 1000, "basis_unit": "serving", "side": "back"},
+        {"nutrient_code": "protein", "amount_milli": 4000, "unit": "g", "basis_milli": 1000, "basis_unit": "serving", "side": "back"},
+        {"nutrient_code": "iron", "amount_milli": 600, "unit": "mg", "basis_milli": 1000, "basis_unit": "serving", "side": "back"},
+        {"nutrient_code": "vitamin_d", "amount_milli": 700, "unit": "ug", "basis_milli": 1000, "basis_unit": "serving", "side": "back"},
+        {"nutrient_code": "sodium", "amount_milli": 0, "unit": "mg", "basis_milli": 1000, "basis_unit": "serving", "side": "back"}
+      ]
+    }
+  ]
+}

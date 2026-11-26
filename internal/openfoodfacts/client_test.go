@@ -416,7 +416,10 @@ func TestLookupHandlesTransportAndInterruptedBody(t *testing.T) {
 }
 
 func TestClientTimeoutThrottlingAndUserAgent(t *testing.T) {
-	for _, agent := range []string{"", "  ", "Lately/0.1", "Lately/0.1 (not-an-email)", "Lately/0.1 (ops@example.test)\r\n"} {
+	for _, agent := range []string{
+		"", "  ", "Lately/0.1", "Lately/0.1 (not-an-email)", "Lately/0.1 (ops@example.test)\r\n",
+		"Lately/0.1 (https:///contact)", "Lately/0.1 (https://user@example.test/contact)", "Lately/0.1 (file:///tmp/contact)",
+	} {
 		if _, err := New(agent); err == nil {
 			t.Fatalf("accepted invalid User-Agent %q", agent)
 		}
@@ -425,7 +428,7 @@ func TestClientTimeoutThrottlingAndUserAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := New(fixtureUserAgent)
+	second, err := New("Lately/0.1 (https://example.test/contact)")
 	if err != nil {
 		t.Fatal(err)
 	}
