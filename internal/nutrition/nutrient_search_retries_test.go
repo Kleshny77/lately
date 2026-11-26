@@ -129,6 +129,10 @@ func TestAutomaticNutrientRetryDelay(t *testing.T) {
 		{0, &TemporaryNutrientSourceError{}, time.Minute},
 		{1, &TemporaryNutrientSourceError{RetryAfter: time.Minute}, 5 * time.Minute},
 		{2, &TemporaryNutrientSourceError{RetryAfter: 2 * time.Hour}, 0},
+		{0, &TemporaryNutrientSourceError{Deferred: true, RetryAfter: 3 * time.Second}, 3 * time.Second},
+		{1, &TemporaryNutrientSourceError{Deferred: true, RetryAfter: 2 * time.Minute}, 2 * time.Minute},
+		{2, &TemporaryNutrientSourceError{Deferred: true, RetryAfter: time.Hour}, time.Hour},
+		{2, &TemporaryNutrientSourceError{Deferred: true}, 0},
 		{0, errors.New("permanent"), 0},
 		{0, nil, 0},
 	} {

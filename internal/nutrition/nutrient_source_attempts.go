@@ -69,7 +69,7 @@ func readNutrientSourceAttempts(ctx context.Context, tx pgx.Tx, jobID string) (m
 
 // Checkpoint each provider under the same parent lease, before starting the
 // next lookup. Restarting a worker then keeps the successful prefix of a pass.
-func (s *Store) recordNutrientSourceAttempt(ctx context.Context, claim externalNutrientClaim, result ExternalNutrientResult, delay time.Duration) (nutrientSourceAttempt, bool, error) {
+func (s *Store) recordNutrientSourceAttempt(ctx context.Context, claim externalNutrientClaim, result ExternalNutrientResult, delay time.Duration, consumeRetry bool) (nutrientSourceAttempt, bool, error) {
 	var interval pgtype.Interval
 	if delay > 0 {
 		microseconds := delay.Microseconds()
@@ -85,13 +85,13 @@ func (s *Store) recordNutrientSourceAttempt(ctx context.Context, claim externalN
 	)
 	INSERT INTO product_nutrient_search_source_attempts AS old
 		(search_id, source, result, automatic_retry_count, next_attempt_at)
-	SELECT id, $3, $4::jsonb, CASE WHEN $5::interval IS NULL THEN 0 ELSE 1 END,
+	SELECT id, $3, $4::jsonb, CASE WHEN $5::interval IS NULL OR NOT $6 THEN 0 ELSE 1 END,
 		statement_timestamp()+$5::interval FROM leased_search
 	ON CONFLICT (search_id, source) DO UPDATE SET result=EXCLUDED.result,
 		automatic_retry_count=old.automatic_retry_count+EXCLUDED.automatic_retry_count,
 		next_attempt_at=EXCLUDED.next_attempt_at
 	RETURNING automatic_retry_count, next_attempt_at`,
-		claim.job.id, claim.token, result.Source, result, interval).
+		claim.job.id, claim.token, result.Source, result, interval, consumeRetry).
 		Scan(&attempt.automaticRetryCount, &attempt.nextAttemptAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nutrientSourceAttempt{}, false, nil

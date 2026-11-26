@@ -55,11 +55,19 @@ func TestCooldownBlocksDifferentBarcodesAndEndpointsUntilExpiry(t *testing.T) {
 	client.now = clock.Now
 	_, err := client.Lookup(t.Context(), testIdentity())
 	requireRetryDelay(t, err, 120*time.Second)
+	var initial *nutrition.TemporaryNutrientSourceError
+	if !errors.As(err, &initial) || initial.Deferred {
+		t.Fatal("actual upstream 429 was marked as a skipped attempt")
+	}
 	clock.Advance(30 * time.Second)
 	another := testIdentity()
 	another.GTIN = "4006381333931"
 	_, err = client.Lookup(t.Context(), another)
 	requireRetryDelay(t, err, 90*time.Second)
+	var deferred *nutrition.TemporaryNutrientSourceError
+	if !errors.As(err, &deferred) || !deferred.Deferred {
+		t.Fatal("locally skipped request must preserve the caller retry budget")
+	}
 	var detail any
 	_, err = client.get(t.Context(), "/fdc/v1/food/70002", url.Values{"format": {"full"}}, &detail)
 	requireRetryDelay(t, err, 90*time.Second)

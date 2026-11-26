@@ -19,6 +19,8 @@ type ExternalNutrientSource interface {
 type TemporaryNutrientSourceError struct {
 	Err        error
 	RetryAfter time.Duration
+	// Deferred means no upstream request was made; waiting must not spend a retry.
+	Deferred bool
 }
 
 func (err *TemporaryNutrientSourceError) Error() string {
@@ -91,6 +93,9 @@ func automaticRetryDelay(err error, retries int) time.Duration {
 	if !errors.As(err, &temporary) || temporary == nil {
 		return 0
 	}
+	if temporary.Deferred {
+		return max(0, temporary.RetryAfter)
+	}
 	switch retries {
 	case 0:
 		return max(time.Minute, temporary.RetryAfter)
@@ -99,6 +104,11 @@ func automaticRetryDelay(err error, retries int) time.Duration {
 	default:
 		return 0
 	}
+}
+
+func deferredNutrientSource(err error) bool {
+	var temporary *TemporaryNutrientSourceError
+	return errors.As(err, &temporary) && temporary != nil && temporary.Deferred
 }
 
 func projectExternalNutrients(sourceName string, supported, covered []string, supplied ExternalNutrientResult, lookupErr error) ExternalNutrientResult {
@@ -226,7 +236,7 @@ func (s *Store) ProcessNextExternalNutrientSearch(ctx context.Context, sources .
 			return false, err
 		}
 		result := projectExternalNutrients(source.name, source.supported, claim.local.coveredCodes, supplied, lookupErr)
-		attempt, saved, err := s.recordNutrientSourceAttempt(ctx, claim, result, automaticRetryDelay(lookupErr, previous.automaticRetryCount))
+		attempt, saved, err := s.recordNutrientSourceAttempt(ctx, claim, result, automaticRetryDelay(lookupErr, previous.automaticRetryCount), !deferredNutrientSource(lookupErr))
 		if err != nil || !saved {
 			return err == nil, err
 		}

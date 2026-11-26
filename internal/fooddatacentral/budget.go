@@ -36,6 +36,7 @@ func (c *Client) cooldownError() error {
 		return &nutrition.TemporaryNutrientSourceError{
 			Err:        fmt.Errorf("USDA FoodData Central HTTP status %d", http.StatusTooManyRequests),
 			RetryAfter: delay,
+			Deferred:   true,
 		}
 	}
 	return nil

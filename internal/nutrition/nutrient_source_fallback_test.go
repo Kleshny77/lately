@@ -233,7 +233,7 @@ func TestNutrientFallbackRestartPublishesSavedTerminalRetry(t *testing.T) {
 	}
 	checkpoint := ExternalNutrientResult{Source: openFoodFactsSource, Status: "found",
 		SourceURL: "https://world.openfoodfacts.example.test/product", Nutrients: []ExternalNutrientCandidate{testExternalCandidate("fiber", 5)}}
-	if _, saved, err := f.store.recordNutrientSourceAttempt(ctx, claim, checkpoint, 0); err != nil || !saved {
+	if _, saved, err := f.store.recordNutrientSourceAttempt(ctx, claim, checkpoint, 0, true); err != nil || !saved {
 		t.Fatalf("save successful response before simulated crash: %t: %v", saved, err)
 	}
 	restarted := NewStore(f.pool)
