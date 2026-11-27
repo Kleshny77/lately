@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getHistory, getMeal, revokeSession, SessionRequired, signIn } from "../src/api.ts";
+import {
+  correctPortion, getHistory, getMeal, revokeSession, SessionRequired, signIn,
+  validCorrectionRevision, validPortionGrams,
+} from "../src/api.ts";
 
 const id = "0e4694f6-7d0a-40f1-95d5-998c720d631d";
 const token = "x".repeat(43);
@@ -20,8 +23,8 @@ test("logs in and fetches the current revision independently of the history snap
 
   const { signal } = new AbortController();
   const session = await signIn("fixture-key", signal);
-  assert.deepEqual(await getHistory(session, signal), [oldMeal]);
-  assert.deepEqual(await getMeal(session, id, signal), currentMeal);
+  assert.deepEqual(await getHistory(session, signal), [{ ...oldMeal, prepared: false }]);
+  assert.deepEqual(await getMeal(session, id, signal), { ...currentMeal, prepared: false });
   await revokeSession(session, signal);
 
   assert.deepEqual(calls.map(([path, init]) => [init.method ?? "GET", path]), [
@@ -41,8 +44,11 @@ test("logs in and fetches the current revision independently of the history snap
   for (const [, init] of calls.slice(1)) assert.equal(init.headers.Authorization, "Bearer " + token);
 });
 
-test("handles empty history, missing weight, and an expired session", async (t) => {
-  const mealWithoutGrams = { ...oldMeal };
+test("handles empty history, a prepared portion without weight, and an expired session", async (t) => {
+  const mealWithoutGrams = {
+    ...oldMeal,
+    prepared_portion: { batch_id: "d0ad2985-b1fb-4e19-84cf-2db050d3184b", fraction: { numerator: 1, denominator: 4 } },
+  };
   delete mealWithoutGrams.grams;
   const responses = [
     Response.json({ cursor: "0", meals: [] }),
@@ -54,6 +60,87 @@ test("handles empty history, missing weight, and an expired session", async (t) 
   const { signal } = new AbortController();
   const session = { accessToken: token };
   assert.deepEqual(await getHistory(session, signal), []);
-  assert.deepEqual(await getMeal(session, id, signal), { ...oldMeal, grams: null });
+  assert.deepEqual(await getMeal(session, id, signal), { ...oldMeal, grams: null, prepared: true });
   await assert.rejects(getHistory(session, signal), SessionRequired);
+});
+
+const correction = Object.freeze({ mealId: id, grams: 28, revision: 1, idempotencyKey: "test-correction-1" });
+const correctedMeal = { ...oldMeal, grams: correction.grams, revision: 2 };
+
+test("retries a lost or malformed reply with exactly the same correction command", async (t) => {
+  const calls = [];
+  const replies = [
+    () => { throw new TypeError("Response lost"); },
+    () => Response.json({ ...correctedMeal, grams: 60 }),
+    () => Response.json({ ...correctedMeal, revision: 3 }),
+    () => Response.json({ ...correctedMeal, id: "4c6cb61b-e122-48f4-afc2-c43d4c65efde" }),
+    () => Response.json(correctedMeal),
+  ];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push([path, init]);
+    return replies.shift()();
+  });
+
+  const { signal } = new AbortController();
+  const session = { accessToken: token };
+  await assert.rejects(correctPortion(session, correction, signal), TypeError);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await assert.rejects(correctPortion(session, correction, signal), /Invalid correction receipt/);
+  }
+  assert.deepEqual(await correctPortion(session, correction, signal), {
+    kind: "accepted", meal: { ...correctedMeal, prepared: false },
+  });
+  assert.deepEqual(calls, Array.from({ length: 5 }, () => ["/v1/meals/" + id + "/portion", {
+    method: "PATCH",
+    cache: "no-store",
+    credentials: "omit",
+    redirect: "error",
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json",
+      "Idempotency-Key": correction.idempotencyKey,
+    },
+    body: '{"grams":28,"revision":1}',
+    signal,
+  }]));
+});
+
+test("distinguishes a conflict with current data from rejection and expired session", async (t) => {
+  const current = { ...oldMeal, grams: 46, revision: 3 };
+  const replies = [
+    Response.json({ code: "revision_conflict", current }, { status: 409 }),
+    new Response(null, { status: 400 }),
+    new Response(null, { status: 404 }),
+    Response.json({ code: "operation_id_reused" }, { status: 409 }),
+    Response.json({ code: "prepared_portion_requires_fraction" }, { status: 409 }),
+    Response.json({ code: "revision_conflict" }, { status: 409 }),
+    new Response(null, { status: 401 }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  const { signal } = new AbortController();
+  const session = { accessToken: token };
+  assert.deepEqual(await correctPortion(session, correction, signal), {
+    kind: "conflict", current: { ...current, prepared: false },
+  });
+  for (const reason of ["invalid-request", "not-found", "operation-key-reused", "prepared-portion"]) {
+    assert.deepEqual(await correctPortion(session, correction, signal), { kind: "rejected", reason });
+  }
+  await assert.rejects(correctPortion(session, correction, signal), /Invalid meal response/);
+  await assert.rejects(correctPortion(session, correction, signal), SessionRequired);
+});
+
+test("rejects invalid grams or a revision without a safe successor before a request", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => assert.fail("Invalid corrections must not reach HTTP"));
+  assert.equal(validPortionGrams(1), true);
+  assert.equal(validPortionGrams(100_000), true);
+  assert.equal(validCorrectionRevision(1), true);
+  assert.equal(validCorrectionRevision(Number.MAX_SAFE_INTEGER - 1), true);
+  const session = { accessToken: token };
+  const { signal } = new AbortController();
+  for (const invalid of [
+    ...[0, 1.5, 100_001, Number.NaN].map((grams) => ({ ...correction, grams })),
+    ...[0, 1.5, Number.MAX_SAFE_INTEGER].map((revision) => ({ ...correction, revision })),
+  ]) {
+    assert.deepEqual(await correctPortion(session, invalid, signal), { kind: "rejected", reason: "invalid-request" });
+  }
 });

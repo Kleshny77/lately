@@ -6,7 +6,30 @@ export type Meal = Readonly<{
   date: string;
   grams: number | null;
   revision: number;
+  prepared: boolean;
 }>;
+
+export type PortionCorrection = Readonly<{
+  mealId: string;
+  grams: number;
+  revision: number;
+  idempotencyKey: string;
+}>;
+
+type PortionRejection = "invalid-request" | "not-found" | "operation-key-reused" | "prepared-portion";
+
+export type PortionCorrectionOutcome =
+  | { kind: "accepted"; meal: Meal }
+  | { kind: "conflict"; current: Meal }
+  | { kind: "rejected"; reason: PortionRejection };
+
+export function validPortionGrams(grams: number): boolean {
+  return Number.isSafeInteger(grams) && grams >= 1 && grams <= 100_000;
+}
+
+export function validCorrectionRevision(revision: number): boolean {
+  return Number.isSafeInteger(revision) && revision >= 1 && revision < Number.MAX_SAFE_INTEGER;
+}
 
 export class SessionRequired extends Error {}
 
@@ -31,10 +54,10 @@ function parseMeal(value: unknown): Meal {
   ) {
     throw new Error("Invalid meal response");
   }
-  return { id, name, date, grams, revision };
+  return { id, name, date, grams, revision, prepared: object(value.prepared_portion) };
 }
 
-async function request(path: string, status: number, init: RequestInit): Promise<Response> {
+async function request(path: string, status: number | readonly number[], init: RequestInit): Promise<Response> {
   const response = await fetch(path, {
     cache: "no-store",
     credentials: "omit",
@@ -42,11 +65,12 @@ async function request(path: string, status: number, init: RequestInit): Promise
     ...init,
   });
   if (response.status === 401) throw new SessionRequired();
-  if (response.status !== status) throw new Error("Unexpected API response");
+  const expected = typeof status === "number" ? response.status === status : status.includes(response.status);
+  if (!expected) throw new Error("Unexpected API response");
   return response;
 }
 
-function bearer(session: Session): HeadersInit {
+function bearer(session: Session) {
   return { Authorization: "Bearer " + session.accessToken };
 }
 
@@ -76,6 +100,51 @@ export async function getMeal(session: Session, id: string, signal: AbortSignal)
   const meal = parseMeal(await response.json());
   if (meal.id.toLowerCase() !== id.toLowerCase()) throw new Error("Unexpected meal ID");
   return meal;
+}
+
+export async function correctPortion(
+  session: Session,
+  command: PortionCorrection,
+  signal: AbortSignal,
+): Promise<PortionCorrectionOutcome> {
+  if (!validPortionGrams(command.grams) || !validCorrectionRevision(command.revision)) {
+    return { kind: "rejected", reason: "invalid-request" };
+  }
+
+  const response = await request("/v1/meals/" + encodeURIComponent(command.mealId) + "/portion", [200, 400, 404, 409], {
+    method: "PATCH",
+    headers: {
+      ...bearer(session),
+      "Content-Type": "application/json",
+      "Idempotency-Key": command.idempotencyKey,
+    },
+    body: JSON.stringify({ grams: command.grams, revision: command.revision }),
+    signal,
+  });
+  if (response.status === 400) return { kind: "rejected", reason: "invalid-request" };
+  if (response.status === 404) return { kind: "rejected", reason: "not-found" };
+  const body: unknown = await response.json();
+  if (response.status === 409) {
+    if (!object(body)) throw new Error("Invalid correction conflict");
+    if (body.code === "operation_id_reused") return { kind: "rejected", reason: "operation-key-reused" };
+    if (body.code === "prepared_portion_requires_fraction") return { kind: "rejected", reason: "prepared-portion" };
+    if (body.code !== "revision_conflict") throw new Error("Unknown correction conflict");
+    const current = parseMeal(body.current);
+    if (current.id.toLowerCase() !== command.mealId.toLowerCase() || current.revision <= command.revision) {
+      throw new Error("Invalid current meal revision");
+    }
+    return { kind: "conflict", current };
+  }
+
+  const meal = parseMeal(body);
+  if (
+    meal.id.toLowerCase() !== command.mealId.toLowerCase() ||
+    meal.grams !== command.grams ||
+    meal.revision !== command.revision + 1
+  ) {
+    throw new Error("Invalid correction receipt");
+  }
+  return { kind: "accepted", meal };
 }
 
 export async function revokeSession(session: Session, signal: AbortSignal): Promise<void> {
