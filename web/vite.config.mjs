@@ -6,7 +6,7 @@ if (!/^[1-9][0-9]{0,4}$/.test(apiPort) || Number(apiPort) > 65535) {
 }
 
 const mealId = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
-const historyApiRoutes = "^/v1/(?:auth/sessions?|sync/snapshot|meals/" + mealId + ")$";
+const historyApiRoutes = "^/v1/(?:auth/sessions?|sync/snapshot|meals/" + mealId + "(?:/portion)?)$";
 
 export default defineConfig({
   server: {
