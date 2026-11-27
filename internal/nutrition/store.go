@@ -98,6 +98,9 @@ var voiceMealSchema string
 //go:embed schema_voice_meal_revision.sql
 var voiceMealRevisionSchema string
 
+//go:embed schema_telegram_launches.sql
+var telegramLaunchesSchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -177,7 +180,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema, preparedPortionsSchema,
 			householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
-			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema,
+			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
