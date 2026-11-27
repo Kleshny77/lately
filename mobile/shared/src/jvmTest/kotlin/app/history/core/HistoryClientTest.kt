@@ -931,6 +931,202 @@ class HistoryClientTest {
     }
 
     @Test
+    fun retriesTheOldestScopedVoiceDraftAfterReopenAndRemovesItBeforeOfflineSync() = runTest {
+        withDatabase { path ->
+            val cache = HistoryCache(path)
+            val scope = CacheScope(origin, accountID)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            val otherScopes = listOf(CacheScope(origin, "another-account"), CacheScope("https://example.org", accountID))
+            val other = voiceMealCreation.copy(grams = 200)
+            for (otherScope in otherScopes) assertTrue(cache.saveVoiceMealDraft(otherScope, other))
+
+            val vault = TestVault()
+            val later = voiceMealCreation.copy(date = "2026-11-22", idempotencyKey = "voice-meal-2")
+            val requests = mutableListOf<Pair<String, String>>()
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/meals", request.url.encodedPath)
+                assertEquals(HttpMethod.Post, request.method)
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                requests += assertNotNull(request.headers["Idempotency-Key"]) to (request.body as TextContent).text
+                throw IOException("voice meal response lost")
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PendingVoiceMealResult.AuthRequired, client.sendNextPendingVoiceMeal())
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                assertEquals(PendingVoiceMealResult.NoPending, client.sendNextPendingVoiceMeal())
+                assertTrue(requests.isEmpty())
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(voiceMealCreation))
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(later))
+                assertEquals(
+                    PendingVoiceMealResult.Attempted(voiceMealCreation, MealCreationResult.Unconfirmed, false),
+                    client.sendNextPendingVoiceMeal(),
+                )
+                assertEquals(1, requests.size)
+                assertEquals(listOf(voiceMealCreation, later), cache.voiceMealDrafts(scope))
+            }
+
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/meals" -> {
+                        requests += assertNotNull(request.headers["Idempotency-Key"]) to (request.body as TextContent).text
+                        respond(historyJson.encodeToString(voiceMealReceipt), HttpStatusCode.Created)
+                    }
+                    "/v1/sync/changes" -> {
+                        assertEquals("25", request.url.parameters["after"])
+                        assertEquals(listOf(later), cache.voiceMealDrafts(scope))
+                        throw IOException("history unavailable")
+                    }
+                    else -> throw AssertionError("Unexpected voice draft request")
+                }
+            }) { http ->
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                val stale = HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.OFFLINE)
+                assertEquals(
+                    PendingVoiceMealResult.Attempted(
+                        voiceMealCreation, MealCreationResult.Accepted(voiceMealReceipt, stale), true,
+                    ),
+                    reopened.sendNextPendingVoiceMeal(),
+                )
+                assertEquals(voiceMealCreation.idempotencyKey, requests.first().first)
+                assertEquals(listOf(requests.first(), requests.first()), requests)
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(later)), reopened.voiceMealDrafts())
+            }
+            for (otherScope in otherScopes) assertEquals(listOf(other), cache.voiceMealDrafts(otherScope))
+        }
+    }
+
+    @Test
+    fun keepsVoiceDraftWhenTheServerRejectsItOrReturnsAnInvalidReceipt() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            assertTrue(cache.saveVoiceMealDraft(scope, voiceMealCreation))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val responses = ArrayDeque(listOf(
+                HttpStatusCode.BadRequest to """{"code":"invalid_request","field":"voice_transcript"}""",
+                HttpStatusCode.Conflict to """{"code":"operation_id_reused"}""",
+                HttpStatusCode.Created to historyJson.encodeToString(voiceMealReceipt.copy(grams = 150)),
+            ))
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/meals", request.url.encodedPath)
+                assertEquals(voiceMealCreation.idempotencyKey, request.headers["Idempotency-Key"])
+                val (status, body) = responses.removeFirst()
+                respond(body, status)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                for (outcome in listOf(
+                    MealCreationResult.Rejected(MealCreationRejection.INVALID_REQUEST),
+                    MealCreationResult.Rejected(MealCreationRejection.OPERATION_KEY_REUSED),
+                    MealCreationResult.Unconfirmed,
+                )) {
+                    assertEquals(
+                        PendingVoiceMealResult.Attempted(voiceMealCreation, outcome, false), client.sendNextPendingVoiceMeal(),
+                    )
+                    assertEquals(listOf(voiceMealCreation), cache.voiceMealDrafts(scope))
+                }
+                assertTrue(responses.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun keepsVoiceDraftWhenCancelledBeforeReceivingAReceipt() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/meals", request.url.encodedPath)
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(voiceMealCreation))
+                val job = launch { client.sendNextPendingVoiceMeal() }
+                started.await()
+                job.cancelAndJoin()
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(voiceMealCreation)), client.voiceMealDrafts())
+            }
+        }
+    }
+
+    @Test
+    fun acceptsVoiceMealReceiptWithoutDeletingAReplacement() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val replacement = voiceMealCreation.copy(transcript = "Уточнил описание.")
+            assertTrue(cache.saveVoiceMealDraft(scope, voiceMealCreation))
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/meals" -> {
+                        assertTrue(cache.discardVoiceMealDraft(scope, voiceMealCreation))
+                        assertTrue(cache.saveVoiceMealDraft(scope, replacement))
+                        respond(historyJson.encodeToString(voiceMealReceipt), HttpStatusCode.Created)
+                    }
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("26", listOf(voiceMealReceipt))))
+                    else -> throw AssertionError("Unexpected voice draft request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val synced = HistoryState(true, listOf(voiceMealReceipt), HistoryStatus.READY)
+                assertEquals(
+                    PendingVoiceMealResult.Attempted(
+                        voiceMealCreation, MealCreationResult.Accepted(voiceMealReceipt, synced), true,
+                    ),
+                    client.sendNextPendingVoiceMeal(),
+                )
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(replacement)), client.voiceMealDrafts())
+            }
+        }
+    }
+
+    @Test
+    fun returnsAcceptedReceiptWhenVoiceDraftCleanupFailsAndAllowsReplay() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            assertTrue(cache.saveVoiceMealDraft(scope, voiceMealCreation))
+            BundledSQLiteDriver().open(path).use { db ->
+                db.prepare(
+                    """
+                    CREATE TRIGGER block_voice_draft_delete BEFORE DELETE ON voice_meal_draft
+                    BEGIN SELECT RAISE(ABORT, 'test: cannot remove voice draft'); END
+                    """.trimIndent(),
+                ).use { it.step() }
+            }
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/meals" -> respond(historyJson.encodeToString(voiceMealReceipt), HttpStatusCode.Created)
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("26", listOf(voiceMealReceipt))))
+                    "/v1/sync/changes" -> respond(historyJson.encodeToString(ChangePage("26", emptyList(), false)))
+                    else -> throw AssertionError("Unexpected voice draft request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val synced = HistoryState(true, listOf(voiceMealReceipt), HistoryStatus.READY)
+                val accepted = MealCreationResult.Accepted(voiceMealReceipt, synced)
+                assertEquals(
+                    PendingVoiceMealResult.Attempted(voiceMealCreation, accepted, false), client.sendNextPendingVoiceMeal(),
+                )
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(voiceMealCreation)), client.voiceMealDrafts())
+                BundledSQLiteDriver().open(path).use { db ->
+                    db.prepare("DROP TRIGGER block_voice_draft_delete").use { it.step() }
+                }
+                assertEquals(
+                    PendingVoiceMealResult.Attempted(voiceMealCreation, accepted, true), client.sendNextPendingVoiceMeal(),
+                )
+                assertEquals(PendingVoiceMealResult.NoPending, client.sendNextPendingVoiceMeal())
+            }
+        }
+    }
+
+    @Test
     fun createsAVoiceMealFromConfirmedFieldsAndSynchronizesHistory() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)
