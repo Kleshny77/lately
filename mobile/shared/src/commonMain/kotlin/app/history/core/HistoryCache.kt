@@ -9,7 +9,13 @@ internal data class CachedHistory(
     val pendingPortionCorrections: List<PortionCorrectionCommand>,
 )
 
-internal data class QueuedPortionCorrection(val rowId: Long, val command: PortionCorrectionCommand)
+internal data class QueuedPortionCorrection(
+    val rowId: Long,
+    val command: PortionCorrectionCommand,
+    val transcriptJSON: String?,
+) {
+    val transcript: String? get() = transcriptJSON?.let { historyJson.decodeFromString<String>(it) }
+}
 
 internal class HistoryCache(private val databasePath: String) {
     private val driver = BundledSQLiteDriver()
@@ -83,24 +89,33 @@ internal class HistoryCache(private val databasePath: String) {
         }
     }
 
-    fun enqueuePortionCorrection(scope: CacheScope, command: PortionCorrectionCommand): Boolean = database { db ->
+    fun enqueuePortionCorrection(
+        scope: CacheScope,
+        command: PortionCorrectionCommand,
+        transcript: String? = null,
+    ): Boolean = database { db ->
         db.writeTransaction {
             val existing = db.prepare(
                 """
-                SELECT operation_key, meal_id, grams, expected_revision FROM pending_portion_correction
+                SELECT operation_key, meal_id, grams, expected_revision, id, voice_transcript_json
+                FROM pending_portion_correction
                 WHERE origin = ? AND account_id = ? AND operation_key = ?
                 """.trimIndent(),
             ).use { statement ->
                 statement.bindScope(scope)
                 statement.bindText(3, command.idempotencyKey)
-                if (statement.step()) statement.readPortionCorrection() else null
+                if (statement.step()) statement.readQueuedPortionCorrection() else null
             }
-            if (existing != null) return@writeTransaction existing == command
+            if (existing != null) {
+                return@writeTransaction existing.command == command && existing.transcript == transcript
+            }
 
             db.prepare(
                 """
-                INSERT INTO pending_portion_correction (origin, account_id, operation_key, meal_id, grams, expected_revision)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO pending_portion_correction (
+                    origin, account_id, operation_key, meal_id, grams, expected_revision, voice_transcript_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { statement ->
                 statement.bindScope(scope)
@@ -108,6 +123,8 @@ internal class HistoryCache(private val databasePath: String) {
                 statement.bindText(4, command.mealId)
                 statement.bindLong(5, command.grams.toLong())
                 statement.bindLong(6, command.expectedRevision)
+                // A JSON string preserves leading BOM and escapes NUL for SQLite's native bindings.
+                statement.bindOptionalText(7, transcript?.let { historyJson.encodeToString(it) })
                 statement.step()
             }
             true
@@ -117,12 +134,13 @@ internal class HistoryCache(private val databasePath: String) {
     fun nextPortionCorrection(scope: CacheScope): QueuedPortionCorrection? = database { db ->
         db.prepare(
             """
-            SELECT operation_key, meal_id, grams, expected_revision, id FROM pending_portion_correction
+            SELECT operation_key, meal_id, grams, expected_revision, id, voice_transcript_json
+            FROM pending_portion_correction
             WHERE origin = ? AND account_id = ? ORDER BY id LIMIT 1
             """.trimIndent(),
         ).use { statement ->
             statement.bindScope(scope)
-            if (statement.step()) QueuedPortionCorrection(statement.getLong(4), statement.readPortionCorrection()) else null
+            if (statement.step()) statement.readQueuedPortionCorrection() else null
         }
     }
 
@@ -235,10 +253,12 @@ internal class HistoryCache(private val databasePath: String) {
                 meal_id TEXT NOT NULL,
                 grams INTEGER NOT NULL,
                 expected_revision INTEGER NOT NULL,
+                voice_transcript_json TEXT,
                 UNIQUE (origin, account_id, operation_key)
             )
             """.trimIndent(),
         )
+        db.ensurePendingPortionTranscriptColumn()
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS voice_meal_draft (
@@ -264,7 +284,7 @@ private val upsertMeal = """
 
 private val pendingPortionCorrectionCondition = """
     origin = ? AND account_id = ? AND id = ? AND operation_key = ?
-        AND meal_id = ? AND grams = ? AND expected_revision = ?
+        AND meal_id = ? AND grams = ? AND expected_revision = ? AND voice_transcript_json IS ?
 """.trimIndent()
 
 private fun SQLiteStatement.bindQueuedPortionCorrection(
@@ -280,7 +300,30 @@ private fun SQLiteStatement.bindQueuedPortionCorrection(
     bindText(startIndex + 4, command.mealId)
     bindLong(startIndex + 5, command.grams.toLong())
     bindLong(startIndex + 6, command.expectedRevision)
+    bindOptionalText(startIndex + 7, queued.transcriptJSON)
 }
+
+private fun SQLiteStatement.bindOptionalText(index: Int, value: String?) {
+    if (value == null) bindNull(index) else bindText(index, value)
+}
+
+private fun SQLiteConnection.ensurePendingPortionTranscriptColumn() {
+    if (hasPendingPortionTranscriptColumn()) return
+    writeTransaction<Unit> {
+        // Another connection may have upgraded the database while this one waited to write.
+        if (!hasPendingPortionTranscriptColumn()) {
+            execute("ALTER TABLE pending_portion_correction ADD COLUMN voice_transcript_json TEXT")
+        }
+    }
+}
+
+private fun SQLiteConnection.hasPendingPortionTranscriptColumn(): Boolean =
+    prepare("PRAGMA table_info(pending_portion_correction)").use { statement ->
+        while (statement.step()) {
+            if (statement.getText(1) == "voice_transcript_json") return@use true
+        }
+        false
+    }
 
 private fun SQLiteConnection.changedOneRow(): Boolean = prepare("SELECT changes()").use { statement ->
     check(statement.step())
@@ -329,6 +372,12 @@ private fun SQLiteConnection.readVoiceMealDraft(scope: CacheScope, operationKey:
 
 private fun SQLiteStatement.readVoiceMealDraft(): VoiceMealCommand =
     historyJson.decodeFromString(getText(0))
+
+private fun SQLiteStatement.readQueuedPortionCorrection(): QueuedPortionCorrection = QueuedPortionCorrection(
+    rowId = getLong(4),
+    command = readPortionCorrection(),
+    transcriptJSON = if (isNull(5)) null else getText(5),
+)
 
 private fun SQLiteStatement.readPortionCorrection(): PortionCorrectionCommand = PortionCorrectionCommand(
     mealId = getText(1),
