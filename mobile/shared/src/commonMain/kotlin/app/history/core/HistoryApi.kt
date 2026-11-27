@@ -100,8 +100,7 @@ internal class HistoryApi(private val http: HttpClient) {
             bearerAuth(session.token)
             header("Idempotency-Key", command.idempotencyKey)
             contentType(ContentType.Application.Json)
-            val input = VoiceMealRequest(command.name, command.date, command.grams, command.transcript)
-            setBody(historyJson.encodeToString(input))
+            setBody(encodeVoiceMealRequest(command))
         }
         when (response.status) {
             HttpStatusCode.BadRequest -> throw MealCreationRejected(MealCreationRejection.INVALID_REQUEST)
@@ -181,6 +180,9 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 
 @Serializable
 private data class LoginRequest(val credential: String)
+
+internal fun encodeVoiceMealRequest(command: VoiceMealCommand): String =
+    historyJson.encodeToString(VoiceMealRequest(command.name, command.date, command.grams, command.transcript))
 
 @Serializable
 private data class VoiceMealRequest(
