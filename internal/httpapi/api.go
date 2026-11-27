@@ -304,8 +304,8 @@ func (a api) correctPortion(w http.ResponseWriter, r *http.Request, account stri
 		return
 	}
 	var input nutrition.CorrectPortion
-	operation, ok := readCommand(w, r, &input)
-	if !ok {
+	operation, ok := readOperation(w, r)
+	if !ok || !readJSON(w, r, &input, mealBodyLimitBytes) {
 		return
 	}
 	if field := invalidPortionField(input); field != "" {

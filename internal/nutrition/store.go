@@ -95,6 +95,9 @@ var nutrientSourceDeferralSchema string
 //go:embed schema_voice_meal.sql
 var voiceMealSchema string
 
+//go:embed schema_voice_meal_revision.sql
+var voiceMealRevisionSchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -137,8 +140,9 @@ type CreateMeal struct {
 }
 
 type CorrectPortion struct {
-	Revision int64 `json:"revision"`
-	Grams    int   `json:"grams"`
+	Revision        int64   `json:"revision"`
+	Grams           int     `json:"grams"`
+	VoiceTranscript *string `json:"voice_transcript,omitempty"`
 }
 
 type Summary struct {
@@ -173,7 +177,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema, preparedPortionsSchema,
 			householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
-			nutrientSourceDeferralSchema, voiceMealSchema,
+			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -240,13 +244,21 @@ func readMeal(row pgx.Row) (Meal, error) {
 
 const maxVoiceTranscriptRunes = 2000
 
+func validateVoiceTranscript(transcript *string) error {
+	if transcript == nil {
+		return nil
+	}
+	text := *transcript
+	if !utf8.ValidString(text) || utf8.RuneCountInString(text) > maxVoiceTranscriptRunes ||
+		strings.ContainsRune(text, 0) || strings.TrimSpace(text) == "" {
+		return ErrInvalidVoiceTranscript
+	}
+	return nil
+}
+
 func (s *Store) Create(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
-	if input.VoiceTranscript != nil {
-		transcript := *input.VoiceTranscript
-		if !utf8.ValidString(transcript) || utf8.RuneCountInString(transcript) > maxVoiceTranscriptRunes ||
-			strings.ContainsRune(transcript, 0) || strings.TrimSpace(transcript) == "" {
-			return Meal{}, ErrInvalidVoiceTranscript
-		}
+	if err := validateVoiceTranscript(input.VoiceTranscript); err != nil {
+		return Meal{}, err
 	}
 	if input.StockDebitPendingReason != nil &&
 		(input.StockDebit != nil || !validPendingStockReason(*input.StockDebitPendingReason)) {
@@ -326,7 +338,10 @@ func insertWeightMeal(ctx context.Context, tx pgx.Tx, account string, input Crea
 }
 
 func (s *Store) Correct(ctx context.Context, account, operation, id string, input CorrectPortion) (Meal, error) {
-	return s.apply(ctx, account, operation, "correct_portion/"+id, input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+	if err := validateVoiceTranscript(input.VoiceTranscript); err != nil {
+		return Meal{}, err
+	}
+	return s.applyWithRevisionTranscript(ctx, account, operation, "correct_portion/"+id, input, syncUpsert, input.VoiceTranscript, func(tx pgx.Tx) (Meal, error) {
 		row := tx.QueryRow(ctx, `UPDATE meals SET grams=$4, household_portion=NULL, revision=revision+1
 			WHERE account_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL AND prepared_batch_id IS NULL RETURNING `+mealColumns,
 			account, id, input.Revision, input.Grams)
@@ -379,6 +394,10 @@ func lockAccountWrites(ctx context.Context, tx pgx.Tx, account string) error {
 }
 
 func (s *Store) apply(ctx context.Context, account, operation, command string, input any, changeKind string, mutate func(pgx.Tx) (Meal, error)) (Meal, error) {
+	return s.applyWithRevisionTranscript(ctx, account, operation, command, input, changeKind, nil, mutate)
+}
+
+func (s *Store) applyWithRevisionTranscript(ctx context.Context, account, operation, command string, input any, changeKind string, transcript *string, mutate func(pgx.Tx) (Meal, error)) (Meal, error) {
 	encoded, err := json.Marshal(input)
 	if err != nil {
 		return Meal{}, err
@@ -411,7 +430,7 @@ func (s *Store) apply(ctx context.Context, account, operation, command string, i
 		}
 		var changeMeal []byte
 		if changeKind == syncUpsert {
-			if err := saveMealRevision(ctx, tx, account, result, snapshot); err != nil {
+			if err := saveMealRevision(ctx, tx, account, result, snapshot, transcript); err != nil {
 				return err
 			}
 			changeMeal = snapshot
@@ -425,7 +444,12 @@ func (s *Store) apply(ctx context.Context, account, operation, command string, i
 	return result, err
 }
 
-func saveMealRevision(ctx context.Context, tx pgx.Tx, account string, meal Meal, snapshot []byte) error {
+func saveMealRevision(ctx context.Context, tx pgx.Tx, account string, meal Meal, snapshot []byte, transcript *string) error {
+	if transcript != nil {
+		_, err := tx.Exec(ctx, `INSERT INTO meal_revisions (account_id, meal_id, revision, snapshot, voice_transcript)
+			VALUES ($1,$2,$3,$4,$5)`, account, meal.ID, meal.Revision, snapshot, *transcript)
+		return err
+	}
 	_, err := tx.Exec(ctx, `INSERT INTO meal_revisions (account_id, meal_id, revision, snapshot) VALUES ($1,$2,$3,$4)`,
 		account, meal.ID, meal.Revision, snapshot)
 	return err
