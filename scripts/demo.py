@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run an isolated Lately API with synthetic meal history."""
 
+import argparse
 from datetime import date, timedelta
 from http.client import HTTPConnection, HTTPException
 import json
@@ -19,12 +20,35 @@ from urllib.parse import urlencode
 
 
 ROOT = Path(__file__).resolve().parents[1]
+WEB_ROOT = ROOT / "web"
 LOCAL_HOST = "127.0.0.1"
+WEB_PORT = 5174
 POSTGRES_PORT = 5432
 POSTGRES_USER = "demo"
 LOG_TAIL_BYTES = 16384
 API_ADDRESS_LOG = re.compile(r"^.*API listening on 127\.0\.0\.1:([1-9][0-9]{0,4})$", re.MULTILINE)
 POSTGRES_READY_LOG = re.compile(r"^.*database system is ready to accept connections$", re.MULTILINE)
+WEB_READY_LOG = re.compile(r"^Lately web ready$", re.MULTILINE)
+
+# Keep the repository's proxy rules, but don't load a developer's .env files.
+START_WEB = """
+import { createServer } from "vite";
+
+const [host, port, cacheDir] = process.argv.slice(1);
+const vite = await createServer({
+    configFile: "vite.config.mjs",
+    cacheDir,
+    envDir: false,
+    server: { host, port: Number(port), strictPort: true },
+});
+try {
+    await vite.listen();
+} catch (error) {
+    await vite.close();
+    throw error;
+}
+console.log("Lately web ready");
+"""
 
 
 class DemoError(RuntimeError):
@@ -44,17 +68,18 @@ class Demo:
         self.socket_dir = self.directory / "s"
         self.postgres = None
         self.server = None
+        self.web = None
         self.keep_directory = False
 
     def check_stop(self):
         if self.stop.requested:
             raise StopRequested
 
-    def start_process(self, arguments, env, log):
+    def start_process(self, arguments, env, log, cwd=ROOT):
         self.check_stop()
         with log.open("wb") as output:
             return subprocess.Popen(
-                arguments, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                arguments, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                 stdout=output, stderr=output, start_new_session=True,
             )
 
@@ -94,7 +119,7 @@ class Demo:
             sleep(0.1)
         raise DemoError(f"{label} не запустился\n{log_tail(log)}")
 
-    def run(self):
+    def run(self, web_node):
         postgres_env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
         build_env = {name: os.environ[name] for name in ("PATH", "HOME", "GOCACHE", "GOMODCACHE")
                      if name in os.environ}
@@ -136,15 +161,32 @@ class Demo:
         if port > 65535:
             raise DemoError("API Lately сообщил неверный порт")
         self.seed(port, credential)
+        addresses = [f"API: http://{LOCAL_HOST}:{port}", f"Ключ для входа: {token_file}"]
+        web_log = self.directory / "web.log"
+        if web_node is not None:
+            self.start_web(web_node, port, web_log)
+            addresses.append(f"Веб: http://{LOCAL_HOST}:{WEB_PORT}")
         self.check_stop()
-        print(f"API: http://{LOCAL_HOST}:{port}\nКлюч для входа: {token_file}", flush=True)
+        print("\n".join(addresses), flush=True)
 
         while not self.stop.requested:
+            if self.web is not None and self.web.poll() is not None:
+                raise DemoError(f"Веб Lately завершился\n{log_tail(web_log)}")
             if self.server.poll() is not None:
                 raise DemoError(f"API Lately завершился\n{log_tail(server_log)}")
             if self.postgres.poll() is not None:
                 raise DemoError(f"PostgreSQL завершился\n{log_tail(postgres_log)}")
             sleep(0.2)
+
+    def start_web(self, node, api_port, log):
+        self.web = self.start_process(
+            [node, "--input-type=module", "--eval", START_WEB, "--", LOCAL_HOST, str(WEB_PORT),
+             self.directory / "vite-cache"],
+            # Vite closes on stdin EOF outside CI. Here the parent owns its lifetime.
+            {"CI": "true", "LATELY_WEB_API_PORT": str(api_port)},
+            log, cwd=WEB_ROOT,
+        )
+        self.wait_for_log(self.web, log, WEB_READY_LOG, "Веб Lately", 20)
 
     def seed(self, port, credential):
         def request(method, path, expected_status, payload=None, token=None, operation=None):
@@ -174,6 +216,8 @@ class Demo:
 
     def close(self):
         failure = False
+        if self.web is not None:
+            failure |= not stop_web_process(self.web)
         if self.server is not None:
             failure |= not stop_process(self.server, "API Lately", ((signal.SIGTERM, 8), (signal.SIGKILL, 5)))
         if self.postgres is not None:
@@ -211,6 +255,41 @@ def stop_process(process, name, attempts):
     return False
 
 
+def stop_web_process(process):
+    # Node and its helpers live in the group created by start_new_session.
+    for how in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, how)
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            print(f"Веб Lately: не удалось отправить {how.name} группе {process.pid}: {error}", file=sys.stderr)
+
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            process.poll()  # Reap the leader before checking that the group is gone.
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                return True
+            except OSError as error:
+                print(f"Веб Lately: не удалось проверить завершение группы {process.pid}: {error}", file=sys.stderr)
+                break
+            sleep(0.1)
+    return False
+
+
+def find_web_node():
+    node = shutil.which("node")
+    if node is None:
+        raise DemoError("Для --web нужен Node.js 24 LTS в PATH")
+    modules = WEB_ROOT / "node_modules"
+    for path in ("vite/bin/vite.js", "react/package.json", "react-dom/package.json"):
+        if not (modules / path).is_file():
+            raise DemoError("Для --web сначала выполните npm --prefix web ci")
+    return Path(node).resolve()
+
+
 def demo_request(port, method, path, expected_status, payload, token, operation):
     headers = {}
     body = None
@@ -243,6 +322,9 @@ def demo_request(port, method, path, expected_status, payload, token, operation)
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Локальный демостенд Lately")
+    parser.add_argument("--web", action="store_true", help="открыть веб на http://127.0.0.1:5174")
+    options = parser.parse_args()
     stop = SimpleNamespace(requested=False)
 
     def request_stop(_signum, _frame):
@@ -253,11 +335,12 @@ def main():
     demo = None
     status = 0
     try:
+        web_node = find_web_node() if options.web else None
         for tool in ("go", "initdb", "postgres"):
             if shutil.which(tool) is None:
                 raise DemoError(f"Нужен {tool} в PATH")
         demo = Demo(stop)
-        demo.run()
+        demo.run(web_node)
     except StopRequested:
         pass
     except (DemoError, OSError) as error:
