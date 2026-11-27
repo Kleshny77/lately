@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { getHistory, getMeal, revokeSession, SessionRequired, signIn } from "./api";
-import type { Meal, Session } from "./api";
+import {
+  correctPortion, getHistory, getMeal, revokeSession, SessionRequired, signIn,
+  validCorrectionRevision, validPortionGrams,
+} from "./api";
+import type { Meal, PortionCorrection, Session } from "./api";
 import "./styles.css";
 
 type Screen =
@@ -10,11 +13,34 @@ type Screen =
   | { kind: "loading"; session: Session; mealId: string | null }
   | { kind: "load-error"; session: Session; mealId: string | null }
   | { kind: "history"; session: Session; meals: Meal[] }
-  | { kind: "detail"; session: Session; meal: Meal };
+  | DetailScreen;
+
+type CorrectionState =
+  | { kind: "idle" | "saving" | "saved" | "conflict" }
+  | { kind: "unconfirmed"; command: PortionCorrection }
+  | { kind: "error"; message: string };
+
+type DetailScreen = {
+  kind: "detail";
+  session: Session;
+  meal: Meal;
+  draft: string;
+  correction: CorrectionState;
+};
+
+const correctionTimeoutMs = 20_000;
+
+const correctionErrors = {
+  "invalid-request": "Сервер отклонил правку. Проверьте введённую массу.",
+  "not-found": "Запись больше недоступна.",
+  "operation-key-reused": "Этот ключ уже использован. Откройте запись заново.",
+  "prepared-portion": "Для этой записи можно изменить только долю готового блюда.",
+};
 
 function App() {
   const [screen, setScreen] = useState<Screen>({ kind: "signed-out", busy: false });
   const activeRequest = useRef<AbortController | null>(null);
+  const activeCorrection = useRef<AbortSignal | null>(null);
 
   useEffect(() => {
     function resetRestoredPage(event: PageTransitionEvent) {
@@ -40,10 +66,15 @@ function App() {
     const signal = startRequest();
     setScreen({ kind: "loading", session, mealId });
     try {
-      const next: Screen = mealId === null
-        ? { kind: "history", session, meals: await getHistory(session, signal) }
-        : { kind: "detail", session, meal: await getMeal(session, mealId, signal) };
-      if (!signal.aborted) setScreen(next);
+      if (mealId === null) {
+        const meals = await getHistory(session, signal);
+        if (!signal.aborted) setScreen({ kind: "history", session, meals });
+      } else {
+        const meal = await getMeal(session, mealId, signal);
+        if (!signal.aborted) {
+          setScreen({ kind: "detail", session, meal, draft: meal.grams?.toString() ?? "", correction: { kind: "idle" } });
+        }
+      }
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof SessionRequired) {
@@ -51,6 +82,65 @@ function App() {
       } else {
         setScreen({ kind: "load-error", session, mealId });
       }
+    }
+  }
+
+  function submitNewCorrection(event: FormEvent<HTMLFormElement>, detail: DetailScreen) {
+    event.preventDefault();
+    if (detail.correction.kind === "unconfirmed" || detail.correction.kind === "saving" ||
+      detail.meal.prepared || !validCorrectionRevision(detail.meal.revision)
+    ) return;
+
+    const input = detail.draft.trim();
+    const grams = Number(input);
+    if (!/^[0-9]+$/.test(input) || !validPortionGrams(grams)) {
+      setScreen({ ...detail, correction: { kind: "error", message: "Введите целую массу от 1 до 100 000 г." } });
+      return;
+    }
+    void submitCorrection(detail, Object.freeze({
+      mealId: detail.meal.id,
+      grams,
+      revision: detail.meal.revision,
+      idempotencyKey: crypto.randomUUID(),
+    }));
+  }
+
+  async function submitCorrection(detail: DetailScreen, command: PortionCorrection) {
+    if (activeCorrection.current?.aborted === false) return;
+
+    const signal = startRequest();
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(correctionTimeoutMs)]);
+    activeCorrection.current = signal;
+    setScreen({ ...detail, correction: { kind: "saving" } });
+    try {
+      const outcome = await correctPortion(detail.session, command, requestSignal);
+      requestSignal.throwIfAborted();
+      switch (outcome.kind) {
+        case "accepted":
+          setScreen({
+            ...detail, meal: outcome.meal, draft: command.grams.toString(), correction: { kind: "saved" },
+          });
+          break;
+        case "conflict":
+          setScreen({ ...detail, meal: outcome.current, correction: { kind: "conflict" } });
+          break;
+        case "rejected":
+          setScreen({
+            ...detail,
+            meal: outcome.reason === "prepared-portion" ? { ...detail.meal, prepared: true } : detail.meal,
+            correction: { kind: "error", message: correctionErrors[outcome.reason] },
+          });
+          break;
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof SessionRequired) {
+        setScreen({ kind: "signed-out", busy: false, error: "Сессия завершилась. Войдите снова." });
+      } else {
+        setScreen({ ...detail, correction: { kind: "unconfirmed", command } });
+      }
+    } finally {
+      if (activeCorrection.current === signal) activeCorrection.current = null;
     }
   }
 
@@ -139,12 +229,31 @@ function App() {
         </>
       )}
 
-      {screen.kind === "detail" && <MealDetails meal={screen.meal} />}
+      {screen.kind === "detail" && (
+        <MealDetails
+          detail={screen}
+          onChange={(draft) => setScreen({
+            ...screen, draft, correction: screen.correction.kind === "saved" ? { kind: "idle" } : screen.correction,
+          })}
+          onSubmit={(event) => submitNewCorrection(event, screen)}
+          onRetry={(command) => void submitCorrection(screen, command)}
+        />
+      )}
     </main>
   );
 }
 
-function MealDetails({ meal }: { meal: Meal }) {
+type MealDetailsProps = {
+  detail: DetailScreen;
+  onChange: (draft: string) => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  onRetry: (command: PortionCorrection) => void;
+};
+
+function MealDetails({ detail: { meal, draft, correction }, onChange, onSubmit, onRetry }: MealDetailsProps) {
+  const canEdit = !meal.prepared && validCorrectionRevision(meal.revision);
+  const saving = correction.kind === "saving";
+  const mass = meal.grams === null ? "Не указана" : meal.grams + " г";
   return (
     <article data-meal-id={meal.id} data-meal-revision={meal.revision}>
       <h2>{meal.name}</h2>
@@ -152,10 +261,39 @@ function MealDetails({ meal }: { meal: Meal }) {
         <dt>Дата</dt>
         <dd><time dateTime={meal.date}>{meal.date}</time></dd>
         <dt>Масса</dt>
-        <dd>{meal.grams === null ? "Не указана" : meal.grams + " г"}</dd>
+        <dd>{mass}</dd>
         <dt>Версия</dt>
         <dd>{meal.revision}</dd>
       </dl>
+      {canEdit && (
+        <form onSubmit={onSubmit} aria-busy={saving}>
+          <label htmlFor="portion-grams">Новая масса, г</label>
+          <div className="portion-fields">
+            <input
+              id="portion-grams"
+              inputMode="numeric"
+              value={draft}
+              disabled={saving || correction.kind === "unconfirmed"}
+              onChange={(event) => onChange(event.currentTarget.value)}
+            />
+            {correction.kind === "unconfirmed"
+              ? <button type="button" onClick={() => onRetry(correction.command)}>Повторить отправку</button>
+              : <button type="submit" disabled={saving}>Сохранить массу</button>}
+          </div>
+        </form>
+      )}
+      {saving && <p role="status">Сохранение…</p>}
+      {correction.kind === "saved" && <p role="status">Масса сохранена.</p>}
+      {correction.kind === "unconfirmed" && <p role="alert">Ответ не подтверждён. Повторите ту же правку.</p>}
+      {correction.kind === "conflict" && (
+        <p role="alert">
+          Запись изменилась. На сервере версия {meal.revision}, масса {meal.grams === null ? "не указана" : mass}.
+          Проверьте введённую массу перед сохранением.
+        </p>
+      )}
+      {correction.kind === "error" && <p role="alert">{correction.message}</p>}
+      {meal.prepared && correction.kind !== "error" && <p>{correctionErrors["prepared-portion"]}</p>}
+      {!meal.prepared && !validCorrectionRevision(meal.revision) && <p>Эту версию нельзя изменить в веб-клиенте.</p>}
     </article>
   );
 }

@@ -17,7 +17,8 @@ main {
 }
 
 .page-header,
-.login-fields {
+.login-fields,
+.portion-fields {
   display: flex;
   flex-wrap: wrap;
   gap: 0.75rem;
