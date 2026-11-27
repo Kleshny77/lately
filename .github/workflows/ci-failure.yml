@@ -2,7 +2,7 @@ name: CI incidents
 
 on:
   workflow_run:
-    workflows: [CI, Kotlin shared CI]
+    workflows: [CI, Kotlin shared CI, Web CI]
     types: [completed]
 
 permissions:
