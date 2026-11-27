@@ -26,6 +26,26 @@ data class HistoryState(
     val pendingPortionCorrections: List<PortionCorrectionCommand> = emptyList(),
 )
 
+data class VoiceMealCommand(
+    val name: String,
+    val date: String,
+    val grams: Int,
+    val transcript: String,
+    val idempotencyKey: String,
+)
+
+sealed class MealCreationResult {
+    data class Accepted(val receipt: MealEntry, val history: HistoryState) : MealCreationResult()
+    data class Rejected(val reason: MealCreationRejection) : MealCreationResult()
+    data object Unconfirmed : MealCreationResult()
+}
+
+enum class MealCreationRejection {
+    INVALID_REQUEST,
+    AUTH_REQUIRED,
+    OPERATION_KEY_REUSED,
+}
+
 data class PortionCorrectionCommand(
     val mealId: String,
     val grams: Int,
