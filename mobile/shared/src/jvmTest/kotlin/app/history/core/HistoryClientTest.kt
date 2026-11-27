@@ -1070,6 +1070,100 @@ class HistoryClientTest {
     }
 
     @Test
+    fun validatesNewVoiceDraftsAndSendsTheLeapDayDraftAtTheExactByteLimit() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val name = "🥝".repeat(160)
+            val transcript = "\uFEFF" + "🫐".repeat(1999)
+            val leapDay = voiceMealCreation.copy(name = "\u0085$name\u3000\t", date = "2000-02-29", transcript = transcript)
+            val byteLimit = 32 * 1024
+            val padding = byteLimit - encodeVoiceMealRequest(leapDay).encodeToByteArray().size
+            val boundary = leapDay.copy(name = "\u3000".repeat(padding / 3) + " ".repeat(padding % 3) + leapDay.name)
+            val oversized = boundary.copy(name = " " + boundary.name)
+            assertEquals(byteLimit, encodeVoiceMealRequest(boundary).encodeToByteArray().size)
+            assertEquals(byteLimit + 1, encodeVoiceMealRequest(oversized).encodeToByteArray().size)
+            assertTrue(oversized.name.length < byteLimit)
+
+            withHttp(MockEngine { throw AssertionError("Validating a draft must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val invalidDates = listOf(
+                    "0000-02-29", "1900-02-29", "2025-02-29", "2000-2-29",
+                    "2026-04-31", "2026-00-01", "2026-01-00", "٢٠٠٠-02-29", "2000-02-29 ",
+                ).map { leapDay.copy(date = it) }
+                val invalidNames = listOf("", " \t\u0085\u00A0\u3000", "Йогурт\u0000", "🥝".repeat(161), "\uD800")
+                    .map { leapDay.copy(name = it) }
+                val invalidTranscripts = listOf("", " \u0085\u3000\n", "Фраза\u0000", transcript + "🫐", "\uDC00")
+                    .map { leapDay.copy(transcript = it) }
+                for (invalid in invalidDates + invalidNames + invalidTranscripts + oversized) {
+                    assertEquals(VoiceMealDraftSaveResult.INVALID_REQUEST, client.saveVoiceMealDraft(invalid))
+                }
+                assertEquals(VoiceMealDraftsResult.Loaded(emptyList()), client.voiceMealDrafts())
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(boundary))
+            }
+
+            val receipt = voiceMealReceipt.copy(name = name, date = boundary.date)
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/meals" -> {
+                        assertEquals(boundary.idempotencyKey, request.headers["Idempotency-Key"])
+                        val requestText = (request.body as TextContent).text
+                        assertEquals(byteLimit, requestText.encodeToByteArray().size)
+                        val body = historyJson.decodeFromString<JsonObject>(requestText)
+                        assertEquals(JsonPrimitive(boundary.name), body["name"])
+                        assertEquals(JsonPrimitive(boundary.date), body["date"])
+                        assertEquals(JsonPrimitive(boundary.grams), body["grams"])
+                        assertEquals(JsonPrimitive(boundary.transcript), body["voice_transcript"])
+                        respond(historyJson.encodeToString(receipt), HttpStatusCode.Created)
+                    }
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("26", listOf(receipt))))
+                    else -> throw AssertionError("Unexpected voice draft request")
+                }
+            }) { http ->
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(boundary)), reopened.voiceMealDrafts())
+                val ready = HistoryState(true, listOf(receipt), HistoryStatus.READY)
+                assertEquals(
+                    PendingVoiceMealResult.Attempted(boundary, MealCreationResult.Accepted(receipt, ready), true),
+                    reopened.sendNextPendingVoiceMeal(),
+                )
+                assertEquals(PendingVoiceMealResult.NoPending, reopened.sendNextPendingVoiceMeal())
+            }
+        }
+    }
+
+    @Test
+    fun keepsPreviouslySavedInvalidVoiceDraftReadableSendableAndDiscardable() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val legacy = voiceMealCreation.copy(transcript = voiceMealCreation.transcript + "\u0000хвост")
+            assertTrue(HistoryCache(path).saveVoiceMealDraft(scope, legacy))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            var posts = 0
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/meals", request.url.encodedPath)
+                assertEquals(HttpMethod.Post, request.method)
+                val body = historyJson.decodeFromString<JsonObject>((request.body as TextContent).text)
+                assertEquals(JsonPrimitive(legacy.transcript), body["voice_transcript"])
+                posts++
+                respond("""{"code":"invalid_request","field":"voice_transcript"}""", HttpStatusCode.BadRequest)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(legacy)), client.voiceMealDrafts())
+                assertEquals(VoiceMealDraftSaveResult.INVALID_REQUEST, client.saveVoiceMealDraft(legacy))
+                assertEquals(0, posts)
+                val rejection = MealCreationResult.Rejected(MealCreationRejection.INVALID_REQUEST)
+                assertEquals(PendingVoiceMealResult.Attempted(legacy, rejection, false), client.sendNextPendingVoiceMeal())
+                assertEquals(1, posts)
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(legacy)), client.voiceMealDrafts())
+                assertEquals(VoiceMealDraftDiscardResult.DISCARDED, client.discardVoiceMealDraft(legacy))
+                assertEquals(VoiceMealDraftsResult.Loaded(emptyList()), client.voiceMealDrafts())
+            }
+        }
+    }
+
+    @Test
     fun restoresVoiceDraftsInFifoOrderWithoutChangingExistingHistoryOrCorrections() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)
@@ -1086,7 +1180,7 @@ class HistoryClientTest {
             val second = voiceMealCreation.copy(
                 name = "\uFEFF" + voiceMealCreation.name,
                 date = "2026-11-22",
-                transcript = voiceMealCreation.transcript + "\u0000хвост",
+                transcript = voiceMealCreation.transcript + "\nУточнение.\t ",
                 idempotencyKey = "voice-meal-2",
             )
             withHttp(MockEngine { throw AssertionError("Voice drafts must not send HTTP") }) { http ->
