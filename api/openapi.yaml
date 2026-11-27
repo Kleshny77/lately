@@ -1530,17 +1530,26 @@ paths:
         базы на 100 г. Повтор принятой команды возвращает исходный результат
         до проверки актуальной версии, даже если со времени правки появились новые версии.
         При правке бытовой порции новый вес заменяет оценку, а исходная мера сохраняется в прежней ревизии.
+        Для подтверждённой голосовой правки можно передать `voice_transcript`. Текст сохраняется в новой ревизии,
+        исходная фраза создания остаётся у записи. В ответы и синхронизацию расшифровка не входит.
         Для примера подойдёт ключ `demo-correct-1`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
-        description: Один объект JSON размером до 4096 байт.
+        description: Один объект JSON размером до 32 КиБ.
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/CorrectMealPortion'
-            example: {grams: 28, revision: 1}
+            examples:
+              ordinary:
+                value: {grams: 28, revision: 1}
+              confirmedVoiceCorrection:
+                value:
+                  grams: 125
+                  revision: 1
+                  voice_transcript: На самом деле одну порцию.
       responses:
         '200':
           description: Исправленный приём пищи или сохранённый результат той же команды.
@@ -1844,12 +1853,16 @@ components:
             invalidVoiceTranscript:
               value: {code: invalid_request, field: voice_transcript}
     InvalidCorrection:
-      description: Некорректный ключ команды, тело запроса, масса или версия.
+      description: Некорректный ключ команды, тело запроса, масса, версия или расшифровка.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/InvalidRequestError'
-          example: {code: invalid_request, field: revision}
+          examples:
+            invalidRevision:
+              value: {code: invalid_request, field: revision}
+            invalidVoiceTranscript:
+              value: {code: invalid_request, field: voice_transcript}
     Unauthorized:
       description: Удостоверение входа не принято или сессия недействительна.
       headers:
@@ -2901,14 +2914,7 @@ components:
             - type: 'null'
           description: Причина, по которой списание отложено при записи еды.
         voice_transcript:
-          type: [string, 'null']
-          minLength: 1
-          maxLength: 2000
-          pattern: '^[^\u0000]+$'
-          description: |
-            Исходная расшифровка после подтверждения. Принимается текст до 2000 кодовых точек Unicode,
-            без нулевого символа и хотя бы с одним непробельным символом. Пробелы и переносы сохраняются.
-            При отсутствии поля или значении null действует обычная команда создания.
+          $ref: '#/components/schemas/VoiceTranscript'
     CreateHouseholdMeal:
       type: object
       required: [name, date, household_portion]
@@ -3043,6 +3049,15 @@ components:
         min: {type: integer, format: int64, minimum: 0, maximum: 9223372036854775807}
         max: {type: integer, format: int64, minimum: 0, maximum: 9223372036854775807}
       description: Закрытый интервал. Нижняя граница не превышает верхнюю.
+    VoiceTranscript:
+      type: [string, 'null']
+      minLength: 1
+      maxLength: 2000
+      pattern: '^[^\u0000]+$'
+      description: |
+        Исходная расшифровка после подтверждения. Принимается текст до 2000 кодовых точек Unicode,
+        без нулевого символа и хотя бы с одним непробельным символом. Пробелы и переносы сохраняются.
+        При отсутствии поля или значении null выполняется обычная команда.
     CorrectMealPortion:
       type: object
       required: [grams, revision]
@@ -3052,6 +3067,8 @@ components:
           $ref: '#/components/schemas/PortionGrams'
         revision:
           $ref: '#/components/schemas/Revision'
+        voice_transcript:
+          $ref: '#/components/schemas/VoiceTranscript'
     Meal:
       type: object
       required: [id, name, date, recorded_at, protein_mg_per_100g, protein_mg, revision]

@@ -202,7 +202,7 @@ func confirmPendingMealProtein(ctx context.Context, tx pgx.Tx, account string, c
 		if err != nil {
 			return err
 		}
-		if err := saveMealRevision(ctx, tx, account, meal, snapshot); err != nil {
+		if err := saveMealRevision(ctx, tx, account, meal, snapshot, nil); err != nil {
 			return err
 		}
 		if err := recordChange(ctx, tx, account, meal.ID, syncUpsert, snapshot); err != nil {
