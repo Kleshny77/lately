@@ -20,6 +20,56 @@ internal class HistoryCache(private val databasePath: String) {
         CachedHistory(db.readMeals(scope), db.readPendingPortionCorrections(scope))
     }
 
+    fun saveVoiceMealDraft(scope: CacheScope, command: VoiceMealCommand): Boolean = database { db ->
+        db.writeTransaction {
+            val existing = db.readVoiceMealDraft(scope, command.idempotencyKey)
+            if (existing != null) return@writeTransaction existing == command
+
+            db.prepare(
+                """
+                INSERT INTO voice_meal_draft (origin, account_id, operation_key, payload)
+                VALUES (?, ?, ?, ?)
+                """.trimIndent(),
+            ).use { statement ->
+                statement.bindScope(scope)
+                statement.bindText(3, command.idempotencyKey)
+                // JSON keeps a leading BOM inside its string and escapes NUL before binding.
+                statement.bindText(4, historyJson.encodeToString(command))
+                statement.step()
+            }
+            true
+        }
+    }
+
+    fun voiceMealDrafts(scope: CacheScope): List<VoiceMealCommand> = database { db ->
+        db.prepare(
+            """
+            SELECT payload FROM voice_meal_draft
+            WHERE origin = ? AND account_id = ? ORDER BY id
+            """.trimIndent(),
+        ).use { statement ->
+            statement.bindScope(scope)
+            buildList {
+                while (statement.step()) add(statement.readVoiceMealDraft())
+            }
+        }
+    }
+
+    fun discardVoiceMealDraft(scope: CacheScope, command: VoiceMealCommand): Boolean = database { db ->
+        db.writeTransaction {
+            if (db.readVoiceMealDraft(scope, command.idempotencyKey) != command) return@writeTransaction false
+
+            db.prepare(
+                "DELETE FROM voice_meal_draft WHERE origin = ? AND account_id = ? AND operation_key = ?",
+            ).use { statement ->
+                statement.bindScope(scope)
+                statement.bindText(3, command.idempotencyKey)
+                statement.step()
+            }
+            db.changedOneRow()
+        }
+    }
+
     fun enqueuePortionCorrection(scope: CacheScope, command: PortionCorrectionCommand): Boolean = database { db ->
         db.writeTransaction {
             val existing = db.prepare(
@@ -176,6 +226,18 @@ internal class HistoryCache(private val databasePath: String) {
             )
             """.trimIndent(),
         )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voice_meal_draft (
+                id INTEGER PRIMARY KEY,
+                origin TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                operation_key TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                UNIQUE (origin, account_id, operation_key)
+            )
+            """.trimIndent(),
+        )
         block(db)
     }
 }
@@ -242,6 +304,18 @@ private fun SQLiteConnection.readPendingPortionCorrections(scope: CacheScope): L
         while (statement.step()) add(statement.readPortionCorrection())
     }
 }
+
+private fun SQLiteConnection.readVoiceMealDraft(scope: CacheScope, operationKey: String): VoiceMealCommand? =
+    prepare(
+        "SELECT payload FROM voice_meal_draft WHERE origin = ? AND account_id = ? AND operation_key = ?",
+    ).use { statement ->
+        statement.bindScope(scope)
+        statement.bindText(3, operationKey)
+        if (statement.step()) statement.readVoiceMealDraft() else null
+    }
+
+private fun SQLiteStatement.readVoiceMealDraft(): VoiceMealCommand =
+    historyJson.decodeFromString(getText(0))
 
 private fun SQLiteStatement.readPortionCorrection(): PortionCorrectionCommand = PortionCorrectionCommand(
     mealId = getText(1),

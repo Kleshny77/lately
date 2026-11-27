@@ -50,6 +50,37 @@ class HistoryClient internal constructor(
             MealCreationResult.Accepted(receipt, synchronize(session))
         }
 
+    suspend fun saveVoiceMealDraft(command: VoiceMealCommand): VoiceMealDraftSaveResult =
+        serialized(onFailure = { VoiceMealDraftSaveResult.STORAGE_ERROR }) {
+            val session = readSession() ?: return@serialized VoiceMealDraftSaveResult.AUTH_REQUIRED
+            if (!isValidOperationKey(command.idempotencyKey) || command.grams !in 1..MAX_PORTION_GRAMS) {
+                return@serialized VoiceMealDraftSaveResult.INVALID_REQUEST
+            }
+            if (cache.saveVoiceMealDraft(session.scope(), command)) {
+                VoiceMealDraftSaveResult.SAVED
+            } else {
+                VoiceMealDraftSaveResult.OPERATION_KEY_REUSED
+            }
+        }
+
+    /** Returns the active account's local drafts in insertion order. */
+    suspend fun voiceMealDrafts(): VoiceMealDraftsResult =
+        serialized(onFailure = { VoiceMealDraftsResult.StorageError }) {
+            val session = readSession() ?: return@serialized VoiceMealDraftsResult.AuthRequired
+            VoiceMealDraftsResult.Loaded(cache.voiceMealDrafts(session.scope()))
+        }
+
+    /** Discards only the draft that still matches the supplied command. */
+    suspend fun discardVoiceMealDraft(command: VoiceMealCommand): VoiceMealDraftDiscardResult =
+        serialized(onFailure = { VoiceMealDraftDiscardResult.STORAGE_ERROR }) {
+            val session = readSession() ?: return@serialized VoiceMealDraftDiscardResult.AUTH_REQUIRED
+            if (cache.discardVoiceMealDraft(session.scope(), command)) {
+                VoiceMealDraftDiscardResult.DISCARDED
+            } else {
+                VoiceMealDraftDiscardResult.NOT_FOUND
+            }
+        }
+
     suspend fun enqueuePortionCorrection(command: PortionCorrectionCommand): PortionCorrectionEnqueueResult =
         serialized(onFailure = { PortionCorrectionEnqueueResult.STORAGE_ERROR }) {
             val session = readSession() ?: return@serialized PortionCorrectionEnqueueResult.AUTH_REQUIRED
