@@ -26,6 +26,7 @@ data class HistoryState(
     val pendingPortionCorrections: List<PortionCorrectionCommand> = emptyList(),
 )
 
+@Serializable
 data class VoiceMealCommand(
     val name: String,
     val date: String,
@@ -33,6 +34,27 @@ data class VoiceMealCommand(
     val transcript: String,
     val idempotencyKey: String,
 )
+
+enum class VoiceMealDraftSaveResult {
+    SAVED,
+    INVALID_REQUEST,
+    AUTH_REQUIRED,
+    OPERATION_KEY_REUSED,
+    STORAGE_ERROR,
+}
+
+sealed class VoiceMealDraftsResult {
+    data class Loaded(val drafts: List<VoiceMealCommand>) : VoiceMealDraftsResult()
+    data object AuthRequired : VoiceMealDraftsResult()
+    data object StorageError : VoiceMealDraftsResult()
+}
+
+enum class VoiceMealDraftDiscardResult {
+    DISCARDED,
+    NOT_FOUND,
+    AUTH_REQUIRED,
+    STORAGE_ERROR,
+}
 
 sealed class MealCreationResult {
     data class Accepted(val receipt: MealEntry, val history: HistoryState) : MealCreationResult()
