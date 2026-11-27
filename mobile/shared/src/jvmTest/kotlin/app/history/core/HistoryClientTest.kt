@@ -808,6 +808,129 @@ class HistoryClientTest {
     }
 
     @Test
+    fun restoresVoiceDraftsInFifoOrderWithoutChangingExistingHistoryOrCorrections() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            BundledSQLiteDriver().open(path).use { db ->
+                db.prepare("DROP TABLE voice_meal_draft").use { it.step() }
+            }
+
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val first = voiceMealCreation.copy(transcript = "\uFEFF" + voiceMealCreation.transcript)
+            val second = voiceMealCreation.copy(
+                name = "\uFEFF" + voiceMealCreation.name,
+                date = "2026-11-22",
+                transcript = voiceMealCreation.transcript + "\u0000хвост",
+                idempotencyKey = "voice-meal-2",
+            )
+            withHttp(MockEngine { throw AssertionError("Voice drafts must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(VoiceMealDraftsResult.Loaded(emptyList()), client.voiceMealDrafts())
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(first))
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(second))
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(first))
+                assertEquals(VoiceMealDraftSaveResult.OPERATION_KEY_REUSED, client.saveVoiceMealDraft(voiceMealCreation))
+                assertEquals(VoiceMealDraftDiscardResult.NOT_FOUND, client.discardVoiceMealDraft(voiceMealCreation))
+            }
+            withHttp(MockEngine { throw AssertionError("Reading drafts must not send HTTP") }) { http ->
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(first, second)), reopened.voiceMealDrafts())
+                assertEquals(
+                    HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction)),
+                    reopened.cached(),
+                )
+                assertEquals("25", cache.cursor(scope))
+            }
+        }
+    }
+
+    @Test
+    fun retainsTheVoiceDraftOnConflictingSaveOrStaleDiscard() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            withHttp(MockEngine { throw AssertionError("Voice drafts must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val original = voiceMealCreation
+                for (invalid in listOf(original.copy(idempotencyKey = "bad key"), original.copy(grams = 0))) {
+                    assertEquals(VoiceMealDraftSaveResult.INVALID_REQUEST, client.saveVoiceMealDraft(invalid))
+                }
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(original))
+                val replacement = original.copy(transcript = original.transcript + " ")
+                for (changed in listOf(
+                    original.copy(name = "Йогурт"), original.copy(date = "2026-11-22"),
+                    original.copy(grams = 150), replacement,
+                )) {
+                    assertEquals(VoiceMealDraftSaveResult.OPERATION_KEY_REUSED, client.saveVoiceMealDraft(changed))
+                    assertEquals(VoiceMealDraftDiscardResult.NOT_FOUND, client.discardVoiceMealDraft(changed))
+                }
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(original)), client.voiceMealDrafts())
+                assertEquals(VoiceMealDraftDiscardResult.DISCARDED, client.discardVoiceMealDraft(original))
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(replacement))
+                assertEquals(VoiceMealDraftDiscardResult.NOT_FOUND, client.discardVoiceMealDraft(original))
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(replacement)), client.voiceMealDrafts())
+                assertEquals(VoiceMealDraftDiscardResult.DISCARDED, client.discardVoiceMealDraft(replacement))
+                assertEquals(VoiceMealDraftsResult.Loaded(emptyList()), client.voiceMealDrafts())
+            }
+        }
+    }
+
+    @Test
+    fun restoresVoiceDraftsOnlyForTheSameAccountAndOriginAfterSignOut() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val owner = StoredSession(origin, accountID, token)
+            vault.write(historyJson.encodeToString(owner))
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/auth/session" -> respond("", HttpStatusCode.NoContent)
+                    "/v1/auth/sessions" -> respond(sessionJSON, HttpStatusCode.Created)
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("0", emptyList())))
+                    else -> throw AssertionError("Unexpected request in the sign-out and sign-in flow")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(voiceMealCreation))
+                assertEquals(HistoryStatus.SIGNED_OUT, client.signOut().status)
+                assertEquals(VoiceMealDraftsResult.AuthRequired, client.voiceMealDrafts())
+                assertEquals(VoiceMealDraftSaveResult.AUTH_REQUIRED, client.saveVoiceMealDraft(voiceMealCreation))
+                assertEquals(VoiceMealDraftDiscardResult.AUTH_REQUIRED, client.discardVoiceMealDraft(voiceMealCreation))
+
+                for (other in listOf(owner.copy(accountID = "another-account"), owner.copy(origin = "https://example.org"))) {
+                    vault.write(historyJson.encodeToString(other))
+                    assertEquals(VoiceMealDraftsResult.Loaded(emptyList()), client.voiceMealDrafts())
+                    val sameKey = voiceMealCreation.copy(grams = 60)
+                    assertEquals(VoiceMealDraftSaveResult.SAVED, client.saveVoiceMealDraft(sameKey))
+                    assertEquals(VoiceMealDraftDiscardResult.NOT_FOUND, client.discardVoiceMealDraft(voiceMealCreation))
+                    assertEquals(VoiceMealDraftsResult.Loaded(listOf(sameKey)), client.voiceMealDrafts())
+                }
+
+                assertEquals(HistoryStatus.READY, client.signIn(origin, "fixture").status)
+                assertEquals(VoiceMealDraftsResult.Loaded(listOf(voiceMealCreation)), client.voiceMealDrafts())
+            }
+        }
+    }
+
+    @Test
+    fun reportsUnavailableSqliteSeparatelyFromOtherVoiceDraftResults() = runTest {
+        withDatabase { path ->
+            Files.createDirectory(java.nio.file.Path.of(path))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            withHttp(MockEngine { throw AssertionError("Voice drafts must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(VoiceMealDraftsResult.StorageError, client.voiceMealDrafts())
+                assertEquals(VoiceMealDraftSaveResult.STORAGE_ERROR, client.saveVoiceMealDraft(voiceMealCreation))
+                assertEquals(VoiceMealDraftDiscardResult.STORAGE_ERROR, client.discardVoiceMealDraft(voiceMealCreation))
+            }
+        }
+    }
+
+    @Test
     fun createsAVoiceMealFromConfirmedFieldsAndSynchronizesHistory() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)
