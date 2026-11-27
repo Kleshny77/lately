@@ -78,6 +78,53 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/auth/telegram/link:
+    post:
+      operationId: linkTelegramAccount
+      summary: Привязать Telegram к аккаунту активной сессии
+      description: |
+        Маршрут доступен в режиме OIDC при настроенном токене бота. Владелец определяется
+        по действующей сессии Lately. Запуск Telegram должен быть свежим и одноразовым.
+        Свежий запуск для уже привязанного владельца подтверждает ту же связь.
+        Недействительная сессия, просроченный или использованный запуск и привязка к другому
+        владельцу дают одинаковый отказ. Все ответы имеют `Cache-Control: no-store`.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 32 КиБ.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [init_data]
+              additionalProperties: false
+              properties:
+                init_data:
+                  type: string
+                  minLength: 1
+                  maxLength: 16384
+                  writeOnly: true
+                  description: Исходная строка Telegram.WebApp.initData размером до 16 КиБ в UTF-8.
+      responses:
+        '204':
+          description: Привязка подтверждена.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+        '400':
+          description: Некорректное тело запроса или поле init_data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: init_data}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Маршрут выключен на сервере.
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/mcp/grant:
     description: Доступен, когда для OAuth-профиля MCP настроен владелец.
     put:
@@ -3190,6 +3237,7 @@ components:
             - stock_debit.quantity_unit
             - stock_debit_pending_reason
             - voice_transcript
+            - init_data
             - yield_grams
             - ingredients
             - basis

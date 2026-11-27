@@ -79,3 +79,32 @@ func TestOwnerGrantResolverDeniesPreviousOwner(t *testing.T) {
 		t.Fatalf("previous owner lookup returned %v", err)
 	}
 }
+
+func TestConfiguredTelegramVerifierRequiresOIDCAfterOptIn(t *testing.T) {
+	const fixture = "1234:telegram-config-fixture"
+	for _, mode := range []string{"", "development", "oidc"} {
+		verifier, err := configuredTelegramVerifier(mode, "")
+		if verifier != nil || err != nil {
+			t.Fatalf("an empty %s should disable Telegram linking in %q", telegramBotTokenSetting, mode)
+		}
+	}
+	verifier, err := configuredTelegramVerifier("oidc", fixture)
+	if verifier == nil || err != nil {
+		t.Fatal("OIDC with a token should enable Telegram linking")
+	}
+
+	for _, test := range []struct{ mode, token string }{
+		{"development", fixture},
+		{"", fixture},
+		{"oidc", " \t "},
+		{"oidc", " " + fixture},
+		{"oidc", fixture + "\n"},
+		{"oidc", "1234:fixture token"},
+	} {
+		verifier, err := configuredTelegramVerifier(test.mode, test.token)
+		if verifier != nil || err == nil || !strings.Contains(err.Error(), telegramBotTokenSetting) ||
+			strings.Contains(err.Error(), fixture) || strings.Contains(err.Error(), test.token) {
+			t.Fatal("invalid Telegram configuration was accepted or exposed its value")
+		}
+	}
+}
