@@ -4,6 +4,7 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
@@ -807,6 +808,162 @@ class HistoryClientTest {
     }
 
     @Test
+    fun createsAVoiceMealFromConfirmedFieldsAndSynchronizesHistory() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", emptyList()))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val change = Change("26", "upsert", voiceMealReceipt.id, voiceMealReceipt)
+            withHttp(MockEngine { request ->
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                when (request.url.encodedPath) {
+                    "/v1/meals" -> {
+                        assertEquals(HttpMethod.Post, request.method)
+                        assertEquals(ContentType.Application.Json, request.body.contentType)
+                        assertEquals(voiceMealCreation.idempotencyKey, request.headers["Idempotency-Key"])
+                        val body = historyJson.decodeFromString<JsonObject>((request.body as TextContent).text)
+                        assertEquals(
+                            JsonObject(
+                                mapOf(
+                                    "name" to JsonPrimitive(voiceMealCreation.name),
+                                    "date" to JsonPrimitive(voiceMealCreation.date),
+                                    "grams" to JsonPrimitive(voiceMealCreation.grams),
+                                    "voice_transcript" to JsonPrimitive(voiceMealCreation.transcript),
+                                ),
+                            ),
+                            body,
+                        )
+                        respond(historyJson.encodeToString(voiceMealReceipt), HttpStatusCode.Created)
+                    }
+                    "/v1/sync/changes" -> {
+                        assertEquals("25", request.url.parameters["after"])
+                        respond(historyJson.encodeToString(ChangePage("26", listOf(change), false)))
+                    }
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val synchronized = HistoryState(true, listOf(voiceMealReceipt), HistoryStatus.READY)
+                assertEquals(
+                    MealCreationResult.Accepted(voiceMealReceipt, synchronized),
+                    client.createMealFromVoice(voiceMealCreation),
+                )
+                assertEquals(synchronized.copy(status = HistoryStatus.CACHED), client.cached())
+                assertEquals("26", cache.cursor(scope))
+            }
+        }
+    }
+
+    @Test
+    fun retriesAnUnconfirmedVoiceMealWithTheSameBodyAndKey() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val requests = mutableListOf<Pair<String, String>>()
+            var syncRequests = 0
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    "/v1/meals" -> {
+                        val key = assertNotNull(request.headers["Idempotency-Key"])
+                        requests += key to (request.body as TextContent).text
+                        if (requests.size == 1) throw IOException("voice meal response lost")
+                        respond(historyJson.encodeToString(voiceMealReceipt), HttpStatusCode.Created)
+                    }
+                    "/v1/sync/snapshot" -> {
+                        syncRequests++
+                        throw IOException("history unavailable")
+                    }
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(MealCreationResult.Unconfirmed, client.createMealFromVoice(voiceMealCreation))
+                assertEquals(1, requests.size)
+                assertEquals(0, syncRequests)
+                assertEquals(HistoryState(true, emptyList(), HistoryStatus.CACHED), client.cached())
+                assertEquals(
+                    MealCreationResult.Accepted(
+                        voiceMealReceipt, HistoryState(true, emptyList(), HistoryStatus.OFFLINE),
+                    ),
+                    client.createMealFromVoice(voiceMealCreation),
+                )
+                assertEquals(voiceMealCreation.idempotencyKey, requests.first().first)
+                assertEquals(listOf(requests.first(), requests.first()), requests)
+                assertEquals(1, syncRequests)
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesVoiceMealRejectionsAndSkipsRequestsForMissingSessionOrInvalidKey() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val responses = ArrayDeque(
+                listOf(
+                    HttpStatusCode.BadRequest to """{"code":"invalid_request","field":"voice_transcript"}""",
+                    HttpStatusCode.Unauthorized to """{"code":"authentication_required"}""",
+                    HttpStatusCode.Conflict to """{"code":"operation_id_reused"}""",
+                    HttpStatusCode.Conflict to """{"code":"insufficient_stock"}""",
+                ),
+            )
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/meals", request.url.encodedPath)
+                val (status, body) = responses.removeFirst()
+                respond(body, status)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(
+                    MealCreationResult.Rejected(MealCreationRejection.AUTH_REQUIRED),
+                    client.createMealFromVoice(voiceMealCreation),
+                )
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                assertEquals(
+                    MealCreationResult.Rejected(MealCreationRejection.INVALID_REQUEST),
+                    client.createMealFromVoice(voiceMealCreation.copy(idempotencyKey = "bad key")),
+                )
+                assertEquals(4, responses.size)
+                for (rejection in listOf(
+                    MealCreationRejection.INVALID_REQUEST,
+                    MealCreationRejection.AUTH_REQUIRED,
+                    MealCreationRejection.OPERATION_KEY_REUSED,
+                )) {
+                    assertEquals(MealCreationResult.Rejected(rejection), client.createMealFromVoice(voiceMealCreation))
+                }
+                assertEquals(MealCreationResult.Unconfirmed, client.createMealFromVoice(voiceMealCreation))
+                assertTrue(responses.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun keepsVoiceMealUnconfirmedWhenTheReceiptDoesNotMatchTheCommand() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val receipts = ArrayDeque(
+                listOf(
+                    voiceMealReceipt.copy(id = "not-a-uuid"),
+                    voiceMealReceipt.copy(date = "2026-11-24"),
+                    voiceMealReceipt.copy(grams = 150),
+                    voiceMealReceipt.copy(revision = 2),
+                ),
+            )
+            withHttp(MockEngine { request ->
+                assertEquals("/v1/meals", request.url.encodedPath)
+                respond(historyJson.encodeToString(receipts.removeFirst()), HttpStatusCode.Created)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                repeat(4) {
+                    assertEquals(MealCreationResult.Unconfirmed, client.createMealFromVoice(voiceMealCreation))
+                }
+                assertTrue(receipts.isEmpty())
+            }
+        }
+    }
+
+    @Test
     fun sendsTheOriginalTranscriptOfAConfirmedVoiceCorrectionAndUpdatesHistory() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)
@@ -1172,6 +1329,23 @@ private const val correctionPath = "/v1/meals/$correctionMealId/portion"
 private val mealBeforeCorrection = original.copy(id = correctionMealId)
 private val mealAfterCorrection = updated.copy(id = correctionMealId)
 private val serverPortion = mealBeforeCorrection.copy(grams = 42, proteinMg = 5292, revision = 2)
+private val voiceMealCreation = VoiceMealCommand(
+    name = "  Йогурт без добавок  ",
+    date = "2026-11-23",
+    grams = 125,
+    transcript = "  Сегодня съел йогурт с черникой 🫐.\n150 граммов.\t ",
+    idempotencyKey = "voice-meal-1",
+)
+private val voiceMealReceipt = MealEntry(
+    id = "b7596a36-2b2d-49ef-a645-f52df6d78874",
+    name = "Йогурт без добавок",
+    date = voiceMealCreation.date,
+    recordedAt = "2026-11-25T16:00:00Z",
+    grams = voiceMealCreation.grams,
+    proteinMgPer100g = null,
+    proteinMg = null,
+    revision = 1,
+)
 private val correction = PortionCorrectionCommand(correctionMealId, 28, 1, "correct-portion-1")
 private fun conflictBody(meal: MealEntry): String =
     """{"code":"revision_conflict","current":${historyJson.encodeToString(meal)}}"""
