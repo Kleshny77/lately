@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -90,10 +92,14 @@ var mealProteinEstimatesSchema string
 //go:embed schema_nutrient_source_deferral.sql
 var nutrientSourceDeferralSchema string
 
+//go:embed schema_voice_meal.sql
+var voiceMealSchema string
+
 var (
-	ErrNotFound            = errors.New("meal not found")
-	ErrOperationReuse      = errors.New("operation ID was already used for another command")
-	ErrMealProteinConflict = errors.New("composition version and manual protein cannot both be set")
+	ErrNotFound               = errors.New("meal not found")
+	ErrOperationReuse         = errors.New("operation ID was already used for another command")
+	ErrMealProteinConflict    = errors.New("composition version and manual protein cannot both be set")
+	ErrInvalidVoiceTranscript = errors.New("invalid voice transcript")
 )
 
 type VersionConflict struct{ Current Meal }
@@ -127,6 +133,7 @@ type CreateMeal struct {
 	StockDebitPendingReason *string          `json:"stock_debit_pending_reason,omitempty"`
 	ProductID               *string          `json:"product_id,omitempty"`
 	ProteinEstimate         *ProteinEstimate `json:"protein_estimate,omitempty"`
+	VoiceTranscript         *string          `json:"voice_transcript,omitempty"`
 }
 
 type CorrectPortion struct {
@@ -165,7 +172,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 			productCompositionSchema, mealCompositionSchema, receiptSchema, productIdentitySchema, inventorySchema,
 			pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema, preparedPortionsSchema,
 			householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
-			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema, nutrientSourceDeferralSchema,
+			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
+			nutrientSourceDeferralSchema, voiceMealSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -230,7 +238,16 @@ func readMeal(row pgx.Row) (Meal, error) {
 	return meal, nil
 }
 
+const maxVoiceTranscriptRunes = 2000
+
 func (s *Store) Create(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
+	if input.VoiceTranscript != nil {
+		transcript := *input.VoiceTranscript
+		if !utf8.ValidString(transcript) || utf8.RuneCountInString(transcript) > maxVoiceTranscriptRunes ||
+			strings.ContainsRune(transcript, 0) || strings.TrimSpace(transcript) == "" {
+			return Meal{}, ErrInvalidVoiceTranscript
+		}
+	}
 	if input.StockDebitPendingReason != nil &&
 		(input.StockDebit != nil || !validPendingStockReason(*input.StockDebitPendingReason)) {
 		return Meal{}, InvalidStockInput{Field: "stock_debit_pending_reason"}
@@ -258,6 +275,12 @@ func (s *Store) Create(ctx context.Context, account, operation string, input Cre
 		meal, err := insertWeightMeal(ctx, tx, account, input, version)
 		if err != nil {
 			return Meal{}, err
+		}
+		if input.VoiceTranscript != nil {
+			if _, err := tx.Exec(ctx, `UPDATE meals SET voice_transcript=$3 WHERE account_id=$1 AND id=$2`,
+				account, meal.ID, *input.VoiceTranscript); err != nil {
+				return Meal{}, err
+			}
 		}
 		if input.StockDebit != nil {
 			if err := recordStockDebit(ctx, tx, account, meal.ID, *input.StockDebit); err != nil {

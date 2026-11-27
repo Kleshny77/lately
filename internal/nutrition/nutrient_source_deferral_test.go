@@ -73,8 +73,12 @@ func TestNutrientSourceDeferralsPreserveRetryBudgetAndFallback(t *testing.T) {
 }
 
 func TestNutrientSourceDeferralMigrationPreservesScheduledAttempt(t *testing.T) {
-	f := openInventoryFixture(t)
 	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 24)
+	f := &inventoryFixture{t: t, pool: pool, store: NewStore(pool)}
+	if err := f.store.EnsureAccount(ctx, inventoryOwner); err != nil {
+		t.Fatal(err)
+	}
 	identity := testPackageIdentity()
 	product := createReadingTestProduct(t, f, inventoryOwner, &identity)
 	if _, err := f.store.PrioritizeNutrientSearch(ctx, inventoryOwner, product.ID); err != nil {
@@ -85,16 +89,10 @@ func TestNutrientSourceDeferralMigrationPreservesScheduledAttempt(t *testing.T) 
 	}}
 	requireNutrientPass(t, f.store, true, source)
 	before := requireSearch(t, f.store, inventoryOwner, product.ID, "no_local_evidence")
-	// Recreate exactly the previous CHECK and version, keeping real scheduled data.
-	if _, err := f.pool.Exec(ctx, `ALTER TABLE product_nutrient_search_source_attempts
-		DROP CONSTRAINT nutrient_source_retry_is_unavailable,
-		ADD CONSTRAINT product_nutrient_search_source_attempts_check1 CHECK (
-			next_attempt_at IS NULL OR (automatic_retry_count > 0 AND COALESCE(result->>'status' = 'unavailable', false)));
-		DELETE FROM schema_migrations WHERE version=25`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.pool.Exec(ctx, `UPDATE product_nutrient_search_source_attempts SET automatic_retry_count=0 WHERE search_id=$1`, before.ID); err == nil {
-		t.Fatal("old schema unexpectedly accepted a first deferred lookup")
+	_, err := f.pool.Exec(ctx, `UPDATE product_nutrient_search_source_attempts SET automatic_retry_count=0 WHERE search_id=$1`, before.ID)
+	var constraint *pgconn.PgError
+	if !errors.As(err, &constraint) || constraint.Code != "23514" || constraint.ConstraintName != "product_nutrient_search_source_attempts_check1" {
+		t.Fatalf("old schema did not reject a first deferred lookup: %v", err)
 	}
 	for range 2 {
 		if err := f.store.Migrate(ctx); err != nil {
@@ -113,8 +111,7 @@ func TestNutrientSourceDeferralMigrationPreservesScheduledAttempt(t *testing.T) 
 	if _, err := f.pool.Exec(ctx, `UPDATE product_nutrient_search_source_attempts SET result=jsonb_set(result,'{source}','"another_source"') WHERE search_id=$1`, before.ID); err == nil {
 		t.Fatal("migration removed the provider/result identity invariant")
 	}
-	_, err := f.pool.Exec(ctx, `UPDATE product_nutrient_search_source_attempts SET result=jsonb_set(result,'{status}','"found"') WHERE search_id=$1`, before.ID)
-	var constraint *pgconn.PgError
+	_, err = f.pool.Exec(ctx, `UPDATE product_nutrient_search_source_attempts SET result=jsonb_set(result,'{status}','"found"') WHERE search_id=$1`, before.ID)
 	if !errors.As(err, &constraint) || constraint.Code != "23514" || constraint.ConstraintName != "nutrient_source_retry_is_unavailable" {
 		t.Fatalf("scheduled terminal result bypassed the retained CHECK: %v", err)
 	}
