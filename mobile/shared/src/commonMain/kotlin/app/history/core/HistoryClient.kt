@@ -29,6 +29,27 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    /**
+     * Saves confirmed fields and the original transcript. A caller receiving
+     * [MealCreationResult.Unconfirmed] can submit the same command again.
+     */
+    suspend fun createMealFromVoice(command: VoiceMealCommand): MealCreationResult =
+        serialized(onFailure = { MealCreationResult.Unconfirmed }) {
+            val session = readSession()
+                ?: return@serialized MealCreationResult.Rejected(MealCreationRejection.AUTH_REQUIRED)
+            val receipt = try {
+                api.createMealFromVoice(session, command)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: AuthenticationRequired) {
+                return@serialized MealCreationResult.Rejected(MealCreationRejection.AUTH_REQUIRED)
+            } catch (failure: MealCreationRejected) {
+                return@serialized MealCreationResult.Rejected(failure.reason)
+            }
+            currentCoroutineContext().ensureActive()
+            MealCreationResult.Accepted(receipt, synchronize(session))
+        }
+
     suspend fun enqueuePortionCorrection(command: PortionCorrectionCommand): PortionCorrectionEnqueueResult =
         serialized(onFailure = { PortionCorrectionEnqueueResult.STORAGE_ERROR }) {
             val session = readSession() ?: return@serialized PortionCorrectionEnqueueResult.AUTH_REQUIRED

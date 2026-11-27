@@ -59,6 +59,7 @@ internal fun HttpClientConfig<*>.configureHistoryHttp() {
 
 internal class AuthenticationRequired : Exception()
 internal class SnapshotRequired : Exception()
+internal class MealCreationRejected(val reason: MealCreationRejection) : Exception()
 internal class CorrectionRejected(val reason: PortionCorrectionRejection) : Exception()
 internal class CorrectionRevisionConflict(val current: MealEntry) : Exception()
 
@@ -90,6 +91,36 @@ internal class HistoryApi(private val http: HttpClient) {
         return historyJson.decodeFromString(response.bodyAsText())
     }
 
+    suspend fun createMealFromVoice(session: StoredSession, command: VoiceMealCommand): MealEntry {
+        if (!isValidOperationKey(command.idempotencyKey)) {
+            throw MealCreationRejected(MealCreationRejection.INVALID_REQUEST)
+        }
+
+        val response = http.post("${session.origin}/v1/meals") {
+            bearerAuth(session.token)
+            header("Idempotency-Key", command.idempotencyKey)
+            contentType(ContentType.Application.Json)
+            val input = VoiceMealRequest(command.name, command.date, command.grams, command.transcript)
+            setBody(historyJson.encodeToString(input))
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> throw MealCreationRejected(MealCreationRejection.INVALID_REQUEST)
+            HttpStatusCode.Conflict -> {
+                val conflict = historyJson.decodeFromString<MealConflict>(response.bodyAsText())
+                if (conflict.code == "operation_id_reused") {
+                    throw MealCreationRejected(MealCreationRejection.OPERATION_KEY_REUSED)
+                }
+            }
+        }
+        response.requireStatus(HttpStatusCode.Created)
+        return historyJson.decodeFromString<MealEntry>(response.bodyAsText()).also { receipt ->
+            check(
+                canonicalMealId(receipt.id) == receipt.id && receipt.revision == 1L &&
+                    receipt.grams == command.grams && receipt.date == command.date,
+            )
+        }
+    }
+
     suspend fun correctPortion(
         session: StoredSession,
         command: PortionCorrectionCommand,
@@ -110,7 +141,7 @@ internal class HistoryApi(private val http: HttpClient) {
             HttpStatusCode.BadRequest -> throw CorrectionRejected(PortionCorrectionRejection.INVALID_REQUEST)
             HttpStatusCode.NotFound -> throw CorrectionRejected(PortionCorrectionRejection.MEAL_NOT_FOUND)
             HttpStatusCode.Conflict -> {
-                val conflict = historyJson.decodeFromString<CorrectionConflict>(response.bodyAsText())
+                val conflict = historyJson.decodeFromString<MealConflict>(response.bodyAsText())
                 when (conflict.code) {
                     "revision_conflict" -> {
                         val current = checkNotNull(conflict.current)
@@ -152,6 +183,14 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 private data class LoginRequest(val credential: String)
 
 @Serializable
+private data class VoiceMealRequest(
+    val name: String,
+    val date: String,
+    val grams: Int,
+    @SerialName("voice_transcript") val transcript: String,
+)
+
+@Serializable
 private data class CorrectionRequest(
     val grams: Int,
     val revision: Long,
@@ -159,4 +198,4 @@ private data class CorrectionRequest(
 )
 
 @Serializable
-private data class CorrectionConflict(val code: String, val current: MealEntry? = null)
+private data class MealConflict(val code: String, val current: MealEntry? = null)
