@@ -1215,6 +1215,9 @@ paths:
         Масса порции и количество списания задаются независимо.
         Поле `stock_debit_pending_reason` позволяет записать приём пищи сразу и отложить списание.
         Его нельзя указать одновременно с явным списанием.
+        Для подтверждённой голосовой записи можно приложить исходный `voice_transcript`.
+        Дата, название и масса определяются полями команды. Расшифровка сохраняется
+        с записью и влияет на повтор команды.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1240,6 +1243,14 @@ paths:
                   protein_estimate: {protein_mg_per_100g: 4800, source_url: 'https://example.test/reference'}
               withPendingStockDebit:
                 value: {name: Тестовый творог, date: '2026-11-24', grams: 180, stock_debit_pending_reason: lot_unknown}
+              confirmedVoiceMeal:
+                value:
+                  name: Тестовый йогурт
+                  date: '2026-11-23'
+                  grams: 125
+                  voice_transcript: |-
+                    Вчера ел йогурт.
+                    Примерно 150 граммов.
       responses:
         '201':
           description: Созданный приём пищи или сохранённый результат той же команды.
@@ -1830,6 +1841,8 @@ components:
               value: {code: invalid_request, field: stock_debit.quantity_milli}
             invalidPendingStockDebit:
               value: {code: invalid_request, field: stock_debit_pending_reason}
+            invalidVoiceTranscript:
+              value: {code: invalid_request, field: voice_transcript}
     InvalidCorrection:
       description: Некорректный ключ команды, тело запроса, масса или версия.
       content:
@@ -2887,6 +2900,15 @@ components:
             - $ref: '#/components/schemas/StockDebitPendingReason'
             - type: 'null'
           description: Причина, по которой списание отложено при записи еды.
+        voice_transcript:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 2000
+          pattern: '^[^\u0000]+$'
+          description: |
+            Исходная расшифровка после подтверждения. Принимается текст до 2000 кодовых точек Unicode,
+            без нулевого символа и хотя бы с одним непробельным символом. Пробелы и переносы сохраняются.
+            При отсутствии поля или значении null действует обычная команда создания.
     CreateHouseholdMeal:
       type: object
       required: [name, date, household_portion]
@@ -3150,6 +3172,7 @@ components:
             - stock_debit.quantity_milli
             - stock_debit.quantity_unit
             - stock_debit_pending_reason
+            - voice_transcript
             - yield_grams
             - ingredients
             - basis

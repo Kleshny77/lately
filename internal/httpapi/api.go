@@ -188,6 +188,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "composition"}
 	case errors.Is(err, nutrition.ErrMealProteinConflict):
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "protein_mg_per_100g"}
+	case errors.Is(err, nutrition.ErrInvalidVoiceTranscript):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "voice_transcript"}
 	case errors.Is(err, nutrition.ErrSnapshotRequired):
 		return http.StatusGone, apiError{Code: "snapshot_required"}
 	default:
