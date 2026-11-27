@@ -21,6 +21,7 @@ import io.ktor.http.Url
 import io.ktor.http.contentType
 import io.ktor.http.encodedPath
 import kotlinx.io.IOException
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 private val localHosts = setOf("127.0.0.1", "localhost", "10.0.2.2")
@@ -89,7 +90,11 @@ internal class HistoryApi(private val http: HttpClient) {
         return historyJson.decodeFromString(response.bodyAsText())
     }
 
-    suspend fun correctPortion(session: StoredSession, command: PortionCorrectionCommand): MealEntry {
+    suspend fun correctPortion(
+        session: StoredSession,
+        command: PortionCorrectionCommand,
+        transcript: String?,
+    ): MealEntry {
         val id = canonicalMealId(command.mealId) ?: throw CorrectionRejected(PortionCorrectionRejection.MEAL_NOT_FOUND)
         if (!isValidOperationKey(command.idempotencyKey)) {
             throw CorrectionRejected(PortionCorrectionRejection.INVALID_REQUEST)
@@ -99,7 +104,7 @@ internal class HistoryApi(private val http: HttpClient) {
             bearerAuth(session.token)
             header("Idempotency-Key", command.idempotencyKey)
             contentType(ContentType.Application.Json)
-            setBody(historyJson.encodeToString(CorrectionRequest(command.grams, command.expectedRevision)))
+            setBody(historyJson.encodeToString(CorrectionRequest(command.grams, command.expectedRevision, transcript)))
         }
         when (response.status) {
             HttpStatusCode.BadRequest -> throw CorrectionRejected(PortionCorrectionRejection.INVALID_REQUEST)
@@ -147,7 +152,11 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 private data class LoginRequest(val credential: String)
 
 @Serializable
-private data class CorrectionRequest(val grams: Int, val revision: Long)
+private data class CorrectionRequest(
+    val grams: Int,
+    val revision: Long,
+    @SerialName("voice_transcript") val transcript: String? = null,
+)
 
 @Serializable
 private data class CorrectionConflict(val code: String, val current: MealEntry? = null)

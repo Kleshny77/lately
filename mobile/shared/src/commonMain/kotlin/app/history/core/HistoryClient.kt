@@ -46,11 +46,27 @@ class HistoryClient internal constructor(
         }
 
     suspend fun correctPortion(command: PortionCorrectionCommand): PortionCorrectionResult =
+        correctPortionOnline(command, transcript = null)
+
+    /**
+     * Submits an already confirmed correction with its original transcript. On an
+     * [PortionCorrectionResult.Unconfirmed] result, retry with the same command and transcript.
+     * The client does not queue the transcript for offline delivery.
+     */
+    suspend fun correctPortionFromVoice(
+        command: PortionCorrectionCommand,
+        transcript: String,
+    ): PortionCorrectionResult = correctPortionOnline(command, transcript)
+
+    private suspend fun correctPortionOnline(
+        command: PortionCorrectionCommand,
+        transcript: String?,
+    ): PortionCorrectionResult =
         serialized(onFailure = { PortionCorrectionResult.Unconfirmed }) {
             val session = readSession() ?: return@serialized PortionCorrectionResult.Rejected(
                 PortionCorrectionRejection.AUTH_REQUIRED,
             )
-            submitPortionCorrection(session, command)
+            submitPortionCorrection(session, command, transcript)
         }
 
     /**
@@ -184,10 +200,11 @@ class HistoryClient internal constructor(
     private suspend fun submitPortionCorrection(
         session: StoredSession,
         command: PortionCorrectionCommand,
+        transcript: String? = null,
         onReceipt: (MealEntry) -> Unit = {},
     ): PortionCorrectionResult {
         val receipt = try {
-            val acknowledged = api.correctPortion(session, command)
+            val acknowledged = api.correctPortion(session, command, transcript)
             currentCoroutineContext().ensureActive()
             onReceipt(acknowledged)
             acknowledged
