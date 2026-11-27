@@ -1,0 +1,361 @@
+//go:build unix
+
+package nutrition
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	backupTestOptIn    = "LATELY_TEST_POSTGRES_RESTORE"
+	backupTestPort     = "5432"
+	backupTestUser     = "backup_rehearsal"
+	backupTestSourceDB = "backup_source"
+	backupTestTargetDB = "backup_target"
+	backupTestDate     = "2025-02-02"
+)
+
+func TestPostgresBackupRestore(t *testing.T) {
+	if os.Getenv(backupTestOptIn) != "1" {
+		t.Skip("set " + backupTestOptIn + "=1 to run the isolated PostgreSQL backup and restore")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cluster, admin := startBackupTestPostgres(t, ctx)
+	for _, database := range []string{backupTestSourceDB, backupTestTargetDB} {
+		if _, err := admin.Exec(ctx, "CREATE DATABASE "+database+" TEMPLATE template0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	source := cluster.pool(t, ctx, backupTestSourceDB)
+	fixture := seedBackupTestData(t, ctx, source)
+	before := snapshotRecoveryRehearsal(t, source)
+	archive := filepath.Join(cluster.dir, "backup.dump")
+	dumpArgs := append(cluster.databaseArgs(backupTestSourceDB), "--format=custom", "--file", archive)
+	cluster.run(t, ctx, "pg_dump", dumpArgs...)
+
+	started := time.Now()
+	restoreArgs := append(cluster.databaseArgs(backupTestTargetDB), "--single-transaction", "--exit-on-error", archive)
+	cluster.run(t, ctx, "pg_restore", restoreArgs...)
+	restoreDuration := time.Since(started)
+	restored := cluster.pool(t, ctx, backupTestTargetDB)
+	// Open the restored schema directly so a migration cannot hide missing objects.
+	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, restored))
+	verifyRestoredBackup(t, ctx, NewStore(restored), fixture)
+
+	info, err := os.Stat(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("restore took %s for %d archive bytes (%s; %s; %s)", restoreDuration.Round(time.Millisecond),
+		info.Size(), strings.TrimSpace(cluster.run(t, ctx, "postgres", "--version")),
+		strings.TrimSpace(cluster.run(t, ctx, "pg_dump", "--version")),
+		strings.TrimSpace(cluster.run(t, ctx, "pg_restore", "--version")))
+	t.Logf("compared values across %d tables; verified 2 meal revisions and sync changes, receipt and price, stock lot and count, and package reading with the stored image SHA-256",
+		len(recoveryRehearsalTables))
+}
+
+type backupTestCluster struct {
+	dir    string
+	socket string
+	env    []string
+}
+
+func startBackupTestPostgres(t *testing.T, ctx context.Context) (backupTestCluster, *pgxpool.Pool) {
+	t.Helper()
+	for _, tool := range []string{"initdb", "postgres", "pg_dump", "pg_restore"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Fatalf("%s is required on PATH for the backup rehearsal: %v", tool, err)
+		}
+	}
+	// A private short path leaves room for PostgreSQL's socket basename on macOS.
+	dir, err := os.MkdirTemp("/tmp", "lately-pg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	removeTemporaryFiles := true
+	t.Cleanup(func() {
+		if !removeTemporaryFiles {
+			t.Logf("retained temporary PostgreSQL files at %s", dir)
+			return
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove temporary cluster: %v", err)
+		}
+	})
+	cluster := backupTestCluster{
+		dir:    dir,
+		socket: filepath.Join(dir, "s"),
+		env:    []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "PGPASSFILE=" + filepath.Join(dir, "empty-passfile")},
+	}
+	if err := os.Mkdir(cluster.socket, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// pgx also interprets libpq environment variables, including PGSERVICE and PGOPTIONS.
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "PG") {
+			t.Setenv(name, "")
+		}
+	}
+
+	dataDir := filepath.Join(dir, "data")
+	removeTemporaryFiles = false
+	cluster.run(t, ctx, "initdb", "-D", dataDir, "--username="+backupTestUser,
+		"--encoding=UTF8", "--locale=C", "--auth-local=trust", "--auth-host=reject")
+	removeTemporaryFiles = true
+	logPath := filepath.Join(dir, "postgres.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logFile.Close() })
+	command := exec.Command("postgres", "-D", dataDir, "-k", cluster.socket, "-p", backupTestPort,
+		"-c", "listen_addresses=", "-c", "unix_socket_permissions=0700")
+	command.Env = cluster.env
+	command.Stdout, command.Stderr = logFile, logFile
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	removeTemporaryFiles = false
+	exited := make(chan struct{})
+	var serverErr error
+	go func() {
+		serverErr = command.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		waitForExit := func() bool {
+			select {
+			case <-exited:
+				return true
+			case <-time.After(10 * time.Second):
+				return false
+			}
+		}
+		if err := command.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("request fast shutdown of temporary PostgreSQL: %v", err)
+		}
+		if !waitForExit() {
+			t.Error("temporary PostgreSQL needed immediate shutdown")
+			// The supervisor signals every child and escalates internally after five seconds.
+			if err := command.Process.Signal(syscall.SIGQUIT); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Errorf("request immediate shutdown of temporary PostgreSQL: %v", err)
+			}
+			if !waitForExit() {
+				t.Errorf("could not confirm exit of temporary PostgreSQL (PID %d)", command.Process.Pid)
+				return
+			}
+		}
+		if serverErr != nil {
+			output, _ := os.ReadFile(logPath)
+			t.Errorf("temporary PostgreSQL exited with %v\n%s", serverErr, output)
+			return
+		}
+		removeTemporaryFiles = true
+	})
+
+	admin := cluster.pool(t, ctx, "postgres")
+	startup, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	retry := time.NewTicker(25 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		err := admin.Ping(startup)
+		if err == nil {
+			return cluster, admin
+		}
+		select {
+		case <-exited:
+			output, _ := os.ReadFile(logPath)
+			t.Fatalf("temporary PostgreSQL failed to start: %v\n%s", serverErr, output)
+		case <-startup.Done():
+			output, _ := os.ReadFile(logPath)
+			t.Fatalf("temporary PostgreSQL was not ready: %v\n%s", err, output)
+		case <-retry.C:
+		}
+	}
+}
+
+func (c backupTestCluster) pool(t *testing.T, ctx context.Context, database string) *pgxpool.Pool {
+	t.Helper()
+	settings := fmt.Sprintf("host=%s port=%s user=%s dbname=%s sslmode=disable timezone=UTC passfile=%s connect_timeout=2",
+		c.socket, backupTestPort, backupTestUser, database, filepath.Join(c.dir, "empty-passfile"))
+	config, err := pgxpool.ParseConfig(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socketAddress := filepath.Join(c.socket, ".s.PGSQL."+backupTestPort)
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	config.ConnConfig.Fallbacks = nil
+	config.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if network != "unix" || address != socketAddress {
+			return nil, errors.New("backup rehearsal only connects to its private Unix socket")
+		}
+		return dialer.DialContext(ctx, network, address)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func (c backupTestCluster) databaseArgs(database string) []string {
+	return []string{"--host", c.socket, "--port", backupTestPort, "--username", backupTestUser,
+		"--dbname", database, "--no-password"}
+}
+
+func (c backupTestCluster) run(t *testing.T, ctx context.Context, tool string, args ...string) string {
+	t.Helper()
+	command := exec.CommandContext(ctx, tool, args...)
+	command.Env = c.env
+	command.WaitDelay = 5 * time.Second
+	if tool == "initdb" {
+		// Its bootstrap subprocess may still hold the output pipe on cancellation.
+		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		command.Cancel = func() error {
+			err := syscall.Kill(-command.Process.Pid, syscall.SIGTERM)
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+	}
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", tool, err, output)
+	}
+	return string(output)
+}
+
+type backupTestFixture struct {
+	product  Product
+	reading  PackageReading
+	receipt  Receipt
+	lot      StockLot
+	original Meal
+	current  Meal
+	count    StockCount
+}
+
+func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool) backupTestFixture {
+	t.Helper()
+	store := NewStore(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureAccount(ctx, inventoryOwner); err != nil {
+		t.Fatal(err)
+	}
+	identity := testPackageIdentity()
+	const foodName = "Какао"
+	product, err := store.CreateProductCard(ctx, inventoryOwner, CreateProduct{Name: foodName, Identity: &identity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reading, err := store.RecordPackageReading(ctx, inventoryOwner, "backup-reading", product.ID, testPackageReading())
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, created, err := store.CreateReceipt(ctx, inventoryOwner, CreateReceipt{
+		FiscalIdentity: FiscalReceiptIdentity{FN: "101", FD: "202", FP: "303"},
+		PurchasedAt:    time.Date(2025, 2, 2, 10, 0, 0, 0, time.UTC),
+		StoreName:      "Тестовый магазин",
+		Items: []ReceiptItem{{
+			Name: foodName, QuantityMilli: 300_000, QuantityUnit: "g", Identity: &identity,
+			LineTotalKopecks: new(int64(19900)),
+		}},
+	})
+	if err != nil || !created || len(receipt.Items) != 1 || receipt.Items[0].ProductID == nil ||
+		*receipt.Items[0].ProductID != product.ID {
+		t.Fatalf("seed receipt and product link: %v", err)
+	}
+	lot, created, err := store.ReceiveStockLot(ctx, inventoryOwner, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
+	if err != nil || !created {
+		t.Fatalf("seed stock lot: %v", err)
+	}
+	original, err := store.Create(ctx, inventoryOwner, "backup-meal", CreateMeal{
+		Name: foodName, Date: backupTestDate, Grams: 120, ProteinMgPer100g: new(12000),
+		StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 120_000, QuantityUnit: "g"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.Correct(ctx, inventoryOwner, "backup-correction", original.ID, CorrectPortion{Revision: 1, Grams: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var countedAt time.Time
+	if err := pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&countedAt); err != nil {
+		t.Fatal(err)
+	}
+	count, created, err := store.CreateStockCount(ctx, inventoryOwner, CreateStockCount{
+		Name: foodName, QuantityMilli: new(int64(180_000)), QuantityUnit: "g", CountedAt: countedAt,
+	})
+	if err != nil || !created {
+		t.Fatalf("seed physical count: %v", err)
+	}
+	// Correcting meal grams does not change the original confirmed stock debit.
+	lot.RemainingQuantityMilli = 180_000
+	return backupTestFixture{product: product, reading: reading, receipt: receipt, lot: lot, original: original, current: current, count: count}
+}
+
+func verifyRestoredBackup(t *testing.T, ctx context.Context, store *Store, fixture backupTestFixture) {
+	t.Helper()
+	meal, err := store.Meal(ctx, inventoryOwner, fixture.current.ID)
+	if err != nil || !reflect.DeepEqual(meal, fixture.current) || meal.Revision != 2 || meal.Grams != 100 {
+		t.Fatalf("restored current meal: %+v, err=%v", meal, err)
+	}
+	history, err := store.History(ctx, inventoryOwner, fixture.current.ID)
+	if err != nil || !reflect.DeepEqual(history, []Meal{fixture.original, fixture.current}) {
+		t.Fatalf("restored meal history: %+v, err=%v", history, err)
+	}
+	snapshot, err := store.Snapshot(ctx, inventoryOwner)
+	if err != nil || snapshot.Cursor != 2 || !reflect.DeepEqual(snapshot.Meals, []Meal{fixture.current}) {
+		t.Fatalf("restored sync snapshot: %+v, err=%v", snapshot, err)
+	}
+	changes, err := store.Changes(ctx, inventoryOwner, 0, 10)
+	if err != nil || changes.Cursor != snapshot.Cursor || changes.HasMore || len(changes.Changes) != 2 {
+		t.Fatalf("restored sync changes: %+v, err=%v", changes, err)
+	}
+	for index, event := range changes.Changes {
+		want := history[index]
+		if event.Cursor != int64(index+1) || event.Kind != syncUpsert || event.MealID != want.ID || !reflect.DeepEqual(event.Meal, &want) {
+			t.Fatalf("restored sync change %+v does not match revision %d", event, want.Revision)
+		}
+	}
+	receipt, err := store.Receipt(ctx, inventoryOwner, fixture.receipt.ID)
+	if err != nil || !reflect.DeepEqual(receipt, fixture.receipt) {
+		t.Fatalf("restored receipt: %+v, err=%v", receipt, err)
+	}
+	lot, err := store.StockLot(ctx, inventoryOwner, fixture.lot.ID)
+	if err != nil || !reflect.DeepEqual(lot, fixture.lot) {
+		t.Fatalf("restored lot: %+v, err=%v", lot, err)
+	}
+	count, err := store.LatestStockCount(ctx, inventoryOwner, fixture.count.Name, fixture.count.QuantityUnit)
+	if err != nil || !reflect.DeepEqual(count, fixture.count) {
+		t.Fatalf("restored stock count: %+v, err=%v", count, err)
+	}
+	reading, err := store.PackageReading(ctx, inventoryOwner, fixture.product.ID, fixture.reading.ID)
+	if err != nil || !reflect.DeepEqual(reading, fixture.reading) || len(reading.Panels) == 0 ||
+		reading.Panels[0].ImageSHA256 != strings.Repeat("ab", 32) {
+		t.Fatalf("restored package reading: %+v, err=%v", reading, err)
+	}
+}
