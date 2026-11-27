@@ -43,7 +43,7 @@ class HistoryClient internal constructor(
     suspend fun saveVoiceMealDraft(command: VoiceMealCommand): VoiceMealDraftSaveResult =
         serialized(onFailure = { VoiceMealDraftSaveResult.STORAGE_ERROR }) {
             val session = readSession() ?: return@serialized VoiceMealDraftSaveResult.AUTH_REQUIRED
-            if (!isValidOperationKey(command.idempotencyKey) || command.grams !in 1..MAX_PORTION_GRAMS) {
+            if (!command.isValidVoiceMealDraft()) {
                 return@serialized VoiceMealDraftSaveResult.INVALID_REQUEST
             }
             if (cache.saveVoiceMealDraft(session.scope(), command)) {
@@ -108,7 +108,7 @@ class HistoryClient internal constructor(
             val id = canonicalMealId(command.mealId)
             if (id == null || !isValidOperationKey(command.idempotencyKey) ||
                 command.grams !in 1..MAX_PORTION_GRAMS || command.expectedRevision < 1 ||
-                (transcript != null && !transcript.isValidQueuedVoiceTranscript())
+                (transcript != null && !transcript.isValidVoiceTranscript())
             ) {
                 return@serialized PortionCorrectionEnqueueResult.INVALID_REQUEST
             }
@@ -419,27 +419,66 @@ internal fun historyClient(
 private val bearerToken = Regex("[A-Za-z0-9_-]{43}")
 private const val MAX_PORTION_GRAMS = 100_000
 private const val MAX_VOICE_TRANSCRIPT_CODE_POINTS = 2_000
+private const val MAX_MEAL_NAME_CODE_POINTS = 160
+private const val MEAL_BODY_LIMIT_BYTES = 32 * 1024
 
-private fun String.isValidQueuedVoiceTranscript(): Boolean {
+private val mealDateFormat = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+private fun VoiceMealCommand.isValidVoiceMealDraft(): Boolean {
+    if (!isValidOperationKey(idempotencyKey) || grams !in 1..MAX_PORTION_GRAMS || !date.isValidMealDate()) {
+        return false
+    }
+    // Each UTF-16 code unit occupies at least one byte in the JSON representation.
+    if (name.length > MEAL_BODY_LIMIT_BYTES ||
+        !name.trim { it.isGoWhitespace() }.isValidMealText(MAX_MEAL_NAME_CODE_POINTS) ||
+        !transcript.isValidVoiceTranscript()
+    ) {
+        return false
+    }
+    return encodeVoiceMealRequest(this).encodeToByteArray().size <= MEAL_BODY_LIMIT_BYTES
+}
+
+private fun String.isValidMealDate(): Boolean {
+    if (!mealDateFormat.matches(this)) return false
+    val year = substring(0, 4).toInt()
+    val month = substring(5, 7).toInt()
+    val day = substring(8, 10).toInt()
+    if (year == 0) return false
+    val daysInMonth = when (month) {
+        2 -> if (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) 29 else 28
+        4, 6, 9, 11 -> 30
+        1, 3, 5, 7, 8, 10, 12 -> 31
+        else -> return false
+    }
+    return day in 1..daysInMonth
+}
+
+private fun String.isValidVoiceTranscript(): Boolean = isValidMealText(MAX_VOICE_TRANSCRIPT_CODE_POINTS)
+
+private fun String.isValidMealText(maxCodePoints: Int): Boolean {
     var index = 0
     var codePoints = 0
     var hasText = false
     while (index < length) {
-        if (++codePoints > MAX_VOICE_TRANSCRIPT_CODE_POINTS) return false
-        when (this[index++]) {
+        if (++codePoints > maxCodePoints) return false
+        when (val unit = this[index++]) {
             '\u0000', in '\uDC00'..'\uDFFF' -> return false
             in '\uD800'..'\uDBFF' -> {
                 if (index == length || this[index] !in '\uDC00'..'\uDFFF') return false
                 index++
                 hasText = true
             }
-            // Go's strings.TrimSpace follows Unicode White_Space, which differs from Char.isWhitespace.
-            in '\t'..'\r', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A',
-            '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> Unit
-            else -> hasText = true
+            else -> hasText = hasText || !unit.isGoWhitespace()
         }
     }
     return hasText
+}
+
+// Go's strings.TrimSpace follows Unicode White_Space, which differs from Char.isWhitespace.
+private fun Char.isGoWhitespace(): Boolean = when (this) {
+    in '\t'..'\r', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A',
+    '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
+    else -> false
 }
 
 private fun signedOut(): HistoryState =
