@@ -15,20 +15,28 @@ const telegramLaunchPruneLimit = 64
 // Consume verifies and claims a Telegram launch in the caller's transaction.
 // The caller must save the authorized operation in the same transaction and commit it.
 func (v *TelegramInitDataVerifier) Consume(ctx context.Context, tx pgx.Tx, rawInitData string) (int64, error) {
+	proof, err := v.consumeLaunch(ctx, tx, rawInitData)
+	if err != nil {
+		return 0, err
+	}
+	return proof.userID, nil
+}
+
+func (v *TelegramInitDataVerifier) consumeLaunch(ctx context.Context, tx pgx.Tx, rawInitData string) (telegramLaunchProof, error) {
 	proof, ok := v.verifyLaunch(rawInitData)
 	if !ok || proof.authSeconds > math.MaxInt64-telegramMaxAgeSeconds {
-		return 0, ErrUnauthorized
+		return telegramLaunchProof{}, ErrUnauthorized
 	}
 	if tx == nil {
-		return 0, errors.New("telegram launch requires a transaction")
+		return telegramLaunchProof{}, errors.New("telegram launch requires a transaction")
 	}
 
 	var now time.Time
 	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
-		return 0, err
+		return telegramLaunchProof{}, err
 	}
 	if !telegramAuthDateFresh(proof.authSeconds, now) {
-		return 0, ErrUnauthorized
+		return telegramLaunchProof{}, ErrUnauthorized
 	}
 
 	// Keep records at their inclusive expiry boundary and avoid locking another
@@ -43,7 +51,7 @@ func (v *TelegramInitDataVerifier) Consume(ctx context.Context, tx pgx.Tx, rawIn
 		)
 		DELETE FROM telegram_launches AS launches
 		USING expired WHERE launches.fingerprint=expired.fingerprint`, telegramLaunchPruneLimit); err != nil {
-		return 0, err
+		return telegramLaunchProof{}, err
 	}
 
 	fingerprint := sha256.Sum256(proof.verifiedHash[:])
@@ -53,17 +61,17 @@ func (v *TelegramInitDataVerifier) Consume(ctx context.Context, tx pgx.Tx, rawIn
 		ON CONFLICT (fingerprint) DO NOTHING
 		RETURNING clock_timestamp()`, fingerprint[:], expiresAt).Scan(&now)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, ErrUnauthorized
+		return telegramLaunchProof{}, ErrUnauthorized
 	}
 	if err != nil {
-		return 0, err
+		return telegramLaunchProof{}, err
 	}
 	// A competing insert may have delayed this claim until after expiry.
 	if !telegramAuthDateFresh(proof.authSeconds, now) {
 		if _, err := tx.Exec(ctx, "DELETE FROM telegram_launches WHERE fingerprint=$1", fingerprint[:]); err != nil {
-			return 0, err
+			return telegramLaunchProof{}, err
 		}
-		return 0, ErrUnauthorized
+		return telegramLaunchProof{}, ErrUnauthorized
 	}
-	return proof.userID, nil
+	return proof, nil
 }
