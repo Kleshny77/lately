@@ -15,6 +15,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -800,6 +802,96 @@ class HistoryClientTest {
                 )
                 assertEquals(listOf(newer), client.cached().meals)
                 assertEquals(List(3) { "correct-portion-1" to """{"grams":28,"revision":1}""" }, requests)
+            }
+        }
+    }
+
+    @Test
+    fun sendsTheOriginalTranscriptOfAConfirmedVoiceCorrectionAndUpdatesHistory() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val transcript = "  На самом деле одну порцию.\nС черникой 🫐.\t "
+            val page = ChangePage("26", listOf(Change("26", "upsert", correction.mealId, mealAfterCorrection)), false)
+            var submitted = false
+
+            withHttp(MockEngine { request ->
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        assertFalse(submitted)
+                        submitted = true
+                        assertEquals(HttpMethod.Patch, request.method)
+                        assertEquals(correction.idempotencyKey, request.headers["Idempotency-Key"])
+                        val body = historyJson.decodeFromString<JsonObject>((request.body as TextContent).text)
+                        assertEquals(
+                            JsonObject(
+                                mapOf(
+                                    "grams" to JsonPrimitive(correction.grams),
+                                    "revision" to JsonPrimitive(correction.expectedRevision),
+                                    "voice_transcript" to JsonPrimitive(transcript),
+                                ),
+                            ),
+                            body,
+                        )
+                        respond(historyJson.encodeToString(mealAfterCorrection))
+                    }
+                    "/v1/sync/changes" -> {
+                        assertEquals("25", request.url.parameters["after"])
+                        respond(historyJson.encodeToString(page))
+                    }
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val synced = HistoryState(true, listOf(mealAfterCorrection), HistoryStatus.READY)
+                assertEquals(
+                    PortionCorrectionResult.Accepted(mealAfterCorrection, synced),
+                    client.correctPortionFromVoice(correction, transcript),
+                )
+                assertEquals(synced.copy(status = HistoryStatus.CACHED), client.cached())
+                assertEquals("26", cache.cursor(scope))
+                assertTrue(submitted)
+            }
+        }
+    }
+
+    @Test
+    fun retriesAnUnconfirmedVoiceCorrectionWithTheSameBodyAndKey() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val transcript = "  Я имел в виду двадцать восемь граммов.\n "
+            val requests = mutableListOf<Pair<String, String>>()
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        val body = (request.body as TextContent).text
+                        val key = assertNotNull(request.headers["Idempotency-Key"])
+                        requests += key to body
+                        if (requests.size == 1) throw IOException("voice correction response lost")
+                        respond(historyJson.encodeToString(mealAfterCorrection))
+                    }
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("26", listOf(mealAfterCorrection))))
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionResult.Unconfirmed, client.correctPortionFromVoice(correction, transcript))
+                assertEquals(1, requests.size)
+                assertEquals(HistoryState(true, emptyList(), HistoryStatus.CACHED), client.cached())
+                assertEquals(
+                    PortionCorrectionResult.Accepted(
+                        mealAfterCorrection, HistoryState(true, listOf(mealAfterCorrection), HistoryStatus.READY),
+                    ),
+                    client.correctPortionFromVoice(correction, transcript),
+                )
+                val expected = correction.idempotencyKey to
+                    """{"grams":28,"revision":1,"voice_transcript":"  Я имел в виду двадцать восемь граммов.\n "}"""
+                assertEquals(listOf(expected, expected), requests)
             }
         }
     }
