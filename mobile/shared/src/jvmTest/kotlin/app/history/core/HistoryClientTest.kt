@@ -309,6 +309,268 @@ class HistoryClientTest {
     }
 
     @Test
+    fun rejectsInvalidVoiceCorrectionsBeforeTheyEnterTheQueue() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            withHttp(MockEngine { throw AssertionError("Saving a correction must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val boundary = "\uFEFF" + "🫐".repeat(1999)
+                for (invalid in listOf("", " \t\n\u0085\u00A0\u2028\u3000", "текст\u0000", boundary + "🫐", "\uD800", "\uDC00")) {
+                    assertEquals(
+                        PortionCorrectionEnqueueResult.INVALID_REQUEST,
+                        client.enqueueVoicePortionCorrection(correction, invalid),
+                    )
+                }
+                assertTrue(client.cached().pendingPortionCorrections.isEmpty())
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueueVoicePortionCorrection(correction, boundary))
+                assertEquals(boundary, cache.nextPortionCorrection(scope)?.transcript)
+
+                val controlText = correction.copy(idempotencyKey = "voice-control-text")
+                // Go does not trim the separator control characters Kotlin may treat as whitespace.
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueueVoicePortionCorrection(controlText, "\u001C\u001F"))
+                val ordinary = correction.copy(idempotencyKey = "ordinary-after-voice")
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(ordinary))
+                assertEquals(listOf(correction, controlText, ordinary), client.cached().pendingPortionCorrections)
+            }
+        }
+    }
+
+    @Test
+    fun upgradesLegacyCorrectionQueueAndReplaysVoiceTranscriptExactlyAfterReopen() = runTest {
+        withDatabase { path ->
+            BundledSQLiteDriver().open(path).use { db ->
+                db.prepare(
+                    """
+                    CREATE TABLE pending_portion_correction (
+                        id INTEGER PRIMARY KEY,
+                        origin TEXT NOT NULL,
+                        account_id TEXT NOT NULL,
+                        operation_key TEXT NOT NULL,
+                        meal_id TEXT NOT NULL,
+                        grams INTEGER NOT NULL,
+                        expected_revision INTEGER NOT NULL,
+                        UNIQUE (origin, account_id, operation_key)
+                    )
+                    """.trimIndent(),
+                ).use { it.step() }
+                db.prepare("INSERT INTO pending_portion_correction VALUES (23, ?, ?, ?, ?, ?, ?)").use {
+                    it.bindText(1, origin)
+                    it.bindText(2, accountID)
+                    it.bindText(3, correction.idempotencyKey)
+                    it.bindText(4, correction.mealId)
+                    it.bindLong(5, correction.grams.toLong())
+                    it.bindLong(6, correction.expectedRevision)
+                    it.step()
+                }
+            }
+
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val voice = correction.copy(grams = 31, expectedRevision = 2, idempotencyKey = "voice-portion-2")
+            val transcript = "\uFEFF  На самом деле тридцать один грамм.\nС черникой 🫐.\t "
+            val corrected = mealAfterCorrection.copy(grams = voice.grams, revision = 3)
+            val requests = mutableListOf<Pair<String, String>>()
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        requests += assertNotNull(request.headers["Idempotency-Key"]) to (request.body as TextContent).text
+                        if (requests.size == 2) throw IOException("voice correction response lost")
+                        respond(historyJson.encodeToString(mealAfterCorrection))
+                    }
+                    "/v1/sync/snapshot" ->
+                        respond(historyJson.encodeToString(Snapshot("26", listOf(mealAfterCorrection))))
+                    else -> throw AssertionError("Unexpected legacy or voice correction request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(23L, cache.nextPortionCorrection(scope)?.rowId)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueuePortionCorrection(correction))
+                assertEquals(
+                    PortionCorrectionEnqueueResult.OPERATION_KEY_REUSED,
+                    client.enqueueVoicePortionCorrection(correction, transcript),
+                )
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueueVoicePortionCorrection(voice, transcript))
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueueVoicePortionCorrection(voice, transcript))
+                assertEquals(PortionCorrectionEnqueueResult.OPERATION_KEY_REUSED, client.enqueuePortionCorrection(voice))
+                assertEquals(
+                    PortionCorrectionEnqueueResult.OPERATION_KEY_REUSED,
+                    client.enqueueVoicePortionCorrection(voice, transcript.drop(1)),
+                )
+                assertEquals(listOf(correction, voice), client.cached().pendingPortionCorrections)
+                val ordinary = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+                assertEquals(correction, ordinary.command)
+                assertIs<PortionCorrectionResult.Accepted>(ordinary.result)
+                assertTrue(ordinary.removedFromQueue)
+                assertEquals(
+                    correction.idempotencyKey to """{"grams":28,"revision":1}""",
+                    requests.single(),
+                )
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(voice, PortionCorrectionResult.Unconfirmed, false),
+                    client.sendNextPendingPortionCorrection(),
+                )
+            }
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        requests += assertNotNull(request.headers["Idempotency-Key"]) to (request.body as TextContent).text
+                        respond(historyJson.encodeToString(corrected))
+                    }
+                    "/v1/sync/changes" -> {
+                        assertEquals("26", request.url.parameters["after"])
+                        val page = ChangePage("27", listOf(Change("27", "upsert", corrected.id, corrected)), false)
+                        respond(historyJson.encodeToString(page))
+                    }
+                    else -> throw AssertionError("Unexpected voice correction replay request")
+                }
+            }) { http ->
+                val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(listOf(voice), reopened.cached().pendingPortionCorrections)
+                assertEquals(transcript, cache.nextPortionCorrection(scope)?.transcript)
+                val ready = HistoryState(true, listOf(corrected), HistoryStatus.READY)
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(
+                        voice, PortionCorrectionResult.Accepted(corrected, ready), true,
+                    ),
+                    reopened.sendNextPendingPortionCorrection(),
+                )
+                assertEquals(3, requests.size)
+                assertEquals(voice.idempotencyKey, requests[1].first)
+                assertEquals(requests[1], requests[2])
+                val body = historyJson.decodeFromString<JsonObject>(requests.last().second)
+                assertEquals(JsonPrimitive(transcript), body["voice_transcript"])
+                assertEquals(PendingPortionCorrectionResult.NoPending, reopened.sendNextPendingPortionCorrection())
+            }
+        }
+    }
+
+    @Test
+    fun keepsTheVoiceTranscriptWhenRebasingAndReplayingAfterALostResponse() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val transcript = "\uFEFF Уточнил вес.\nНа самом деле 28 граммов. "
+            val requests = mutableListOf<Pair<String, String>>()
+            val corrected = mealAfterCorrection.copy(revision = 3)
+            val replacement = withVoiceConflictAndLostReply(path, vault, transcript, requests)
+            assertEquals(transcript, cache.nextPortionCorrection(scope)?.transcript)
+
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        requests += assertNotNull(request.headers["Idempotency-Key"]) to (request.body as TextContent).text
+                        respond(historyJson.encodeToString(corrected))
+                    }
+                    "/v1/sync/snapshot" ->
+                        respond(historyJson.encodeToString(Snapshot("27", listOf(corrected))))
+                    else -> throw AssertionError("Unexpected rebased voice correction request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val expected = HistoryState(true, listOf(corrected), HistoryStatus.READY)
+                assertEquals(
+                    PendingPortionCorrectionResult.Attempted(
+                        replacement, PortionCorrectionResult.Accepted(corrected, expected), true,
+                    ),
+                    client.sendNextPendingPortionCorrection(),
+                )
+                assertTrue(client.cached().pendingPortionCorrections.isEmpty())
+            }
+            assertEquals(3, requests.size)
+            assertEquals(correction.idempotencyKey, requests[0].first)
+            assertEquals(replacement.idempotencyKey, requests[1].first)
+            assertEquals(requests[1], requests[2])
+            val originalBody = historyJson.decodeFromString<JsonObject>(requests[0].second)
+            val rebasedBody = historyJson.decodeFromString<JsonObject>(requests[1].second)
+            assertEquals(JsonPrimitive(1), originalBody["revision"])
+            assertEquals(JsonPrimitive(2), rebasedBody["revision"])
+            assertEquals(JsonPrimitive(transcript), originalBody["voice_transcript"])
+            assertEquals(JsonPrimitive(transcript), rebasedBody["voice_transcript"])
+        }
+    }
+
+    @Test
+    fun preventsBothStaleConflictDecisionsFromChangingAVoiceReplacement() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            var patches = 0
+            withHttp(MockEngine { request ->
+                when (request.url.encodedPath) {
+                    correctionPath -> {
+                        patches++
+                        respond(conflictBody(serverPortion), HttpStatusCode.Conflict)
+                    }
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("26", listOf(serverPortion))))
+                    else -> throw AssertionError("Unexpected stale voice correction request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueueVoicePortionCorrection(correction, "Старый текст"))
+                val attempt = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+                val stale = assertNotNull(attempt.conflict)
+                assertTrue(cache.removePortionCorrection(scope, stale.queued))
+                assertTrue(cache.enqueuePortionCorrection(scope, correction, "Новый текст"))
+                assertEquals(stale.queued.rowId, cache.nextPortionCorrection(scope)?.rowId)
+                for (choice in PendingPortionConflictChoice.entries) {
+                    assertEquals(
+                        PendingPortionConflictResolution.StaleConflict,
+                        client.resolvePendingPortionConflict(stale, choice),
+                    )
+                    assertEquals("Новый текст", cache.nextPortionCorrection(scope)?.transcript)
+                }
+                assertEquals(1, patches)
+                val current = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+                assertEquals(
+                    PendingPortionConflictResolution.KeptServer(
+                        HistoryState(true, listOf(serverPortion), HistoryStatus.READY),
+                    ),
+                    client.resolvePendingPortionConflict(assertNotNull(current.conflict), PendingPortionConflictChoice.KEEP_SERVER),
+                )
+                assertEquals(2, patches)
+                assertEquals(PendingPortionCorrectionResult.NoPending, client.sendNextPendingPortionCorrection())
+            }
+        }
+    }
+
+    private suspend fun withVoiceConflictAndLostReply(
+        path: String,
+        vault: TestVault,
+        transcript: String,
+        requests: MutableList<Pair<String, String>>,
+    ): PortionCorrectionCommand {
+        var replacement: PortionCorrectionCommand? = null
+        withHttp(MockEngine { request ->
+            assertEquals(correctionPath, request.url.encodedPath)
+            requests += assertNotNull(request.headers["Idempotency-Key"]) to (request.body as TextContent).text
+            if (requests.size != 1) throw IOException("rebased voice correction response lost")
+            respond(conflictBody(serverPortion), HttpStatusCode.Conflict)
+        }) { http ->
+            val client = historyClient(http, path, vault, allowLocalHttp = true)
+            assertEquals(PortionCorrectionEnqueueResult.SAVED, client.enqueueVoicePortionCorrection(correction, transcript))
+            val attempted = assertIs<PendingPortionCorrectionResult.Attempted>(client.sendNextPendingPortionCorrection())
+            val conflict = assertNotNull(attempted.conflict)
+            val resolution = client.resolvePendingPortionConflict(conflict, PendingPortionConflictChoice.KEEP_DRAFT)
+            val rebased = assertIs<PendingPortionConflictResolution.Retried>(resolution).attempt
+            assertNotEquals(correction.idempotencyKey, rebased.command.idempotencyKey)
+            assertEquals(correction.copy(expectedRevision = 2, idempotencyKey = rebased.command.idempotencyKey), rebased.command)
+            assertEquals(PortionCorrectionResult.Unconfirmed, rebased.result)
+            assertFalse(rebased.removedFromQueue)
+            replacement = rebased.command
+        }
+        return assertNotNull(replacement)
+    }
+
+    @Test
     fun replaysTheOldestDraftAfterReopenAndRemovesItOnlyWhenAcknowledged() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)
