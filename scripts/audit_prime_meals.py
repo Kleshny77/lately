@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Summarize the stored meal projection of a complete PRIME JSON export."""
 
+from __future__ import annotations
+
 import argparse
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, DecimalException, localcontext
 import json
@@ -20,6 +23,15 @@ class AuditError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class ExportedMeal:
+    identifier: str
+    active: bool
+    day: str | None
+    details: dict
+    nutrients: dict[str, Decimal | None]
+
+
 class DayTotals:
     def __init__(self):
         self.meal_count = 0
@@ -28,7 +40,7 @@ class DayTotals:
 
     def add(self, nutrients):
         self.meal_count += 1
-        for name, amount in zip(NUTRIENTS, nutrients):
+        for name, amount in nutrients.items():
             if amount is not None:
                 self.known[name] += 1
                 self.totals[name] += amount
@@ -69,6 +81,14 @@ def read_export(stream):
         return json.load(stream, parse_float=Decimal, parse_constant=reject_nonfinite, object_pairs_hook=unique_object)
     except (ValueError, DecimalException, RecursionError):
         raise AuditError("Файл экспорта PRIME содержит некорректный JSON.") from None
+
+
+def read_export_file(path):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return read_export(stream)
+    except OSError:
+        raise AuditError("Не удалось прочитать файл экспорта PRIME.") from None
 
 
 def table_rows(tables, name):
@@ -118,7 +138,7 @@ def meal_amount(row, name):
     return amount
 
 
-def audit(export):
+def export_tables(export):
     if not isinstance(export, dict) or type(export.get("schema_version")) is not int or export["schema_version"] != 1:
         raise AuditError("Поддерживается только переносимый JSON-экспорт PRIME версии 1.")
     if export.get("scope") != "all" or "selection" in export:
@@ -126,7 +146,10 @@ def audit(export):
     tables = export.get("tables")
     if not isinstance(tables, dict):
         raise AuditError("В экспорте отсутствует или повреждён объект tables.")
+    return tables
 
+
+def exported_meals(tables):
     records = {}
     expected_meals = 0
     for row in table_rows(tables, "records"):
@@ -139,37 +162,43 @@ def audit(export):
         records[identifier] = meal_record(row) if kind == "meal" else None
         expected_meals += kind == "meal"
 
-    meals = table_rows(tables, "meal_records")
     seen = set()
+    for row in table_rows(tables, "meal_records"):
+        identifier = row_id(row, "meal_records", "record_id")
+        if identifier in seen:
+            raise AuditError("В tables.meal_records повторяется ID записи.")
+        seen.add(identifier)
+        record = records.get(identifier)
+        if record is None:
+            raise AuditError("Строка tables.meal_records не связана с записью питания в tables.records.")
+        active, day = record
+        nutrients = {name: meal_amount(row, name) for name in NUTRIENTS}
+        yield ExportedMeal(identifier, active, day, row, nutrients)
+    if len(seen) != expected_meals:
+        raise AuditError("Записи питания из tables.records не хватает строки в tables.meal_records.")
+
+
+def audit(export):
+    tables = export_tables(export)
+    meal_count = len(table_rows(tables, "meal_records"))
     days = defaultdict(DayTotals)
     undated = DayTotals()
     inactive = 0
     with localcontext() as context:
         # SQLite REAL amounts may span hundreds of decimal places. Leave enough
         # digits for both the smallest input place and a carry across all rows.
-        context.prec = MAX_SQLITE_REAL.adjusted() + 1 + MAX_SQLITE_REAL_SCALE + len(str(len(meals)))
-        for row in meals:
-            identifier = row_id(row, "meal_records", "record_id")
-            if identifier in seen:
-                raise AuditError("В tables.meal_records повторяется ID записи.")
-            seen.add(identifier)
-            record = records.get(identifier)
-            if record is None:
-                raise AuditError("Строка tables.meal_records не связана с записью питания в tables.records.")
-            active, day = record
-            nutrients = [meal_amount(row, name) for name in NUTRIENTS]
-            if active:
-                totals = undated if day is None else days[day]
-                totals.add(nutrients)
+        context.prec = MAX_SQLITE_REAL.adjusted() + 1 + MAX_SQLITE_REAL_SCALE + len(str(meal_count))
+        for meal in exported_meals(tables):
+            if meal.active:
+                totals = undated if meal.day is None else days[meal.day]
+                totals.add(meal.nutrients)
             else:
                 inactive += 1
-    if len(seen) != expected_meals:
-        raise AuditError("Записи питания из tables.records не хватает строки в tables.meal_records.")
 
     return {
         "schema_version": 1,
         "scope": "all",
-        "total_meals": expected_meals,
+        "total_meals": meal_count,
         "inactive_meals": inactive,
         "days": {day: totals.report() for day, totals in sorted(days.items())},
         "undated": undated.report(),
@@ -181,11 +210,7 @@ def main():
     parser.add_argument("path", type=Path, help="файл переносимого экспорта PRIME")
     options = parser.parse_args()
     try:
-        with options.path.open(encoding="utf-8") as stream:
-            report = audit(read_export(stream))
-    except OSError:
-        print("Не удалось прочитать файл экспорта PRIME.", file=sys.stderr)
-        return 1
+        report = audit(read_export_file(options.path))
     except AuditError as error:
         print(error, file=sys.stderr)
         return 1
