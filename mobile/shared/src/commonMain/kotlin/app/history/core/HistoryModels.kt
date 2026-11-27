@@ -62,6 +62,22 @@ sealed class MealCreationResult {
     data object Unconfirmed : MealCreationResult()
 }
 
+sealed class PendingVoiceMealResult {
+    data object NoPending : PendingVoiceMealResult()
+    data object AuthRequired : PendingVoiceMealResult()
+    data object StorageError : PendingVoiceMealResult()
+
+    /**
+     * [removedFromQueue] confirms that the original draft is absent after an accepted write.
+     * A replacement stays queued. A storage failure leaves the accepted receipt available.
+     */
+    data class Attempted(
+        val command: VoiceMealCommand,
+        val result: MealCreationResult,
+        val removedFromQueue: Boolean,
+    ) : PendingVoiceMealResult()
+}
+
 enum class MealCreationRejection {
     INVALID_REQUEST,
     AUTH_REQUIRED,

@@ -55,6 +55,18 @@ internal class HistoryCache(private val databasePath: String) {
         }
     }
 
+    fun nextVoiceMealDraft(scope: CacheScope): VoiceMealCommand? = database { db ->
+        db.prepare(
+            """
+            SELECT payload FROM voice_meal_draft
+            WHERE origin = ? AND account_id = ? ORDER BY id LIMIT 1
+            """.trimIndent(),
+        ).use { statement ->
+            statement.bindScope(scope)
+            if (statement.step()) statement.readVoiceMealDraft() else null
+        }
+    }
+
     fun discardVoiceMealDraft(scope: CacheScope, command: VoiceMealCommand): Boolean = database { db ->
         db.writeTransaction {
             if (db.readVoiceMealDraft(scope, command.idempotencyKey) != command) return@writeTransaction false
@@ -66,7 +78,8 @@ internal class HistoryCache(private val databasePath: String) {
                 statement.bindText(3, command.idempotencyKey)
                 statement.step()
             }
-            db.changedOneRow()
+            check(db.changedOneRow()) { "Voice meal draft was not deleted" }
+            true
         }
     }
 
