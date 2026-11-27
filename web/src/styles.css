@@ -1,0 +1,94 @@
+:root {
+  color-scheme: light;
+  color: #20262d;
+  background: #f7f8fa;
+  font: 100%/1.5 system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  box-sizing: border-box;
+  max-width: 44rem;
+  margin: 2rem auto;
+  padding: 0 1rem;
+}
+
+.page-header,
+.login-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+.page-header {
+  justify-content: space-between;
+  margin-bottom: 1.5rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.65rem;
+}
+
+label {
+  display: block;
+  margin-bottom: 0.4rem;
+}
+
+input,
+button {
+  padding: 0.45rem 0.7rem;
+  border: 1px solid #9ca5af;
+  border-radius: 0.3rem;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+
+button:enabled {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid #315b88;
+  outline-offset: 2px;
+}
+
+[role="alert"] {
+  color: #8b2131;
+}
+
+.meal-list {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0;
+  list-style: none;
+}
+
+.meal-list button {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  justify-content: space-between;
+  gap: 0.3rem 1rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+article {
+  overflow-wrap: anywhere;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.5rem 1rem;
+}
+
+dd {
+  margin: 0;
+}

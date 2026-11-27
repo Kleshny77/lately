@@ -1,0 +1,27 @@
+import { defineConfig } from "vite";
+
+const apiPort = process.env.LATELY_WEB_API_PORT ?? "8080";
+if (!/^[1-9][0-9]{0,4}$/.test(apiPort) || Number(apiPort) > 65535) {
+  throw new Error("LATELY_WEB_API_PORT должен быть номером порта от 1 до 65535");
+}
+
+const mealId = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
+const historyApiRoutes = "^/v1/(?:auth/sessions?|sync/snapshot|meals/" + mealId + ")$";
+
+export default defineConfig({
+  server: {
+    host: "127.0.0.1",
+    port: 5173,
+    strictPort: true,
+    cors: false,
+    proxy: {
+      [historyApiRoutes]: {
+        target: "http://127.0.0.1:" + apiPort,
+      },
+    },
+  },
+  preview: {
+    host: "127.0.0.1",
+    proxy: {},
+  },
+});
