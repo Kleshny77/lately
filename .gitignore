@@ -3,5 +3,6 @@
 /mobile/.kotlin/
 /mobile/**/build/
 /mobile/local.properties
+/mobile/ios/**/xcuserdata/
 .env
 *.local

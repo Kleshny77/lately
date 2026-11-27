@@ -14,6 +14,24 @@
 
 Тесты используют отдельную SQLite и тестовые HTTP-ответы. В CI также компилируется Android-библиотека с SDK 36. Статический фреймворк для iOS Simulator можно собрать на Mac с Apple Silicon и Xcode задачей `:shared:linkDebugFrameworkIosSimulatorArm64`.
 
+## Демоистория на iOS
+
+На Mac с Apple Silicon установите Xcode с iOS Simulator и укажите JDK 25 в `JAVA_HOME`. Gradle также использует Android SDK 36 при настройке общего модуля. Из корня репозитория запустите `python3 scripts/demo.py` и оставьте терминал открытым.
+
+Откройте `mobile/ios/MealHistory.xcodeproj` в Xcode, выберите схему `MealHistory` и отдельный iPhone Simulator. При запуске Xcode собирает статический фреймворк `HistoryCore` через Gradle. Введите адрес API из вывода демостенда и временный ключ из указанного файла. В списке появятся три вымышленные записи. Откройте йогурт, чтобы увидеть 125 г и ревизию 2. HTTP для `127.0.0.1` и `localhost` разрешён в Debug на симуляторе. Для обычного подключения используется HTTPS.
+
+Для запуска XCUITest передайте адрес API, путь к выведенному файлу ключа, ID йогурта из `GET /v1/sync/snapshot` и UUID выбранного симулятора.
+
+```sh
+TEST_RUNNER_LATELY_IOS_DEMO_URL="$demo_api" \
+TEST_RUNNER_LATELY_IOS_DEMO_KEY="$(cat "$demo_key_file")" \
+TEST_RUNNER_LATELY_IOS_DEMO_MEAL_ID="$yogurt_id" \
+  xcodebuild test -project mobile/ios/MealHistory.xcodeproj -scheme MealHistory \
+    -destination "id=$simulator_id" -derivedDataPath .build/ios-demo-history
+```
+
+Тест проверяет вход, три названия и массу на второй ревизии йогурта. Если параметры демостенда не заданы, XCTest пометит проверку как пропущенную. После проверки остановите демостенд нажатием `Ctrl+C`.
+
 ## Веб-история питания
 
 Для локальной проверки нужен Node.js 24 LTS. Запустите Go-сервер командой `./scripts/dev.sh` в первом терминале. Во втором терминале выполните эти команды из корня репозитория.
