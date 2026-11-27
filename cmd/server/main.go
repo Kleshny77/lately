@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lately/internal/accounts"
@@ -32,6 +33,7 @@ const (
 	mcpOAuthSubjectSetting        = "DAILY_MCP_OAUTH_SUBJECT"
 	openFoodFactsUserAgentSetting = "DAILY_OPEN_FOOD_FACTS_USER_AGENT"
 	foodDataCentralAPIKeySetting  = "DAILY_FOOD_DATA_CENTRAL_API_KEY"
+	telegramBotTokenSetting       = "DAILY_TELEGRAM_BOT_TOKEN"
 )
 
 func main() {
@@ -69,6 +71,10 @@ func run() error {
 		externalNutrients = append(externalNutrients, client)
 	}
 	authMode := os.Getenv("DAILY_AUTH_MODE")
+	telegramVerifier, err := configuredTelegramVerifier(authMode, os.Getenv(telegramBotTokenSetting))
+	if err != nil {
+		return err
+	}
 	mcpReadHash, err := localMCPTokenHash(authMode, mcpReadHashSetting, os.Getenv(mcpReadHashSetting))
 	if err != nil {
 		return err
@@ -119,6 +125,9 @@ func run() error {
 	mux := http.NewServeMux()
 	sessions := accounts.NewService(pool, verifier, devAccount)
 	mux.Handle("/", httpapi.NewHandlerWithNutrientSource(store, sessions, externalNutrients...))
+	if telegramVerifier != nil {
+		mux.Handle(httpapi.TelegramLinkPath, httpapi.NewTelegramLinkHandler(sessions, telegramVerifier))
+	}
 	if mcpReadHash != nil || mcpWriteHash != nil {
 		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, mcpReadHash, mcpWriteHash))
 	}
@@ -234,6 +243,19 @@ func localMCPTokenHash(authMode, setting, encoded string) (*[sha256.Size]byte, e
 		return nil, fmt.Errorf("%s must be a 64-character hex digest", setting)
 	}
 	return &hash, nil
+}
+
+func configuredTelegramVerifier(authMode, botToken string) (*accounts.TelegramInitDataVerifier, error) {
+	if botToken == "" {
+		return nil, nil
+	}
+	if authMode != "oidc" {
+		return nil, fmt.Errorf("%s requires OIDC authentication", telegramBotTokenSetting)
+	}
+	if strings.ContainsFunc(botToken, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return nil, fmt.Errorf("%s must not contain whitespace or control characters", telegramBotTokenSetting)
+	}
+	return accounts.NewTelegramInitDataVerifier(botToken)
 }
 
 func accountVerifier(ctx context.Context) (accounts.Verifier, string, error) {
