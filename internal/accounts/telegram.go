@@ -43,20 +43,43 @@ func NewTelegramInitDataVerifier(botToken string) (*TelegramInitDataVerifier, er
 	return v, nil
 }
 
+type telegramLaunchProof struct {
+	userID       int64
+	authSeconds  int64
+	verifiedHash [sha256.Size]byte
+}
+
 // Verify returns only the numeric user identifier from authenticated launch data.
 func (v *TelegramInitDataVerifier) Verify(rawInitData string, now time.Time) (int64, error) {
-	if v == nil || !v.configured {
+	proof, ok := v.verifyLaunch(rawInitData)
+	if !ok || !telegramAuthDateFresh(proof.authSeconds, now) {
 		return 0, ErrUnauthorized
 	}
+	return proof.userID, nil
+}
+
+func (v *TelegramInitDataVerifier) verifyLaunch(rawInitData string) (telegramLaunchProof, bool) {
+	if v == nil || !v.configured {
+		return telegramLaunchProof{}, false
+	}
 	fields, ok := parseTelegramInitData(rawInitData)
-	if !ok || !v.authenticates(fields) || !telegramAuthDateFresh(fields["auth_date"], now) {
-		return 0, ErrUnauthorized
+	if !ok {
+		return telegramLaunchProof{}, false
+	}
+	verifiedHash, ok := v.authenticateHash(fields)
+	if !ok {
+		return telegramLaunchProof{}, false
+	}
+	rawAuthDate := fields["auth_date"]
+	authSeconds, err := strconv.ParseInt(rawAuthDate, 10, 64)
+	if err != nil || authSeconds <= 0 || strconv.FormatInt(authSeconds, 10) != rawAuthDate {
+		return telegramLaunchProof{}, false
 	}
 	id, ok := telegramUserID(fields["user"])
 	if !ok {
-		return 0, ErrUnauthorized
+		return telegramLaunchProof{}, false
 	}
-	return id, nil
+	return telegramLaunchProof{userID: id, authSeconds: authSeconds, verifiedHash: verifiedHash}, true
 }
 
 func parseTelegramInitData(raw string) (map[string]string, bool) {
@@ -85,13 +108,13 @@ func parseTelegramInitData(raw string) (map[string]string, bool) {
 	return fields, true
 }
 
-func (v *TelegramInitDataVerifier) authenticates(fields map[string]string) bool {
-	if len(fields["hash"]) != hex.EncodedLen(sha256.Size) {
-		return false
+func (v *TelegramInitDataVerifier) authenticateHash(fields map[string]string) ([sha256.Size]byte, bool) {
+	var provided [sha256.Size]byte
+	if len(fields["hash"]) != hex.EncodedLen(len(provided)) {
+		return [sha256.Size]byte{}, false
 	}
-	provided, err := hex.DecodeString(fields["hash"])
-	if err != nil {
-		return false
+	if _, err := hex.Decode(provided[:], []byte(fields["hash"])); err != nil {
+		return [sha256.Size]byte{}, false
 	}
 	keys := make([]string, 0, len(fields)-1)
 	for key := range fields {
@@ -107,14 +130,13 @@ func (v *TelegramInitDataVerifier) authenticates(fields map[string]string) bool 
 	}
 	mac := hmac.New(sha256.New, v.key[:])
 	_, _ = io.WriteString(mac, strings.Join(lines, "\n"))
-	return hmac.Equal(provided, mac.Sum(nil))
+	if !hmac.Equal(provided[:], mac.Sum(nil)) {
+		return [sha256.Size]byte{}, false
+	}
+	return provided, true
 }
 
-func telegramAuthDateFresh(raw string, now time.Time) bool {
-	seconds, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || seconds <= 0 || strconv.FormatInt(seconds, 10) != raw {
-		return false
-	}
+func telegramAuthDateFresh(seconds int64, now time.Time) bool {
 	nowSeconds := now.Unix()
 	if seconds > nowSeconds {
 		return nowSeconds > math.MaxInt64-telegramFutureToleranceSeconds ||
