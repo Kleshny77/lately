@@ -37,17 +37,7 @@ class HistoryClient internal constructor(
         serialized(onFailure = { MealCreationResult.Unconfirmed }) {
             val session = readSession()
                 ?: return@serialized MealCreationResult.Rejected(MealCreationRejection.AUTH_REQUIRED)
-            val receipt = try {
-                api.createMealFromVoice(session, command)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: AuthenticationRequired) {
-                return@serialized MealCreationResult.Rejected(MealCreationRejection.AUTH_REQUIRED)
-            } catch (failure: MealCreationRejected) {
-                return@serialized MealCreationResult.Rejected(failure.reason)
-            }
-            currentCoroutineContext().ensureActive()
-            MealCreationResult.Accepted(receipt, synchronize(session))
+            submitVoiceMeal(session, command)
         }
 
     suspend fun saveVoiceMealDraft(command: VoiceMealCommand): VoiceMealDraftSaveResult =
@@ -79,6 +69,26 @@ class HistoryClient internal constructor(
             } else {
                 VoiceMealDraftDiscardResult.NOT_FOUND
             }
+        }
+
+    /** Sends only the oldest draft for the active account and server. */
+    suspend fun sendNextPendingVoiceMeal(): PendingVoiceMealResult =
+        serialized(onFailure = { PendingVoiceMealResult.StorageError }) {
+            val session = readSession() ?: return@serialized PendingVoiceMealResult.AuthRequired
+            val scope = session.scope()
+            val command = cache.nextVoiceMealDraft(scope) ?: return@serialized PendingVoiceMealResult.NoPending
+            var removed = false
+            val result = submitVoiceMeal(session, command) {
+                try {
+                    cache.discardVoiceMealDraft(scope, command)
+                    removed = true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // The accepted receipt is usable even if the draft cannot be removed.
+                }
+            }
+            PendingVoiceMealResult.Attempted(command, result, removed)
         }
 
     suspend fun enqueuePortionCorrection(command: PortionCorrectionCommand): PortionCorrectionEnqueueResult =
@@ -215,6 +225,27 @@ class HistoryClient internal constructor(
             }
         }
         signedOut()
+    }
+
+    private suspend fun submitVoiceMeal(
+        session: StoredSession,
+        command: VoiceMealCommand,
+        onReceipt: () -> Unit = {},
+    ): MealCreationResult {
+        val receipt = try {
+            api.createMealFromVoice(session, command)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: AuthenticationRequired) {
+            return MealCreationResult.Rejected(MealCreationRejection.AUTH_REQUIRED)
+        } catch (failure: MealCreationRejected) {
+            return MealCreationResult.Rejected(failure.reason)
+        } catch (_: Exception) {
+            return MealCreationResult.Unconfirmed
+        }
+        currentCoroutineContext().ensureActive()
+        onReceipt()
+        return MealCreationResult.Accepted(receipt, synchronize(session))
     }
 
     private suspend fun sendPendingPortionCorrection(
