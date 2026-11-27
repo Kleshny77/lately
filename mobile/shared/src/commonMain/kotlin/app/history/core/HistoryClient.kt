@@ -92,15 +92,27 @@ class HistoryClient internal constructor(
         }
 
     suspend fun enqueuePortionCorrection(command: PortionCorrectionCommand): PortionCorrectionEnqueueResult =
+        enqueuePortionCorrection(command, transcript = null)
+
+    suspend fun enqueueVoicePortionCorrection(
+        command: PortionCorrectionCommand,
+        transcript: String,
+    ): PortionCorrectionEnqueueResult = enqueuePortionCorrection(command, transcript)
+
+    private suspend fun enqueuePortionCorrection(
+        command: PortionCorrectionCommand,
+        transcript: String?,
+    ): PortionCorrectionEnqueueResult =
         serialized(onFailure = { PortionCorrectionEnqueueResult.STORAGE_ERROR }) {
             val session = readSession() ?: return@serialized PortionCorrectionEnqueueResult.AUTH_REQUIRED
             val id = canonicalMealId(command.mealId)
             if (id == null || !isValidOperationKey(command.idempotencyKey) ||
-                command.grams !in 1..MAX_PORTION_GRAMS || command.expectedRevision < 1
+                command.grams !in 1..MAX_PORTION_GRAMS || command.expectedRevision < 1 ||
+                (transcript != null && !transcript.isValidQueuedVoiceTranscript())
             ) {
                 return@serialized PortionCorrectionEnqueueResult.INVALID_REQUEST
             }
-            if (cache.enqueuePortionCorrection(session.scope(), command.copy(mealId = id))) {
+            if (cache.enqueuePortionCorrection(session.scope(), command.copy(mealId = id), transcript)) {
                 PortionCorrectionEnqueueResult.SAVED
             } else {
                 PortionCorrectionEnqueueResult.OPERATION_KEY_REUSED
@@ -113,7 +125,7 @@ class HistoryClient internal constructor(
     /**
      * Submits an already confirmed correction with its original transcript. On an
      * [PortionCorrectionResult.Unconfirmed] result, retry with the same command and transcript.
-     * The client does not queue the transcript for offline delivery.
+     * Use [enqueueVoicePortionCorrection] to save a correction for offline delivery.
      */
     suspend fun correctPortionFromVoice(
         command: PortionCorrectionCommand,
@@ -255,7 +267,7 @@ class HistoryClient internal constructor(
         val scope = session.scope()
         val command = queued.command
         var removed = false
-        val result = submitPortionCorrection(session, command) { receipt ->
+        val result = submitPortionCorrection(session, command, queued.transcript) { receipt ->
             check(
                 receipt.grams == command.grams && receipt.revision > 0 &&
                     receipt.revision - 1 == command.expectedRevision,
@@ -406,6 +418,29 @@ internal fun historyClient(
 
 private val bearerToken = Regex("[A-Za-z0-9_-]{43}")
 private const val MAX_PORTION_GRAMS = 100_000
+private const val MAX_VOICE_TRANSCRIPT_CODE_POINTS = 2_000
+
+private fun String.isValidQueuedVoiceTranscript(): Boolean {
+    var index = 0
+    var codePoints = 0
+    var hasText = false
+    while (index < length) {
+        if (++codePoints > MAX_VOICE_TRANSCRIPT_CODE_POINTS) return false
+        when (this[index++]) {
+            '\u0000', in '\uDC00'..'\uDFFF' -> return false
+            in '\uD800'..'\uDBFF' -> {
+                if (index == length || this[index] !in '\uDC00'..'\uDFFF') return false
+                index++
+                hasText = true
+            }
+            // Go's strings.TrimSpace follows Unicode White_Space, which differs from Char.isWhitespace.
+            in '\t'..'\r', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A',
+            '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> Unit
+            else -> hasText = true
+        }
+    }
+    return hasText
+}
 
 private fun signedOut(): HistoryState =
     HistoryState(signedIn = false, meals = emptyList(), status = HistoryStatus.SIGNED_OUT)
