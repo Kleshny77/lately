@@ -43,8 +43,8 @@ jobs:
         env:
           DAILY_TEST_DATABASE_URL: postgresql://ci:ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/lately_test?sslmode=disable
         run: ./scripts/check.sh
-      - name: Test audit scripts
-        run: python3 -B -m unittest discover -s scripts -p 'test_audit_*.py'
+      - name: Test Python scripts
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
       - name: Validate OpenAPI
         run: |
           python3 -m venv .build/openapi-validation
