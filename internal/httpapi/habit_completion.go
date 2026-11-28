@@ -41,3 +41,29 @@ func (a api) recordHabitCompletion(w http.ResponseWriter, r *http.Request, accou
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
+
+func (a api) recordHabitPartCompletion(w http.ResponseWriter, r *http.Request, account string) {
+	notFound := apiError{Code: "habit_part_not_found"}
+	habitID, validHabit := normalizeUUID(r.PathValue("id"))
+	partID, validPart := normalizeUUID(r.PathValue("part_id"))
+	if !validHabit || !validPart {
+		writeJSON(w, http.StatusNotFound, notFound)
+		return
+	}
+	if !readEmptyBody(w, r) {
+		return
+	}
+	_, err := a.habitStore.RecordPartCompletion(r.Context(), account, habitID, partID, r.PathValue("date"))
+	switch {
+	case errors.Is(err, habits.ErrInvalidDay):
+		invalid(w, "date")
+	case errors.Is(err, habits.ErrNotFound), errors.Is(err, habits.ErrNotCompoundHabit):
+		writeJSON(w, http.StatusNotFound, notFound)
+	case errors.Is(err, habits.ErrBeforeCompoundStart):
+		writeJSON(w, http.StatusConflict, apiError{Code: "habit_not_started"})
+	case err != nil:
+		writeError(w, err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
