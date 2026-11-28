@@ -61,7 +61,7 @@ def metadata_by_id(rows):
     return metadata
 
 
-def verify_original(row, expected_size, expected_digest):
+def verified_original_bytes(row, expected_size, expected_digest):
     encoded = row.get("base64")
     if not isinstance(encoded, str):
         raise AuditError("Оригинал должен содержать строку base64.")
@@ -78,7 +78,11 @@ def verify_original(row, expected_size, expected_digest):
         raise AuditError("Размер оригинала расходится с метаданными.")
     if sha256(data).hexdigest() != expected_digest:
         raise AuditError("Содержимое оригинала расходится с SHA-256 из метаданных.")
-    return len(data)
+    return data
+
+
+def verify_original(row, expected_size, expected_digest):
+    return len(verified_original_bytes(row, expected_size, expected_digest))
 
 
 def audit(export, original_verifier=verify_original):

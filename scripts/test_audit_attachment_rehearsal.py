@@ -1,0 +1,154 @@
+"""Check attachment storage rehearsal with a synthetic JSON export and SQLite."""
+
+from base64 import b64encode
+from contextlib import closing
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from audit_prime_meals import AuditError
+from rehearse_attachment_import import (
+    CREATE_STORAGE, READ_ORIGINAL, attachment_for_rehearsal, open_storage, rehearse, save_original,
+)
+
+
+PRIVATE = "synthetic-private-attachment"
+DATA = b"\x00fixture\xfe\xff"
+DIGEST = sha256(DATA).hexdigest()
+
+
+def fixture():
+    metadata = {
+        "id": PRIVATE + "-id", "target_kind": "record", "target_id": PRIVATE + "-meal",
+        "name": "Снимок 🙂.png", "mime_type": "image/png", "byte_count": len(DATA), "sha256": DIGEST,
+    }
+    return {
+        "schema_version": 1, "scope": "all", "includes": {"originals": True},
+        "tables": {
+            "private_attachments": [metadata],
+            "records": [{"id": metadata["target_id"], "kind": "meal", "active": 1}],
+        },
+        "attachments": [{
+            "id": metadata["id"], "name": metadata["name"], "mime_type": metadata["mime_type"],
+            "base64": b64encode(DATA).decode("ascii"), "sha256": DIGEST,
+        }],
+    }
+
+
+class AttachmentRehearsalTests(unittest.TestCase):
+    def test_round_trip_reopen_and_repeat(self):
+        source = fixture()
+        self.assertEqual(rehearse(source), {
+            "schema_version": 1, "scope": "all", "stored_files": 1, "stored_links": 1,
+            "verified_bytes": len(DATA), "idempotent_replay": True, "verified_after_reopen": True,
+        })
+        verified = attachment_for_rehearsal(source)
+        self.assertEqual((verified.data, verified.name, verified.mime_type), (DATA, "Снимок 🙂.png", "image/png"))
+
+    def test_rejects_partial_metadata_only_missing_multiple_or_corrupt_originals(self):
+        for case in ("partial", "metadata-only", "missing", "multiple", "corrupt", "digest"):
+            source = fixture()
+            if case == "partial":
+                source["scope"] = "period_with_related_context"
+            elif case == "metadata-only":
+                source["includes"]["originals"] = False
+                source["attachments"] = []
+            elif case == "missing":
+                source["attachments"] = []
+            elif case == "multiple":
+                metadata = source["tables"]["private_attachments"]
+                metadata.append({**metadata[0], "id": "second-id"})
+                source["attachments"].append({**source["attachments"][0], "id": "second-id"})
+            elif case == "corrupt":
+                source["attachments"][0]["base64"] = b64encode(b"\x01" + DATA[1:]).decode("ascii")
+            else:
+                source["attachments"][0]["sha256"] = "0" * 64
+            with self.subTest(case=case), self.assertRaises(AuditError):
+                rehearse(source)
+
+    def test_requires_exactly_one_matching_active_meal_and_text_metadata(self):
+        for target in (
+            {"target_kind": "product"}, {"target_id": "wrong"}, {"target_id": ""},
+            {"name": 1}, {"mime_type": None}, {"name": "\ud800"},
+        ):
+            source = fixture()
+            source["tables"]["private_attachments"][0].update(target)
+            with self.subTest(target=target), self.assertRaises(AuditError):
+                rehearse(source)
+        for fields in ({"kind": "journal"}, {"active": 0}, {"active": True}):
+            source = fixture()
+            source["tables"]["records"][0].update(fields)
+            with self.subTest(record=fields), self.assertRaises(AuditError):
+                rehearse(source)
+        source = fixture()
+        source["tables"]["records"].append(dict(source["tables"]["records"][0]))
+        with self.assertRaises(AuditError):
+            rehearse(source)
+
+    def test_original_metadata_must_be_present_and_match(self):
+        for field in ("name", "mime_type"):
+            source = fixture()
+            source["attachments"][0][field] = PRIVATE
+            with self.subTest(field=field), self.assertRaises(AuditError):
+                rehearse(source)
+            del source["attachments"][0][field]
+            with self.subTest(missing=field), self.assertRaises(AuditError):
+                rehearse(source)
+
+    def test_failed_links_and_conflicting_replays_preserve_sqlite_rows(self):
+        attachment = attachment_for_rehearsal(fixture())
+        with TemporaryDirectory() as directory, closing(open_storage(Path(directory) / "scratch.sqlite3")) as connection:
+            connection.executescript(CREATE_STORAGE)
+            with self.assertRaises(sqlite3.IntegrityError):
+                save_original(connection, attachment)
+            self.assertEqual(connection.execute("SELECT count(*) FROM stored_files").fetchone()[0], 0)
+            with connection:
+                connection.executemany("INSERT INTO meal_targets VALUES (?)",
+                                       [(attachment.meal_source_id,), ("alternate-meal",)])
+            storage_id = save_original(connection, attachment)
+            initial = (storage_id, *attachment.values())
+            for conflicting in (
+                replace(attachment, meal_source_id="alternate-meal"),
+                replace(attachment, name="Другой снимок.png"),
+                replace(attachment, mime_type="image/jpeg"),
+                replace(attachment, data=b"a", digest=sha256(b"a").hexdigest(), size=1),
+            ):
+                with self.assertRaisesRegex(AuditError, "другими данными"):
+                    save_original(connection, conflicting)
+                row = connection.execute(READ_ORIGINAL, (attachment.source_id,)).fetchone()
+                self.assertEqual(row, initial)
+            self.assertEqual(save_original(connection, attachment), storage_id)
+            self.assertEqual(connection.execute("SELECT count(*) FROM stored_files").fetchone()[0], 1)
+
+    def test_cli_cleans_its_directory_preserves_input_and_prints_only_aggregates(self):
+        script = Path(__file__).with_name("rehearse_attachment_import.py")
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            path = work / f"{PRIVATE}.json"
+            document = fixture()
+            original = json.dumps(document)
+            path.write_text(original, encoding="utf-8")
+            command = [sys.executable, script, path]
+            env = {**os.environ, "TMPDIR": str(work)}
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), rehearse(document))
+            for sensitive in (PRIVATE, DIGEST, document["attachments"][0]["base64"]):
+                self.assertNotIn(sensitive, result.stdout + result.stderr)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            self.assertEqual(list(work.iterdir()), [path])
+
+            document["tables"]["records"][0]["active"] = 0
+            path.write_text(json.dumps(document), encoding="utf-8")
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertTrue(result.stderr)
+            self.assertNotIn(PRIVATE, result.stderr)
+            self.assertEqual(list(work.iterdir()), [path])
