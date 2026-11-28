@@ -18,36 +18,23 @@ type WeekProgress struct {
 
 // WeeklyProgress groups one daily snapshot by Monday. Only requested days contribute.
 func (s *Store) WeeklyProgress(ctx context.Context, account, habitID, firstDay, lastDay string) ([]WeekProgress, error) {
-	days, err := s.ProgressRange(ctx, account, habitID, firstDay, lastDay)
+	periods, err := s.progressByPeriod(ctx, account, habitID, firstDay, lastDay, func(date time.Time) time.Time {
+		daysSinceMonday := (int(date.Weekday()-time.Monday) + 7) % 7
+		return date.AddDate(0, 0, -daysSinceMonday)
+	})
 	if err != nil {
 		return nil, err
 	}
-	var weeks []WeekProgress
-	for _, day := range days {
-		date, err := time.Parse(time.DateOnly, day.Day)
-		if err != nil {
-			return nil, err
-		}
-		daysSinceMonday := (int(date.Weekday()-time.Monday) + 7) % 7
-		if len(weeks) == 0 || daysSinceMonday == 0 {
-			monday := date.AddDate(0, 0, -daysSinceMonday).Format(time.DateOnly)
-			weeks = append(weeks, WeekProgress{WeekStart: monday, FirstDay: day.Day})
-		}
-		week := &weeks[len(weeks)-1]
-		week.LastDay = day.Day
-		week.CompletedCount += day.CompletedCount
-		if day.Goal == nil {
-			continue
-		}
-		// Even a few valid daily goals may sum beyond the range of int64.
-		if week.GoalTotal == nil {
-			week.GoalTotal = new(big.Int)
-		}
-		goal := int64(*day.Goal)
-		week.GoalTotal.Add(week.GoalTotal, big.NewInt(goal))
-		week.DaysWithGoal++
-		if day.CompletedCount >= goal {
-			week.DaysMeetingGoal++
+	weeks := make([]WeekProgress, len(periods))
+	for i, period := range periods {
+		weeks[i] = WeekProgress{
+			WeekStart:       period.start.Format(time.DateOnly),
+			FirstDay:        period.firstDay,
+			LastDay:         period.lastDay,
+			CompletedCount:  period.completedCount,
+			GoalTotal:       period.goalTotal,
+			DaysWithGoal:    period.daysWithGoal,
+			DaysMeetingGoal: period.daysMeetingGoal,
 		}
 	}
 	return weeks, nil
