@@ -29,6 +29,24 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    /** Reads the active account's habit history from the server. */
+    suspend fun habitHistory(
+        habitId: String,
+        from: String,
+        to: String,
+        grouping: HabitHistoryGrouping,
+    ): HabitHistoryResult = serialized(onFailure = { HabitHistoryResult.Error }) {
+        val session = readSession() ?: return@serialized HabitHistoryResult.AuthRequired
+        val id = canonicalUuid(habitId) ?: return@serialized HabitHistoryResult.Unavailable
+        try {
+            api.habitHistory(session, id, from, to, grouping)
+        } catch (_: AuthenticationRequired) {
+            HabitHistoryResult.AuthRequired
+        } catch (_: IOException) {
+            HabitHistoryResult.Offline
+        }
+    }
+
     /**
      * Saves confirmed fields and the original transcript. A caller receiving
      * [MealCreationResult.Unconfirmed] can submit the same command again.
@@ -105,7 +123,7 @@ class HistoryClient internal constructor(
     ): PortionCorrectionEnqueueResult =
         serialized(onFailure = { PortionCorrectionEnqueueResult.STORAGE_ERROR }) {
             val session = readSession() ?: return@serialized PortionCorrectionEnqueueResult.AUTH_REQUIRED
-            val id = canonicalMealId(command.mealId)
+            val id = canonicalUuid(command.mealId)
             if (id == null || !isValidOperationKey(command.idempotencyKey) ||
                 command.grams !in 1..MAX_PORTION_GRAMS || command.expectedRevision < 1 ||
                 (transcript != null && !transcript.isValidVoiceTranscript())

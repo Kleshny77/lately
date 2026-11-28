@@ -10,6 +10,7 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.encodedPath
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -1960,6 +1961,167 @@ class HistoryClientTest {
         }
     }
 }
+
+class HabitHistoryTest {
+    @Test
+    fun readsTheThreeGroupingsWithoutChangingTheMealCacheOrQueue() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val cache = HistoryCache(path)
+            val scope = CacheScope(origin, accountID)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+
+            val from = "2024-02-27"
+            val to = "2024-03-01"
+            val dailyGoal = "9223372036854775807"
+            val total = "27670116110564327421"
+            val march = HabitHistoryPeriod(to, to, to, 1, null, 0, 0)
+            val cases = mapOf(
+                "day" to HabitHistory(HabitHistoryGrouping.DAY, listOf(
+                    HabitHistoryPeriod(from, from, from, 1, dailyGoal, 1, 0),
+                    HabitHistoryPeriod("2024-02-28", "2024-02-28", "2024-02-28", 0, dailyGoal, 1, 0),
+                    HabitHistoryPeriod("2024-02-29", "2024-02-29", "2024-02-29", 0, dailyGoal, 1, 0),
+                    march,
+                )),
+                "week" to HabitHistory(HabitHistoryGrouping.WEEK, listOf(
+                    HabitHistoryPeriod("2024-02-26", from, to, 2, total, 3, 0),
+                )),
+                "month" to HabitHistory(HabitHistoryGrouping.MONTH, listOf(
+                    HabitHistoryPeriod("2024-02-01", from, "2024-02-29", 1, total, 3, 0),
+                    march,
+                )),
+            )
+            val requests = mutableListOf<String>()
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Get, request.method)
+                assertEquals(habitHistoryPath, request.url.encodedPath)
+                assertEquals("127.0.0.1", request.url.host)
+                assertEquals(8080, request.url.port)
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                assertEquals(setOf("from", "to", "group_by"), request.url.parameters.names())
+                assertEquals(listOf(from), request.url.parameters.getAll("from"))
+                assertEquals(listOf(to), request.url.parameters.getAll("to"))
+                val scale = assertNotNull(request.url.parameters.getAll("group_by")).single()
+                requests += scale
+                respond(habitHistoryJson(scale, cases.getValue(scale).periods))
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                for (history in cases.values) {
+                    assertEquals(
+                        HabitHistoryResult.Loaded(history),
+                        client.habitHistory(historyHabitId.uppercase(), from, to, history.grouping),
+                    )
+                }
+                assertEquals(HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction)), client.cached())
+                assertEquals("25", cache.cursor(scope))
+                assertEquals(stored, vault.read())
+            }
+            assertEquals(listOf("day", "week", "month"), requests)
+        }
+    }
+
+    @Test
+    fun returnsAuthRequiredOrUnavailableWithoutRequestingWithoutSessionOrValidId() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("An absent session or invalid UUID must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HabitHistoryResult.AuthRequired, client.habitHistory(historyHabitId, historyDay, historyDay, HabitHistoryGrouping.DAY))
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                assertEquals(HabitHistoryResult.Unavailable, client.habitHistory("../another", historyDay, historyDay, HabitHistoryGrouping.DAY))
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesHttpRejectionsAndConnectionFailuresFromWrongResponses() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val valid = habitHistoryJson("day", listOf(
+                HabitHistoryPeriod(historyDay, historyDay, historyDay, 0, null, 0, 0),
+            ))
+            data class Case(val expected: HabitHistoryResult, val status: HttpStatusCode? = HttpStatusCode.OK, val body: String = "")
+            val cases = listOf(
+                Case(HabitHistoryResult.InvalidRequest, HttpStatusCode.BadRequest),
+                Case(HabitHistoryResult.AuthRequired, HttpStatusCode.Unauthorized),
+                Case(HabitHistoryResult.Unavailable, HttpStatusCode.NotFound),
+                Case(HabitHistoryResult.Offline, HttpStatusCode.BadGateway),
+                Case(HabitHistoryResult.Offline, HttpStatusCode.ServiceUnavailable),
+                Case(HabitHistoryResult.Offline, HttpStatusCode.GatewayTimeout),
+                Case(HabitHistoryResult.Offline, null),
+                Case(HabitHistoryResult.Error, HttpStatusCode.InternalServerError),
+                Case(HabitHistoryResult.Error, body = "{"),
+                Case(HabitHistoryResult.Error, body = valid.replace("\"day\"", "\"week\"")),
+                Case(HabitHistoryResult.Error, body = valid.replace("\"day\"", "\"year\"")),
+                Case(HabitHistoryResult.Error, body = valid.replace("\"goal_total\":null,", "")),
+                Case(HabitHistoryResult.Error, body = valid.replace("\"goal_total\":null", "\"goal_total\":123")),
+                Case(HabitHistoryResult.Error, body = valid.replace("\"goal_total\":null", "\"goal_total\":\"1e42\"")),
+                Case(HabitHistoryResult.Error, body = """{"group_by":"day","periods":[]}"""),
+            )
+            for (case in cases) {
+                withHttp(MockEngine { request ->
+                    val from = if (case.status == HttpStatusCode.BadRequest) "invalid&group_by=month" else historyDay
+                    assertEquals(listOf(from), request.url.parameters.getAll("from"))
+                    assertEquals(listOf("day"), request.url.parameters.getAll("group_by"))
+                    val status = case.status ?: throw IOException("connection interrupted")
+                    respond(case.body, status)
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    val from = if (case.status == HttpStatusCode.BadRequest) "invalid&group_by=month" else historyDay
+                    assertEquals(case.expected, client.habitHistory(historyHabitId, from, historyDay, HabitHistoryGrouping.DAY))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationDuringHabitHistoryRead() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            val propagated = CompletableDeferred<Unit>()
+            withHttp(MockEngine { request ->
+                assertEquals(habitHistoryPath, request.url.encodedPath)
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val job = launch {
+                    try {
+                        client.habitHistory(historyHabitId, historyDay, historyDay, HabitHistoryGrouping.DAY)
+                    } catch (cancelled: CancellationException) {
+                        propagated.complete(Unit)
+                        throw cancelled
+                    }
+                }
+                started.await()
+                job.cancelAndJoin()
+                assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+
+    private fun habitHistoryJson(grouping: String, periods: List<HabitHistoryPeriod>): String {
+        val body = periods.joinToString(",") { period ->
+            val goal = period.goalTotal?.let { "\"$it\"" } ?: "null"
+            """
+            {"period_start":"${period.periodStart}","first_day":"${period.firstDay}","last_day":"${period.lastDay}",
+             "completed_count":${period.completedCount},"goal_total":$goal,"days_with_goal":${period.daysWithGoal},
+             "days_meeting_goal":${period.daysMeetingGoal}}
+            """.trimIndent()
+        }
+        return """{"group_by":"$grouping","periods":[$body]}"""
+    }
+}
+
+private const val historyHabitId = "b91c0817-b2e0-43b6-bbb9-88ccb5c0cd83"
+private const val habitHistoryPath = "/v1/habits/$historyHabitId/history"
+private const val historyDay = "2024-02-29"
 
 private class TestVault : SessionVault {
     private var stored: String? = null
