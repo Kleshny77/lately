@@ -52,11 +52,12 @@ func TestPostgresBackupRestore(t *testing.T) {
 	if _, err := targetAdmin.Exec(ctx, "CREATE DATABASE "+backupTestTargetDB+" TEMPLATE template0"); err != nil {
 		t.Fatal(err)
 	}
-	started := time.Now()
+	restored := targetCluster.pool(t, ctx, backupTestTargetDB)
 	restoreArgs := append(targetCluster.databaseArgs(backupTestTargetDB), "--single-transaction", "--exit-on-error", archive)
+	verifyBackupRestoreRollback(t, ctx, targetCluster, restored, restoreArgs)
+	started := time.Now()
 	targetCluster.run(t, ctx, "pg_restore", restoreArgs...)
 	restoreDuration := time.Since(started)
-	restored := targetCluster.pool(t, ctx, backupTestTargetDB)
 	// Open the restored schema directly so a migration cannot hide missing objects.
 	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, restored))
 	verifyRestoredBackup(t, ctx, NewStore(restored), fixture)
@@ -75,6 +76,65 @@ func TestPostgresBackupRestore(t *testing.T) {
 		dumpDuration.Round(time.Millisecond), verifiedDuration.Round(time.Millisecond))
 	t.Logf("compared values across %d tables; verified Store reads, authenticated HTTP, 2 meal revisions and sync changes, daily protein, receipt and price, stock lot and count, and package image SHA-256",
 		len(recoveryRehearsalTables))
+}
+
+func verifyBackupRestoreRollback(t *testing.T, ctx context.Context, cluster backupTestCluster, target *pgxpool.Pool, restoreArgs []string) {
+	t.Helper()
+	const sentinel = "preexisting-restore-guard"
+	// The archive creates this index in post-data, after loading its tables and rows.
+	if _, err := target.Exec(ctx, `
+		CREATE TABLE public.backup_restore_guard (marker text NOT NULL);
+		CREATE INDEX meals_by_account_and_date ON public.backup_restore_guard (marker);
+		INSERT INTO public.backup_restore_guard VALUES ('preexisting-restore-guard');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotBackupRestoreGuard(t, ctx, target)
+	if !reflect.DeepEqual(before.relations, []string{"backup_restore_guard:r", "meals_by_account_and_date:i"}) ||
+		!reflect.DeepEqual(before.rows, []string{sentinel}) {
+		t.Fatalf("unexpected initial restore guard: %+v", before)
+	}
+
+	output, err := cluster.commandOutput(ctx, "pg_restore", restoreArgs...)
+	var exitErr *exec.ExitError
+	if ctx.Err() != nil || !errors.As(err, &exitErr) || exitErr.ExitCode() <= 0 ||
+		!strings.Contains(output, `relation "meals_by_account_and_date" already exists`) ||
+		!strings.Contains(output, "Command was: CREATE INDEX meals_by_account_and_date ON public.meals ") {
+		t.Fatalf("pg_restore did not fail at the expected post-data index conflict: %v\n%s", err, output)
+	}
+	if after := snapshotBackupRestoreGuard(t, ctx, target); !reflect.DeepEqual(after, before) {
+		t.Fatalf("failed pg_restore changed the target catalog or guard\nbefore: %+v\nafter:  %+v", before, after)
+	}
+	// Dropping the rehearsal table also drops its own conflicting index.
+	if _, err := target.Exec(ctx, "DROP TABLE public.backup_restore_guard"); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("failed pg_restore rolled back all archive objects and preserved the guard and its index")
+}
+
+type backupRestoreGuard struct {
+	relations []string
+	rows      []string
+	index     string
+}
+
+func snapshotBackupRestoreGuard(t *testing.T, ctx context.Context, target *pgxpool.Pool) backupRestoreGuard {
+	t.Helper()
+	var guard backupRestoreGuard
+	err := target.QueryRow(ctx, `
+		SELECT ARRAY(
+			SELECT c.relname || ':' || c.relkind::text
+			FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public'
+			ORDER BY c.relname, c.relkind
+		), ARRAY(SELECT marker FROM public.backup_restore_guard ORDER BY marker),
+		pg_catalog.pg_get_indexdef('public.meals_by_account_and_date'::regclass)
+	`).Scan(&guard.relations, &guard.rows, &guard.index)
+	if err != nil {
+		t.Fatalf("read target catalog and restore guard: %v", err)
+	}
+	return guard
 }
 
 type backupTestCluster struct {
@@ -235,6 +295,14 @@ func (c backupTestCluster) databaseArgs(database string) []string {
 
 func (c backupTestCluster) run(t *testing.T, ctx context.Context, tool string, args ...string) string {
 	t.Helper()
+	output, err := c.commandOutput(ctx, tool, args...)
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", tool, err, output)
+	}
+	return output
+}
+
+func (c backupTestCluster) commandOutput(ctx context.Context, tool string, args ...string) (string, error) {
 	command := exec.CommandContext(ctx, tool, args...)
 	command.Env = c.env
 	command.WaitDelay = 5 * time.Second
@@ -250,10 +318,7 @@ func (c backupTestCluster) run(t *testing.T, ctx context.Context, tool string, a
 		}
 	}
 	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s: %v\n%s", tool, err, output)
-	}
-	return string(output)
+	return string(output), err
 }
 
 type backupTestFixture struct {
