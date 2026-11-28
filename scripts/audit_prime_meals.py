@@ -121,21 +121,27 @@ def meal_record(row):
     return active == 1, day
 
 
-def meal_amount(row, name):
+def real_amount(row, table, name):
+    field = f"tables.{table}.{name}"
     if name not in row:
-        raise AuditError(f"Отсутствует поле tables.meal_records.{name}.")
+        raise AuditError(f"Отсутствует поле {field}.")
     amount = row[name]
     if amount is None:
         return None
     if type(amount) is int:
         amount = Decimal(amount)
     if not isinstance(amount, Decimal) or not amount.is_finite() or not 0 <= amount <= MAX_SQLITE_REAL:
-        raise AuditError(f"Поле tables.meal_records.{name} должно содержать неотрицательное число SQLite REAL или null.")
+        raise AuditError(f"Поле {field} должно содержать неотрицательное число SQLite REAL или null.")
     if amount.is_zero():
         return Decimal(0)
     if amount.as_tuple().exponent < -MAX_SQLITE_REAL_SCALE:
-        raise AuditError(f"Поле tables.meal_records.{name} выходит за точность SQLite REAL.")
+        raise AuditError(f"Поле {field} выходит за точность SQLite REAL.")
     return amount
+
+
+def sum_precision(row_count):
+    # Leave room for every SQLite REAL decimal place and carries across all rows.
+    return MAX_SQLITE_REAL.adjusted() + 1 + MAX_SQLITE_REAL_SCALE + len(str(row_count))
 
 
 def export_tables(export):
@@ -172,7 +178,7 @@ def exported_meals(tables):
         if record is None:
             raise AuditError("Строка tables.meal_records не связана с записью питания в tables.records.")
         active, day = record
-        nutrients = {name: meal_amount(row, name) for name in NUTRIENTS}
+        nutrients = {name: real_amount(row, "meal_records", name) for name in NUTRIENTS}
         yield ExportedMeal(identifier, active, day, row, nutrients)
     if len(seen) != expected_meals:
         raise AuditError("Записи питания из tables.records не хватает строки в tables.meal_records.")
@@ -185,9 +191,7 @@ def audit(export):
     undated = DayTotals()
     inactive = 0
     with localcontext() as context:
-        # SQLite REAL amounts may span hundreds of decimal places. Leave enough
-        # digits for both the smallest input place and a carry across all rows.
-        context.prec = MAX_SQLITE_REAL.adjusted() + 1 + MAX_SQLITE_REAL_SCALE + len(str(meal_count))
+        context.prec = sum_precision(meal_count)
         for meal in exported_meals(tables):
             if meal.active:
                 totals = undated if meal.day is None else days[meal.day]
