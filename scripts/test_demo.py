@@ -3,6 +3,9 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -262,6 +265,93 @@ class DemoCheckLifecycleTests(unittest.TestCase):
                 self.assertEqual((status, json.loads(stdout)), (0, WEB_REPORT))
             else:
                 self.assertEqual((status, stdout), (1, ""))
+
+
+class DemoRestartTests(unittest.TestCase):
+    def make_stand(self):
+        stand = demo.Demo(SimpleNamespace(requested=False))
+        self.addCleanup(demo.shutil.rmtree, stand.directory, ignore_errors=True)
+        stand.data.mkdir()
+        stand.server = Mock()
+        stand.postgres = Mock()
+        for process in (stand.server, stand.postgres):
+            process.poll.return_value = None
+            process.wait.return_value = 0
+        return stand
+
+    def test_restart_stops_api_then_database_and_waits_for_new_processes(self):
+        stand = self.make_stand()
+        old_api, old_postgres = stand.server, stand.postgres
+        binary, environment = stand.directory / "server", {"PATH": "fixture"}
+        new_postgres, new_api = Mock(), Mock()
+        sequence = Mock()
+        sequence.attach_mock(old_api.send_signal, "stop_api")
+        sequence.attach_mock(old_postgres.send_signal, "stop_postgres")
+        pid = stand.data / "postmaster.pid"
+        pid.write_text("123", encoding="ascii")
+
+        def finish_postgres(*, timeout):
+            pid.unlink()
+            return 0
+
+        old_postgres.wait.side_effect = finish_postgres
+        startup = Mock(side_effect=[new_postgres, new_api])
+        sequence.attach_mock(startup, "start_process")
+        with patch.object(stand, "start_process", startup), \
+                patch.object(stand, "wait_for_log", side_effect=[None, ("", "9123")]) as readiness:
+            self.assertEqual(stand.restart_backend(binary, "fixture-key", environment), 9123)
+        self.assertEqual([entry[0] for entry in sequence.mock_calls],
+                         ["stop_api", "stop_postgres", "start_process", "start_process"])
+        old_api.send_signal.assert_called_once_with(demo.signal.SIGTERM)
+        old_postgres.send_signal.assert_called_once_with(demo.signal.SIGINT)
+        postgres_args, postgres_env, postgres_log = startup.call_args_list[0].args
+        self.assertEqual((postgres_args[:3], postgres_env, postgres_log.name),
+                         (["postgres", "-D", stand.data], environment, "postgres-restart.log"))
+        api_args, api_env, api_log = startup.call_args_list[1].args
+        self.assertEqual((api_args, api_env["DAILY_DEV_TOKEN"], api_log.name),
+                         ([binary], "fixture-key", "server-restart.log"))
+        self.assertEqual(api_env["DAILY_HTTP_ADDR"], "127.0.0.1:0")
+        self.assertEqual([entry.args[0] for entry in readiness.call_args_list], [new_postgres, new_api])
+        self.assertIs(stand.postgres, new_postgres)
+        self.assertIs(stand.server, new_api)
+
+    def test_restart_refuses_unclean_api_stop_or_a_remaining_postmaster_pid(self):
+        for failure in ("already exited", "timeout", "nonzero", "postgres pid"):
+            with self.subTest(failure=failure):
+                stand = self.make_stand()
+                old_api, old_postgres = stand.server, stand.postgres
+                if failure == "already exited":
+                    old_api.poll.return_value = 0
+                elif failure == "timeout":
+                    old_api.wait.side_effect = subprocess.TimeoutExpired("server", 8)
+                elif failure == "nonzero":
+                    old_api.wait.return_value = -15
+                else:
+                    (stand.data / "postmaster.pid").write_text("123", encoding="ascii")
+                with patch.object(stand, "start_process") as startup, self.assertRaisesRegex(demo.DemoError, "штатно"):
+                    stand.restart_backend(Path("server"), "fixture-key", {})
+                startup.assert_not_called()
+                self.assertIs(stand.postgres, old_postgres)
+                if failure == "postgres pid":
+                    self.assertIsNone(stand.server)
+                else:
+                    self.assertIs(stand.server, old_api)
+                    old_postgres.send_signal.assert_not_called()
+
+    def test_failed_second_api_readiness_leaves_both_new_handles_for_cleanup(self):
+        stand = self.make_stand()
+        new_postgres, new_api = Mock(), Mock()
+        for process in (new_postgres, new_api):
+            process.wait.return_value = 0
+        with patch.object(stand, "start_process", side_effect=[new_postgres, new_api]), \
+                patch.object(stand, "wait_for_log", side_effect=[None, demo.DemoError("Второй API не запустился")]):
+            with self.assertRaisesRegex(demo.DemoError, "Второй API"):
+                stand.restart_backend(Path("server"), "fixture-key", {})
+        self.assertIs(stand.postgres, new_postgres)
+        self.assertIs(stand.server, new_api)
+        self.assertTrue(stand.close())
+        new_api.send_signal.assert_called_once_with(demo.signal.SIGTERM)
+        new_postgres.send_signal.assert_called_once_with(demo.signal.SIGINT)
 
 
 if __name__ == "__main__":
