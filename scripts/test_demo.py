@@ -17,6 +17,7 @@ HISTORY = f"/v1/meals/{YOGURT}/revisions"
 SUMMARY_TODAY = f"/v1/nutrition/days/{TODAY}"
 SUMMARY_YESTERDAY = f"/v1/nutrition/days/{YESTERDAY}"
 REPORT = {"status": "ok", "meal_count": 3, "history_revision_count": 2, "day_count": 2}
+WEB_REPORT = {**REPORT, "web_verified": True}
 
 
 def responses():
@@ -51,6 +52,16 @@ def responses():
 
 def fake_request(replies):
     return Mock(side_effect=lambda method, path, status, *args, **kwargs: replies[(method, path, status)])
+
+
+def web_replies():
+    initial = responses()[("GET", SNAPSHOT, 200)]
+    corrected = {**initial["meals"][2], "grams": 110, "revision": 3, "protein_mg": 13200}
+    updated = {"cursor": "5", "meals": [*initial["meals"][:2], dict(corrected)]}
+    return [
+        {"account_id": "local-development", "access_token": "web-session"},
+        initial, corrected, updated, None, {"code": "unauthorized"},
+    ]
 
 
 class VerifyDemoTests(unittest.TestCase):
@@ -128,13 +139,85 @@ class VerifyDemoTests(unittest.TestCase):
         connection.close.assert_called_once_with()
 
 
+class VerifyWebDemoTests(unittest.TestCase):
+    def test_verifies_the_same_yogurt_through_the_proxy_and_adds_only_the_web_flag(self):
+        direct = fake_request(responses())
+        proxy = Mock(side_effect=web_replies())
+        self.assertEqual(demo.verify_demo(direct, "fixture-key", TODAY, YESTERDAY, web_request=proxy), WEB_REPORT)
+        self.assertEqual(proxy.call_args_list, [
+            call("POST", "/v1/auth/sessions", 201, {"credential": "fixture-key"}),
+            call("GET", SNAPSHOT, 200, token="web-session"),
+            call("PATCH", f"/v1/meals/{YOGURT}/portion", 200,
+                 {"grams": 110, "revision": 2}, "web-session", "demo-web-yogurt-portion"),
+            call("GET", SNAPSHOT, 200, token="web-session"),
+            call("DELETE", "/v1/auth/session", 204, token="web-session"),
+            call("GET", SNAPSHOT, 401, token="web-session"),
+        ])
+
+    def test_rejects_a_different_stand_before_writing(self):
+        replies = web_replies()
+        replies[1]["meals"][2]["id"] = "42345678-1234-4abc-8def-123456789abc"
+        proxy = Mock(side_effect=replies)
+        with self.assertRaisesRegex(demo.DemoError, "другой демостенд"):
+            demo.verify_demo(fake_request(responses()), "fixture-key", TODAY, YESTERDAY, web_request=proxy)
+        self.assertEqual(proxy.call_count, 2)
+
+    def test_rejects_bad_patch_receipts_and_stale_followup_snapshots(self):
+        for change in (
+            lambda replies: replies[2].update(date=YESTERDAY),
+            lambda replies: replies[2].update(revision=True),
+            lambda replies: replies[2].update(protein_mg=15000),
+            lambda replies: replies[3].update(cursor="4"),
+            lambda replies: replies[3]["meals"][2].update(grams=125),
+            lambda replies: replies[3]["meals"][2].update(id="42345678-1234-4abc-8def-123456789abc"),
+        ):
+            replies = web_replies()
+            change(replies)
+            with self.assertRaises(demo.DemoError):
+                demo.verify_web_proxy(Mock(side_effect=replies), "fixture-key", TODAY, YESTERDAY, YOGURT)
+
+    def test_checks_bounded_html_without_copying_response_bodies_to_diagnostics(self):
+        connection = MagicMock()
+        response = connection.getresponse.return_value.__enter__.return_value
+        root = b'<div id="root"></div>'
+        vite = b'<script type="module" src="/@vite/client"></script>'
+        entry = b'<script type="module" src="/src/main.tsx"></script>'
+        html = b"<html>" + vite + root + entry + b"</html>"
+        with patch.object(demo, "HTTPConnection", return_value=connection) as open_connection:
+            response.status = 200
+            response.getheader.return_value = "text/html; charset=UTF-8"
+            response.read.return_value = html
+            demo.verify_web_page(demo.WEB_PORT)
+            open_connection.assert_called_once_with("127.0.0.1", 5174, timeout=3)
+            connection.request.assert_called_once_with("GET", "/")
+            response.read.assert_called_once_with(demo.RESPONSE_LIMIT_BYTES + 1)
+            for status, mime, body in (
+                (302, "text/html", html),
+                (200, "application/json", html),
+                (200, "text/html", b"hidden-body"),
+                (200, "text/html", root),
+                (200, "text/html", root + entry),
+                (200, "text/html", root + vite),
+                (200, "text/html", html + b" " * demo.RESPONSE_LIMIT_BYTES),
+            ):
+                response.status = status
+                response.getheader.return_value = mime
+                response.read.return_value = body
+                with self.subTest(status=status, mime=mime, size=len(body)), self.assertRaises(demo.DemoError) as error:
+                    demo.verify_web_page(demo.WEB_PORT)
+                self.assertNotIn("hidden-body", str(error.exception))
+        self.assertEqual(connection.close.call_count, 8)
+
+
 class DemoCheckLifecycleTests(unittest.TestCase):
-    def run_check(self, stand):
+    def run_check(self, stand, *, web=False):
         stdout, stderr = StringIO(), StringIO()
         with patch.object(demo, "Demo", return_value=stand), patch.object(demo.shutil, "which", return_value="tool"), \
+                patch.object(demo, "find_web_node", return_value="node") as find_node, \
                 patch.object(demo.signal, "signal"), redirect_stdout(stdout), redirect_stderr(stderr):
-            status = demo.main(["--check"])
-        stand.run.assert_called_once_with(None, check=True)
+            status = demo.main(["--check", "--web"] if web else ["--check"])
+        self.assertEqual(find_node.call_count, int(web))
+        stand.run.assert_called_once_with("node" if web else None, check=True)
         stand.close.assert_called_once_with()
         return status, stdout.getvalue(), stderr.getvalue()
 
@@ -163,11 +246,22 @@ class DemoCheckLifecycleTests(unittest.TestCase):
                 if error is not None:
                     self.assertTrue(stderr)
 
-    def test_check_and_web_are_mutually_exclusive(self):
-        stderr = StringIO()
-        with redirect_stderr(stderr), self.assertRaises(SystemExit) as interrupted:
-            demo.main(["--check", "--web"])
-        self.assertEqual(interrupted.exception.code, 2)
+    def test_web_check_reports_success_only_after_cleanup(self):
+        for closed in (True, False):
+            stand = Mock()
+            stand.run.return_value = WEB_REPORT
+
+            def close():
+                self.assertEqual(demo.sys.stdout.getvalue(), "")
+                return closed
+
+            stand.close.side_effect = close
+            status, stdout, stderr = self.run_check(stand, web=True)
+            self.assertEqual(stderr, "")
+            if closed:
+                self.assertEqual((status, json.loads(stdout)), (0, WEB_REPORT))
+            else:
+                self.assertEqual((status, stdout), (1, ""))
 
 
 if __name__ == "__main__":

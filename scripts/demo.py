@@ -30,6 +30,9 @@ API_ADDRESS_LOG = re.compile(r"^.*API listening on 127\.0\.0\.1:([1-9][0-9]{0,4}
 POSTGRES_READY_LOG = re.compile(r"^.*database system is ready to accept connections$", re.MULTILINE)
 WEB_READY_LOG = re.compile(r"^Lately web ready$", re.MULTILINE)
 MEAL_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+RESPONSE_LIMIT_BYTES = 16384
+SNAPSHOT_PATH = "/v1/sync/snapshot"
+YOGURT_NAME = "Демо: йогурт"
 
 # Keep the repository's proxy rules, but don't load a developer's .env files.
 START_WEB = """
@@ -162,12 +165,18 @@ class Demo:
         if port > 65535:
             raise DemoError("API Lately сообщил неверный порт")
         today, yesterday = self.seed(port, credential)
-        if check:
-            return verify_demo(self.request_for(port), credential, today, yesterday)
-        addresses = [f"API: http://{LOCAL_HOST}:{port}", f"Ключ для входа: {token_file}"]
         web_log = self.directory / "web.log"
         if web_node is not None:
             self.start_web(web_node, port, web_log)
+        if check:
+            web_request = None
+            if web_node is not None:
+                self.check_stop()
+                verify_web_page(WEB_PORT)
+                web_request = self.request_for(WEB_PORT)
+            return verify_demo(self.request_for(port), credential, today, yesterday, web_request=web_request)
+        addresses = [f"API: http://{LOCAL_HOST}:{port}", f"Ключ для входа: {token_file}"]
+        if web_node is not None:
             addresses.append(f"Веб: http://{LOCAL_HOST}:{WEB_PORT}")
         self.check_stop()
         print("\n".join(addresses), flush=True)
@@ -314,8 +323,8 @@ def demo_request(port, method, path, expected_status, payload, token, operation,
                 raise DemoError(f"{method} {path}: ожидался HTTP {expected_status}, получен {response.status}")
             if expected_status == 204:
                 return None
-            raw = response.read(16385)
-            if len(raw) > 16384:
+            raw = response.read(RESPONSE_LIMIT_BYTES + 1)
+            if len(raw) > RESPONSE_LIMIT_BYTES:
                 raise DemoError(f"{method} {path}: слишком большой ответ API")
             result = json.loads(raw)
             if not isinstance(result, response_type):
@@ -323,6 +332,30 @@ def demo_request(port, method, path, expected_status, payload, token, operation,
             return result
     except (HTTPException, OSError, ValueError) as error:
         raise DemoError(f"{method} {path}: не удалось получить ответ API") from error
+    finally:
+        connection.close()
+
+
+def verify_web_page(port):
+    connection = HTTPConnection(LOCAL_HOST, port, timeout=3)
+    try:
+        connection.request("GET", "/")
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise DemoError(f"Веб-страница демостенда: ожидался HTTP 200, получен {response.status}")
+            content_type = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
+            if content_type != "text/html":
+                raise DemoError("Веб-страница демостенда должна возвращать HTML")
+            page = response.read(RESPONSE_LIMIT_BYTES + 1)
+            markers = (
+                b'<div id="root">',
+                b'<script type="module" src="/@vite/client">',
+                b'<script type="module" src="/src/main.tsx">',
+            )
+            if len(page) > RESPONSE_LIMIT_BYTES or any(marker not in page for marker in markers):
+                raise DemoError("Веб-страница демостенда не содержит ожидаемую точку входа")
+    except (HTTPException, OSError, ValueError) as error:
+        raise DemoError("Не удалось получить веб-страницу демостенда") from error
     finally:
         connection.close()
 
@@ -345,11 +378,9 @@ def require_fields(value, expected, message):
         raise DemoError(message)
 
 
-def verify_demo(request, credential, today, yesterday):
-    token = sign_in(request, credential, expected_account="local-development")
-    snapshot_path = "/v1/sync/snapshot"
-    snapshot = request("GET", snapshot_path, 200, token=token)
-    require_fields(snapshot, {"cursor": "4"}, "Курсор демо-истории должен учитывать три создания и одну правку")
+def read_demo_snapshot(request, token, today, yesterday, *, cursor="4", yogurt=(125, 2, 15000)):
+    snapshot = request("GET", SNAPSHOT_PATH, 200, token=token)
+    require_fields(snapshot, {"cursor": cursor}, "Курсор демо-истории расходится с ожидаемым состоянием")
     meals = snapshot.get("meals")
     if not isinstance(meals, list) or len(meals) != 3:
         raise DemoError("Демо-история должна содержать ровно три записи")
@@ -364,22 +395,28 @@ def verify_demo(request, credential, today, yesterday):
         by_name[name] = meal
         ids.add(identifier)
 
+    yogurt_grams, yogurt_revision, yogurt_protein = yogurt
     for name, day, grams, revision, density, protein in (
-        ("Демо: йогурт", today, 125, 2, 12000, 15000),
+        (YOGURT_NAME, today, yogurt_grams, yogurt_revision, 12000, yogurt_protein),
         ("Демо: яблоко", yesterday, 180, 1, None, None),
         ("Демо: творог", yesterday, 100, 1, 17000, 17000),
     ):
         require_fields(by_name.get(name), {
             "date": day, "grams": grams, "revision": revision, "protein_mg_per_100g": density, "protein_mg": protein,
         }, f"Демо-история расходится с ожидаемыми полями записи «{name}»")
+    return by_name
 
-    yogurt_id = by_name["Демо: йогурт"]["id"]
+
+def verify_demo(request, credential, today, yesterday, *, web_request=None):
+    token = sign_in(request, credential, expected_account="local-development")
+    meals = read_demo_snapshot(request, token, today, yesterday)
+    yogurt_id = meals[YOGURT_NAME]["id"]
     history = request("GET", f"/v1/meals/{yogurt_id}/revisions", 200, token=token, response_type=list)
     if not isinstance(history, list) or len(history) != 2:
         raise DemoError("История йогурта должна содержать ровно две ревизии")
     for entry, (revision, grams, protein) in zip(history, ((1, 150, 18000), (2, 125, 15000))):
         require_fields(entry, {
-            "id": yogurt_id, "name": "Демо: йогурт", "date": today, "revision": revision, "grams": grams,
+            "id": yogurt_id, "name": YOGURT_NAME, "date": today, "revision": revision, "grams": grams,
             "protein_mg_per_100g": 12000, "protein_mg": protein,
         }, "История йогурта расходится с ожидаемыми ревизиями")
 
@@ -391,16 +428,40 @@ def verify_demo(request, credential, today, yesterday):
         require_fields(summary.get("total_protein_mg"), {
             "min": total, "max": total,
         }, "Диапазон белка в дневной сводке расходится с ожидаемым итогом")
+    verify_session_revoked(request, token)
+    report = {"status": "ok", "meal_count": len(meals), "history_revision_count": len(history), "day_count": 2}
+    if web_request is not None:
+        verify_web_proxy(web_request, credential, today, yesterday, yogurt_id)
+        report["web_verified"] = True
+    return report
+
+
+def verify_web_proxy(request, credential, today, yesterday, yogurt_id):
+    token = sign_in(request, credential, expected_account="local-development")
+    meals = read_demo_snapshot(request, token, today, yesterday)
+    require_fields(meals[YOGURT_NAME], {"id": yogurt_id}, "Веб-прокси открыл другой демостенд")
+    corrected = request("PATCH", f"/v1/meals/{yogurt_id}/portion", 200, {
+        "grams": 110, "revision": 2,
+    }, token, "demo-web-yogurt-portion")
+    expected = {
+        "id": yogurt_id, "name": YOGURT_NAME, "date": today, "grams": 110, "revision": 3,
+        "protein_mg_per_100g": 12000, "protein_mg": 13200,
+    }
+    require_fields(corrected, expected, "Веб-прокси вернул неожиданный результат правки порции")
+    meals = read_demo_snapshot(request, token, today, yesterday, cursor="5", yogurt=(110, 3, 13200))
+    require_fields(meals[YOGURT_NAME], {"id": yogurt_id}, "Повторное чтение через веб-прокси открыло другую запись")
+    verify_session_revoked(request, token)
+
+
+def verify_session_revoked(request, token):
     request("DELETE", "/v1/auth/session", 204, token=token)
-    request("GET", snapshot_path, 401, token=token)
-    return {"status": "ok", "meal_count": len(meals), "history_revision_count": len(history), "day_count": 2}
+    request("GET", SNAPSHOT_PATH, 401, token=token)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Локальный демостенд Lately")
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--web", action="store_true", help="открыть веб на http://127.0.0.1:5174")
-    modes.add_argument("--check", action="store_true", help="проверить чтение демо-данных и остановить стенд")
+    parser.add_argument("--web", action="store_true", help="запустить веб на http://127.0.0.1:5174")
+    parser.add_argument("--check", action="store_true", help="проверить демостенд и остановить запущенные процессы")
     options = parser.parse_args(argv)
     stop = SimpleNamespace(requested=False)
 
