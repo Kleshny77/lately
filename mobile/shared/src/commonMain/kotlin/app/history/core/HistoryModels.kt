@@ -27,6 +27,39 @@ data class HistoryState(
 )
 
 @Serializable
+enum class HabitHistoryGrouping(internal val queryValue: String) {
+    @SerialName("day") DAY("day"),
+    @SerialName("week") WEEK("week"),
+    @SerialName("month") MONTH("month"),
+}
+
+@Serializable
+data class HabitHistory(
+    @SerialName("group_by") val grouping: HabitHistoryGrouping,
+    val periods: List<HabitHistoryPeriod>,
+)
+
+@Serializable
+data class HabitHistoryPeriod(
+    @SerialName("period_start") val periodStart: String,
+    @SerialName("first_day") val firstDay: String,
+    @SerialName("last_day") val lastDay: String,
+    @SerialName("completed_count") val completedCount: Long,
+    @SerialName("goal_total") val goalTotal: String?,
+    @SerialName("days_with_goal") val daysWithGoal: Int,
+    @SerialName("days_meeting_goal") val daysMeetingGoal: Int,
+)
+
+sealed class HabitHistoryResult {
+    data class Loaded(val history: HabitHistory) : HabitHistoryResult()
+    data object InvalidRequest : HabitHistoryResult()
+    data object AuthRequired : HabitHistoryResult()
+    data object Unavailable : HabitHistoryResult()
+    data object Offline : HabitHistoryResult()
+    data object Error : HabitHistoryResult()
+}
+
+@Serializable
 data class VoiceMealCommand(
     val name: String,
     val date: String,
@@ -161,11 +194,11 @@ enum class PortionCorrectionRejection {
     PREPARED_PORTION_REQUIRES_FRACTION,
 }
 
-internal fun canonicalMealId(mealId: String): String? = mealId.lowercase().takeIf(mealIdFormat::matches)
+internal fun canonicalUuid(id: String): String? = id.lowercase().takeIf(uuidFormat::matches)
 
 internal fun isValidOperationKey(key: String): Boolean = operationKeyFormat.matches(key)
 
-private val mealIdFormat = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+private val uuidFormat = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 private val operationKeyFormat = Regex("[A-Za-z0-9._-]{1,100}")
 
 @Serializable
