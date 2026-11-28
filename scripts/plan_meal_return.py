@@ -70,7 +70,7 @@ def validate_recorded_at(raw):
             return
     except ValueError:
         pass
-    raise AuditError("У новой записи должно быть корректное время создания в UTC.")
+    raise AuditError("У записи должно быть корректное время создания в UTC.")
 
 
 def validate_date(raw):
@@ -82,6 +82,19 @@ def validate_date(raw):
     except ValueError:
         pass
     raise AuditError("Дата записи должна быть календарной датой в пределах 1900–2200.")
+
+
+def validate_grams(grams):
+    if type(grams) is not int or not 1 <= grams <= MAX_GRAMS:
+        raise AuditError("Нужна целая положительная масса порции в пределах контракта.")
+
+
+def protein_from_density(grams, density):
+    if density is None:
+        return None
+    if type(density) is not int or not 0 <= density <= MAX_PROTEIN_DENSITY:
+        raise AuditError("Белок на 100 г должен быть целым числом в пределах контракта или null.")
+    return (grams * density + 50) // 100
 
 
 def match_create_command(command, current, identifier):
@@ -96,12 +109,9 @@ def match_create_command(command, current, identifier):
     day = command["date"]
     validate_date(day)
     grams = command["grams"]
-    if type(grams) is not int or not 1 <= grams <= MAX_GRAMS:
-        raise AuditError("Нужна целая положительная масса порции в пределах контракта.")
+    validate_grams(grams)
     density = command.get("protein_mg_per_100g")
-    if density is not None and (type(density) is not int or not 0 <= density <= MAX_PROTEIN_DENSITY):
-        raise AuditError("Белок на 100 г должен быть целым числом в пределах контракта или null.")
-    protein_mg = None if density is None else (grams * density + 50) // 100
+    protein_mg = protein_from_density(grams, density)
     validate_recorded_at(current["recorded_at"])
     expected = {
         "id": identifier, "name": name, "date": day, "grams": grams, "revision": 1,
