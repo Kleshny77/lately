@@ -80,7 +80,7 @@ def read_export(stream):
     try:
         return json.load(stream, parse_float=Decimal, parse_constant=reject_nonfinite, object_pairs_hook=unique_object)
     except (ValueError, DecimalException, RecursionError):
-        raise AuditError("Файл экспорта PRIME содержит некорректный JSON.") from None
+        raise AuditError("Файл выгрузки содержит некорректный JSON.") from None
 
 
 def read_export_file(path):
@@ -88,7 +88,7 @@ def read_export_file(path):
         with path.open(encoding="utf-8") as stream:
             return read_export(stream)
     except OSError:
-        raise AuditError("Не удалось прочитать файл экспорта PRIME.") from None
+        raise AuditError("Не удалось прочитать файл выгрузки.") from None
 
 
 def table_rows(tables, name):
@@ -146,9 +146,9 @@ def sum_precision(row_count):
 
 def export_tables(export):
     if not isinstance(export, dict) or type(export.get("schema_version")) is not int or export["schema_version"] != 1:
-        raise AuditError("Поддерживается только переносимый JSON-экспорт PRIME версии 1.")
+        raise AuditError("Поддерживается только переносимый JSON-экспорт версии 1.")
     if export.get("scope") != "all" or "selection" in export:
-        raise AuditError("Нужен полный экспорт PRIME (scope=all).")
+        raise AuditError("Нужен полный экспорт (scope=all).")
     tables = export.get("tables")
     if not isinstance(tables, dict):
         raise AuditError("В экспорте отсутствует или повреждён объект tables.")
