@@ -91,6 +91,30 @@ internal class HistoryApi(private val http: HttpClient) {
         return historyJson.decodeFromString(response.bodyAsText())
     }
 
+    suspend fun habitHistory(
+        session: StoredSession,
+        habitId: String,
+        from: String,
+        to: String,
+        grouping: HabitHistoryGrouping,
+    ): HabitHistoryResult {
+        val response = http.get("${session.origin}/v1/habits/$habitId/history") {
+            bearerAuth(session.token)
+            parameter("from", from)
+            parameter("to", to)
+            parameter("group_by", grouping.queryValue)
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return HabitHistoryResult.InvalidRequest
+            HttpStatusCode.NotFound -> return HabitHistoryResult.Unavailable
+        }
+        response.requireStatus(HttpStatusCode.OK)
+        val history = historyJson.decodeFromString<HabitHistory>(response.bodyAsText())
+        check(history.grouping == grouping && history.periods.isNotEmpty())
+        check(history.periods.all { it.goalTotal == null || goalTotalFormat.matches(it.goalTotal) })
+        return HabitHistoryResult.Loaded(history)
+    }
+
     suspend fun createMealFromVoice(session: StoredSession, command: VoiceMealCommand): MealEntry {
         if (!isValidOperationKey(command.idempotencyKey)) {
             throw MealCreationRejected(MealCreationRejection.INVALID_REQUEST)
@@ -114,7 +138,7 @@ internal class HistoryApi(private val http: HttpClient) {
         response.requireStatus(HttpStatusCode.Created)
         return historyJson.decodeFromString<MealEntry>(response.bodyAsText()).also { receipt ->
             check(
-                canonicalMealId(receipt.id) == receipt.id && receipt.revision == 1L &&
+                canonicalUuid(receipt.id) == receipt.id && receipt.revision == 1L &&
                     receipt.grams == command.grams && receipt.date == command.date,
             )
         }
@@ -125,7 +149,7 @@ internal class HistoryApi(private val http: HttpClient) {
         command: PortionCorrectionCommand,
         transcript: String?,
     ): MealEntry {
-        val id = canonicalMealId(command.mealId) ?: throw CorrectionRejected(PortionCorrectionRejection.MEAL_NOT_FOUND)
+        val id = canonicalUuid(command.mealId) ?: throw CorrectionRejected(PortionCorrectionRejection.MEAL_NOT_FOUND)
         if (!isValidOperationKey(command.idempotencyKey)) {
             throw CorrectionRejected(PortionCorrectionRejection.INVALID_REQUEST)
         }
@@ -166,6 +190,8 @@ internal class HistoryApi(private val http: HttpClient) {
         response.requireStatus(HttpStatusCode.NoContent)
     }
 }
+
+private val goalTotalFormat = Regex("0|[1-9][0-9]*")
 
 private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
     if (status == HttpStatusCode.Unauthorized) throw AuthenticationRequired()
