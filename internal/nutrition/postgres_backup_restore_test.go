@@ -26,46 +26,54 @@ const (
 	backupTestSourceDB = "backup_source"
 	backupTestTargetDB = "backup_target"
 	backupTestDate     = "2025-02-02"
+	backupTestAccount  = "local-development"
 )
 
 func TestPostgresBackupRestore(t *testing.T) {
 	if os.Getenv(backupTestOptIn) != "1" {
 		t.Skip("set " + backupTestOptIn + "=1 to run the isolated PostgreSQL backup and restore")
 	}
+	binary := buildBackupTestAPI(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	cluster, admin := startBackupTestPostgres(t, ctx)
-	for _, database := range []string{backupTestSourceDB, backupTestTargetDB} {
-		if _, err := admin.Exec(ctx, "CREATE DATABASE "+database+" TEMPLATE template0"); err != nil {
-			t.Fatal(err)
-		}
+	sourceCluster, sourceAdmin := startBackupTestPostgres(t, ctx)
+	if _, err := sourceAdmin.Exec(ctx, "CREATE DATABASE "+backupTestSourceDB+" TEMPLATE template0"); err != nil {
+		t.Fatal(err)
 	}
-
-	source := cluster.pool(t, ctx, backupTestSourceDB)
+	source := sourceCluster.pool(t, ctx, backupTestSourceDB)
 	fixture := seedBackupTestData(t, ctx, source)
 	before := snapshotRecoveryRehearsal(t, source)
-	archive := filepath.Join(cluster.dir, "backup.dump")
-	dumpArgs := append(cluster.databaseArgs(backupTestSourceDB), "--format=custom", "--file", archive)
-	cluster.run(t, ctx, "pg_dump", dumpArgs...)
-
+	archive := filepath.Join(sourceCluster.dir, "backup.dump")
+	dumpArgs := append(sourceCluster.databaseArgs(backupTestSourceDB), "--format=custom", "--file", archive)
+	dumpStarted := time.Now()
+	sourceCluster.run(t, ctx, "pg_dump", dumpArgs...)
+	dumpDuration := time.Since(dumpStarted)
+	targetCluster, targetAdmin := startBackupTestPostgres(t, ctx)
+	if _, err := targetAdmin.Exec(ctx, "CREATE DATABASE "+backupTestTargetDB+" TEMPLATE template0"); err != nil {
+		t.Fatal(err)
+	}
 	started := time.Now()
-	restoreArgs := append(cluster.databaseArgs(backupTestTargetDB), "--single-transaction", "--exit-on-error", archive)
-	cluster.run(t, ctx, "pg_restore", restoreArgs...)
+	restoreArgs := append(targetCluster.databaseArgs(backupTestTargetDB), "--single-transaction", "--exit-on-error", archive)
+	targetCluster.run(t, ctx, "pg_restore", restoreArgs...)
 	restoreDuration := time.Since(started)
-	restored := cluster.pool(t, ctx, backupTestTargetDB)
+	restored := targetCluster.pool(t, ctx, backupTestTargetDB)
 	// Open the restored schema directly so a migration cannot hide missing objects.
 	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, restored))
 	verifyRestoredBackup(t, ctx, NewStore(restored), fixture)
+	verifyRestoredBackupAPI(t, ctx, binary, targetCluster, fixture)
+	verifiedDuration := time.Since(started)
 
 	info, err := os.Stat(archive)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("restore took %s for %d archive bytes (%s; %s; %s)", restoreDuration.Round(time.Millisecond),
-		info.Size(), strings.TrimSpace(cluster.run(t, ctx, "postgres", "--version")),
-		strings.TrimSpace(cluster.run(t, ctx, "pg_dump", "--version")),
-		strings.TrimSpace(cluster.run(t, ctx, "pg_restore", "--version")))
-	t.Logf("compared values across %d tables; verified 2 meal revisions and sync changes, receipt and price, stock lot and count, and package reading with the stored image SHA-256",
+		info.Size(), strings.TrimSpace(targetCluster.run(t, ctx, "postgres", "--version")),
+		strings.TrimSpace(sourceCluster.run(t, ctx, "pg_dump", "--version")),
+		strings.TrimSpace(targetCluster.run(t, ctx, "pg_restore", "--version")))
+	t.Logf("dump took %s; restore through verified HTTP reads and session revocation took %s",
+		dumpDuration.Round(time.Millisecond), verifiedDuration.Round(time.Millisecond))
+	t.Logf("compared values across %d tables; verified Store reads, authenticated HTTP, 2 meal revisions and sync changes, daily protein, receipt and price, stock lot and count, and package image SHA-256",
 		len(recoveryRehearsalTables))
 }
 
@@ -194,9 +202,7 @@ func startBackupTestPostgres(t *testing.T, ctx context.Context) (backupTestClust
 
 func (c backupTestCluster) pool(t *testing.T, ctx context.Context, database string) *pgxpool.Pool {
 	t.Helper()
-	settings := fmt.Sprintf("host=%s port=%s user=%s dbname=%s sslmode=disable timezone=UTC passfile=%s connect_timeout=2",
-		c.socket, backupTestPort, backupTestUser, database, filepath.Join(c.dir, "empty-passfile"))
-	config, err := pgxpool.ParseConfig(settings)
+	config, err := pgxpool.ParseConfig(c.connectionSettings(database))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,6 +221,11 @@ func (c backupTestCluster) pool(t *testing.T, ctx context.Context, database stri
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func (c backupTestCluster) connectionSettings(database string) string {
+	return fmt.Sprintf("host=%s port=%s user=%s dbname=%s sslmode=disable timezone=UTC passfile=%s connect_timeout=2",
+		c.socket, backupTestPort, backupTestUser, database, filepath.Join(c.dir, "empty-passfile"))
 }
 
 func (c backupTestCluster) databaseArgs(database string) []string {
@@ -261,20 +272,20 @@ func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool) b
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.EnsureAccount(ctx, inventoryOwner); err != nil {
+	if err := store.EnsureAccount(ctx, backupTestAccount); err != nil {
 		t.Fatal(err)
 	}
 	identity := testPackageIdentity()
 	const foodName = "Какао"
-	product, err := store.CreateProductCard(ctx, inventoryOwner, CreateProduct{Name: foodName, Identity: &identity})
+	product, err := store.CreateProductCard(ctx, backupTestAccount, CreateProduct{Name: foodName, Identity: &identity})
 	if err != nil {
 		t.Fatal(err)
 	}
-	reading, err := store.RecordPackageReading(ctx, inventoryOwner, "backup-reading", product.ID, testPackageReading())
+	reading, err := store.RecordPackageReading(ctx, backupTestAccount, "backup-reading", product.ID, testPackageReading())
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt, created, err := store.CreateReceipt(ctx, inventoryOwner, CreateReceipt{
+	receipt, created, err := store.CreateReceipt(ctx, backupTestAccount, CreateReceipt{
 		FiscalIdentity: FiscalReceiptIdentity{FN: "101", FD: "202", FP: "303"},
 		PurchasedAt:    time.Date(2025, 2, 2, 10, 0, 0, 0, time.UTC),
 		StoreName:      "Тестовый магазин",
@@ -287,18 +298,18 @@ func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool) b
 		*receipt.Items[0].ProductID != product.ID {
 		t.Fatalf("seed receipt and product link: %v", err)
 	}
-	lot, created, err := store.ReceiveStockLot(ctx, inventoryOwner, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
+	lot, created, err := store.ReceiveStockLot(ctx, backupTestAccount, ReceiveStockLot{ReceiptID: receipt.ID, ItemPosition: 1})
 	if err != nil || !created {
 		t.Fatalf("seed stock lot: %v", err)
 	}
-	original, err := store.Create(ctx, inventoryOwner, "backup-meal", CreateMeal{
+	original, err := store.Create(ctx, backupTestAccount, "backup-meal", CreateMeal{
 		Name: foodName, Date: backupTestDate, Grams: 120, ProteinMgPer100g: new(12000),
 		StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 120_000, QuantityUnit: "g"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err := store.Correct(ctx, inventoryOwner, "backup-correction", original.ID, CorrectPortion{Revision: 1, Grams: 100})
+	current, err := store.Correct(ctx, backupTestAccount, "backup-correction", original.ID, CorrectPortion{Revision: 1, Grams: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +317,7 @@ func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool) b
 	if err := pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&countedAt); err != nil {
 		t.Fatal(err)
 	}
-	count, created, err := store.CreateStockCount(ctx, inventoryOwner, CreateStockCount{
+	count, created, err := store.CreateStockCount(ctx, backupTestAccount, CreateStockCount{
 		Name: foodName, QuantityMilli: new(int64(180_000)), QuantityUnit: "g", CountedAt: countedAt,
 	})
 	if err != nil || !created {
@@ -319,19 +330,19 @@ func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool) b
 
 func verifyRestoredBackup(t *testing.T, ctx context.Context, store *Store, fixture backupTestFixture) {
 	t.Helper()
-	meal, err := store.Meal(ctx, inventoryOwner, fixture.current.ID)
+	meal, err := store.Meal(ctx, backupTestAccount, fixture.current.ID)
 	if err != nil || !reflect.DeepEqual(meal, fixture.current) || meal.Revision != 2 || meal.Grams != 100 {
 		t.Fatalf("restored current meal: %+v, err=%v", meal, err)
 	}
-	history, err := store.History(ctx, inventoryOwner, fixture.current.ID)
+	history, err := store.History(ctx, backupTestAccount, fixture.current.ID)
 	if err != nil || !reflect.DeepEqual(history, []Meal{fixture.original, fixture.current}) {
 		t.Fatalf("restored meal history: %+v, err=%v", history, err)
 	}
-	snapshot, err := store.Snapshot(ctx, inventoryOwner)
+	snapshot, err := store.Snapshot(ctx, backupTestAccount)
 	if err != nil || snapshot.Cursor != 2 || !reflect.DeepEqual(snapshot.Meals, []Meal{fixture.current}) {
 		t.Fatalf("restored sync snapshot: %+v, err=%v", snapshot, err)
 	}
-	changes, err := store.Changes(ctx, inventoryOwner, 0, 10)
+	changes, err := store.Changes(ctx, backupTestAccount, 0, 10)
 	if err != nil || changes.Cursor != snapshot.Cursor || changes.HasMore || len(changes.Changes) != 2 {
 		t.Fatalf("restored sync changes: %+v, err=%v", changes, err)
 	}
@@ -341,19 +352,19 @@ func verifyRestoredBackup(t *testing.T, ctx context.Context, store *Store, fixtu
 			t.Fatalf("restored sync change %+v does not match revision %d", event, want.Revision)
 		}
 	}
-	receipt, err := store.Receipt(ctx, inventoryOwner, fixture.receipt.ID)
+	receipt, err := store.Receipt(ctx, backupTestAccount, fixture.receipt.ID)
 	if err != nil || !reflect.DeepEqual(receipt, fixture.receipt) {
 		t.Fatalf("restored receipt: %+v, err=%v", receipt, err)
 	}
-	lot, err := store.StockLot(ctx, inventoryOwner, fixture.lot.ID)
+	lot, err := store.StockLot(ctx, backupTestAccount, fixture.lot.ID)
 	if err != nil || !reflect.DeepEqual(lot, fixture.lot) {
 		t.Fatalf("restored lot: %+v, err=%v", lot, err)
 	}
-	count, err := store.LatestStockCount(ctx, inventoryOwner, fixture.count.Name, fixture.count.QuantityUnit)
+	count, err := store.LatestStockCount(ctx, backupTestAccount, fixture.count.Name, fixture.count.QuantityUnit)
 	if err != nil || !reflect.DeepEqual(count, fixture.count) {
 		t.Fatalf("restored stock count: %+v, err=%v", count, err)
 	}
-	reading, err := store.PackageReading(ctx, inventoryOwner, fixture.product.ID, fixture.reading.ID)
+	reading, err := store.PackageReading(ctx, backupTestAccount, fixture.product.ID, fixture.reading.ID)
 	if err != nil || !reflect.DeepEqual(reading, fixture.reading) || len(reading.Panels) == 0 ||
 		reading.Panels[0].ImageSHA256 != strings.Repeat("ab", 32) {
 		t.Fatalf("restored package reading: %+v, err=%v", reading, err)
