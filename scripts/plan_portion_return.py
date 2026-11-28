@@ -45,9 +45,7 @@ def read_checkpoint(value):
     return source_id, record_id, revision
 
 
-def verify_correction(previous, corrected, command):
-    if not isinstance(command, dict) or command.keys() != {"grams", "revision"}:
-        raise AuditError("Нужна исходная команда правки массы без дополнительных полей.")
+def verify_simple_meal(previous):
     if previous.keys() != SIMPLE_MEAL_FIELDS:
         raise AuditError("Исходный снимок должен содержать простую запись с измеренной порцией.")
     name = api_name(previous["name"])
@@ -58,16 +56,25 @@ def verify_correction(previous, corrected, command):
     validate_grams(previous["grams"])
     revision = previous["revision"]
     if type(revision) is not int or not 1 <= revision < MAX_CURSOR:
-        raise AuditError("Некорректная исходная ревизия порции.")
+        raise AuditError("Некорректная исходная ревизия записи питания.")
+    protein = protein_from_density(previous["grams"], previous["protein_mg_per_100g"])
+    if not same_json(previous["protein_mg"], protein):
+        raise AuditError("Белок исходной порции расходится с расчётом.")
+    return protein
+
+
+def verify_correction(previous, corrected, command):
+    if not isinstance(command, dict) or command.keys() != {"grams", "revision"}:
+        raise AuditError("Нужна исходная команда правки массы без дополнительных полей.")
+    before_protein = verify_simple_meal(previous)
+    revision = previous["revision"]
     grams = command["grams"]
     validate_grams(grams)
     if type(command["revision"]) is not int or command["revision"] != revision or grams == previous["grams"]:
         raise AuditError("Команда должна менять массу с актуальной исходной ревизии.")
-    density = previous["protein_mg_per_100g"]
-    before_protein = protein_from_density(previous["grams"], density)
-    after_protein = protein_from_density(grams, density)
+    after_protein = protein_from_density(grams, previous["protein_mg_per_100g"])
     expected = {**previous, "grams": grams, "revision": revision + 1, "protein_mg": after_protein}
-    if not same_json(previous["protein_mg"], before_protein) or not same_json(corrected, expected):
+    if not same_json(corrected, expected):
         raise AuditError("Снимки расходятся с ожидаемой правкой массы, белка или ревизии.")
     return before_protein, after_protein
 
