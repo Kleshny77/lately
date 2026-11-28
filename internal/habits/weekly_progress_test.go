@@ -13,7 +13,7 @@ import (
 	"lately/internal/habits"
 )
 
-func openWeeklyProgressStore(t *testing.T, ctx context.Context) *habits.Store {
+func openPeriodProgressStore(t *testing.T, ctx context.Context) *habits.Store {
 	t.Helper()
 	pool := openPool(t, ctx, habitDatabase(t, ctx))
 	seedAccounts(t, ctx, pool)
@@ -27,7 +27,7 @@ func openWeeklyProgressStore(t *testing.T, ctx context.Context) *habits.Store {
 func TestWeeklyProgressHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	store := openWeeklyProgressStore(t, ctx)
+	store := openPeriodProgressStore(t, ctx)
 	reading := createHabit(t, ctx, store, owner, "Чтение")
 	for _, setting := range []struct {
 		day  string
@@ -92,7 +92,7 @@ func TestWeeklyProgressHistory(t *testing.T) {
 func TestWeeklyProgressGoalTotalExceedsInt64(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	store := openWeeklyProgressStore(t, ctx)
+	store := openPeriodProgressStore(t, ctx)
 	habit := createHabit(t, ctx, store, owner, "Чтение")
 	if err := store.SetGoal(ctx, owner, habit.ID, "2025-01-03", new(math.MaxInt)); err != nil {
 		t.Fatal(err)
@@ -110,7 +110,7 @@ func TestWeeklyProgressGoalTotalExceedsInt64(t *testing.T) {
 func TestWeeklyProgressBoundsAndOwnership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	store := openWeeklyProgressStore(t, ctx)
+	store := openPeriodProgressStore(t, ctx)
 	habit := createHabit(t, ctx, store, owner, "Прогулка")
 	const first = "2024-01-01"
 	const last = "2024-12-31"
