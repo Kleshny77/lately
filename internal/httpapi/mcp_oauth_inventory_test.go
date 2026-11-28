@@ -79,6 +79,9 @@ func TestManualPurchaseThroughOAuthMCP(t *testing.T) {
 		}
 		if slices.Contains(principal.Scopes, mcpauth.ScopeInventoryWrite) {
 			want = append(want, tool)
+			if slices.Contains(principal.Scopes, mcpauth.ScopeWrite) {
+				want = append(want, "correct_prepared_meal_portion")
+			}
 		}
 		sort.Strings(names)
 		sort.Strings(want)

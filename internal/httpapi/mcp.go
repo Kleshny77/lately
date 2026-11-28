@@ -73,6 +73,9 @@ func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.
 	if canInventoryWrite {
 		registerManualPurchaseTool(server, store, authorizedAccount)
 	}
+	if canWrite && canInventoryWrite {
+		registerPreparedMealPortionTool(server, store, authorizedAccount)
+	}
 	return streamableMealMCP(server)
 }
 
