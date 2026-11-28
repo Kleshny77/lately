@@ -32,6 +32,36 @@ TEST_RUNNER_LATELY_IOS_DEMO_MEAL_ID="$yogurt_id" \
 
 Тест проверяет вход, три названия и массу на второй ревизии йогурта. Если параметры демостенда не заданы, XCTest пометит проверку как пропущенную. После проверки остановите демостенд нажатием `Ctrl+C`.
 
+### Проверка сохранённой истории после остановки сервера
+
+Выполните оба этапа в Debug на одном отдельном iPhone Simulator с одним каталогом сборки. Запустите демостенд, получите его адрес, файл ключа и ID йогурта, как для проверки выше. Для каждой репетиции создайте отдельную область хранения и запустите первый этап при работающем сервере.
+
+```sh
+demo_namespace="$(uuidgen)"
+TEST_RUNNER_LATELY_IOS_DEMO_NAMESPACE="$demo_namespace" \
+TEST_RUNNER_LATELY_IOS_DEMO_URL="$demo_api" \
+TEST_RUNNER_LATELY_IOS_DEMO_KEY="$(cat "$demo_key_file")" \
+TEST_RUNNER_LATELY_IOS_DEMO_MEAL_ID="$yogurt_id" \
+  xcodebuild test -project mobile/ios/MealHistory.xcodeproj -scheme MealHistory \
+    -configuration Debug -destination "id=$simulator_id" -derivedDataPath .build/ios-demo-history \
+    -parallel-testing-enabled NO \
+    -only-testing:MealHistoryUITests/DemoHistoryTests/testOpensDemoHistoryAndCorrectedPortion
+```
+
+После успеха остановите демостенд нажатием `Ctrl+C` и дождитесь завершения скрипта. Убедитесь, что `curl --noproxy '*' --max-time 2 -o /dev/null "$demo_api/v1/sync/snapshot"` сообщает об отказе подключения. С той же областью хранения и тем же ID запустите второй этап.
+
+```sh
+env -u TEST_RUNNER_LATELY_IOS_DEMO_URL -u TEST_RUNNER_LATELY_IOS_DEMO_KEY \
+  TEST_RUNNER_LATELY_IOS_DEMO_NAMESPACE="$demo_namespace" \
+  TEST_RUNNER_LATELY_IOS_DEMO_MEAL_ID="$yogurt_id" \
+  xcodebuild test -project mobile/ios/MealHistory.xcodeproj -scheme MealHistory \
+    -configuration Debug -destination "id=$simulator_id" -derivedDataPath .build/ios-demo-history \
+    -parallel-testing-enabled NO \
+    -only-testing:MealHistoryUITests/DemoHistoryTests/testOpensCachedDemoHistoryWithServerStopped
+```
+
+Второй этап запускает приложение заново и проверяет статус «Офлайн · показана сохранённая история», три записи, 125 г и ревизию 2 того же йогурта. Приложение восстанавливает сессию из Keychain и историю из SQLite. Для второго этапа достаточно ID записи и тестовой области хранения.
+
 ## Веб-история питания
 
 Для локальной проверки нужен Node.js 24 LTS. Запустите Go-сервер командой `./scripts/dev.sh` в первом терминале. Во втором терминале выполните эти команды из корня репозитория.
