@@ -1882,6 +1882,70 @@ paths:
                   value: {code: habit_uses_parts}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/habits/{id}/parts/{part_id}/completions/{date}:
+    put:
+      operationId: recordHabitPartCompletion
+      summary: Отметить выполнение одной части составной привычки
+      description: |
+        Отправьте пустое тело. Одну часть можно отметить один раз за календарный день.
+        Повтор с теми же UUID привычки, UUID части и датой возвращает тот же ответ.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: UUID составной привычки владельца сессии.
+          schema:
+            type: string
+            format: uuid
+        - name: part_id
+          in: path
+          required: true
+          description: UUID части этой привычки.
+          schema:
+            type: string
+            format: uuid
+        - name: date
+          in: path
+          required: true
+          description: Календарная дата выполнения.
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+      responses:
+        '204':
+          description: Часть отмечена или уже была отмечена на эту дату.
+        '400':
+          description: Некорректная дата или непустое тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Пара UUID некорректна или часть этой привычки недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: habit_part_not_found}
+              example: {code: habit_part_not_found}
+        '409':
+          description: Дата выполнения предшествует началу привычки.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: habit_not_started}
+              example: {code: habit_not_started}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/nutrition/days/{date}:
     parameters:
       - name: date
