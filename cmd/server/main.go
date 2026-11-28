@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lately/internal/accounts"
 	"lately/internal/fooddatacentral"
+	"lately/internal/habits"
 	"lately/internal/httpapi"
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
@@ -116,6 +117,9 @@ func run() error {
 	}
 	if err := store.Migrate(ctx); err != nil {
 		return errors.New("could not connect to or migrate the development database")
+	}
+	if err := habits.NewStore(pool).Migrate(ctx); err != nil {
+		return errors.New("could not migrate the habits database")
 	}
 	if devAccount != "" {
 		if err := store.EnsureAccount(ctx, devAccount); err != nil {
