@@ -28,6 +28,8 @@ LOCAL_HOST = "127.0.0.1"
 WEB_PORT = 5174
 POSTGRES_PORT = 5432
 POSTGRES_USER = "demo"
+API_STOP_ATTEMPTS = ((signal.SIGTERM, 8), (signal.SIGKILL, 5))
+POSTGRES_STOP_ATTEMPTS = ((signal.SIGINT, 8), (signal.SIGQUIT, 10))
 LOG_TAIL_BYTES = 16384
 API_ADDRESS_LOG = re.compile(r"^.*API listening on 127\.0\.0\.1:([1-9][0-9]{0,4})$", re.MULTILINE)
 POSTGRES_READY_LOG = re.compile(r"^.*database system is ready to accept connections$", re.MULTILINE)
@@ -140,11 +142,7 @@ class Demo:
                        "--locale=C", "--auth-local=trust", "--auth-host=reject"],
                       postgres_env, self.directory / "initdb.log", "initdb", 30)
         postgres_log = self.directory / "postgres.log"
-        self.postgres = self.start_process(
-            ["postgres", "-D", self.data, "-k", self.socket_dir, "-p", str(POSTGRES_PORT),
-             "-c", "listen_addresses=", "-c", "unix_socket_permissions=0700"], postgres_env, postgres_log,
-        )
-        self.wait_for_log(self.postgres, postgres_log, POSTGRES_READY_LOG, "PostgreSQL", 20)
+        self.start_postgres(postgres_env, postgres_log)
 
         credential = secrets.token_urlsafe(32)
         token_file = self.directory / "token"
@@ -152,23 +150,14 @@ class Demo:
                        "w", encoding="ascii") as output:
             os.fchmod(output.fileno(), 0o600)
             output.write(credential + "\n")
-        database_options = urlencode({
-            "host": str(self.socket_dir), "port": POSTGRES_PORT, "user": POSTGRES_USER,
-            "sslmode": "disable", "timezone": "UTC", "passfile": str(self.directory / "no-passfile"),
-        })
         server_log = self.directory / "server.log"
-        self.server = self.start_process([binary], {
-            "DAILY_DATABASE_URL": f"postgresql:///postgres?{database_options}",
-            "DAILY_HTTP_ADDR": LOCAL_HOST + ":0",
-            "DAILY_AUTH_MODE": "development",
-            "DAILY_DEV_TOKEN": credential,
-        }, server_log)
-        match = self.wait_for_log(self.server, server_log, API_ADDRESS_LOG, "API Lately", 20)
-        port = int(match[1])
-        if port > 65535:
-            raise DemoError("API Lately сообщил неверный порт")
+        port = self.start_api(binary, credential, server_log)
         if check_meal_import:
-            return verify_demo_meal_import(self.request_for(port), credential)
+            def restart():
+                restarted_port = self.restart_backend(binary, credential, postgres_env)
+                return self.request_for(restarted_port)
+
+            return verify_demo_meal_import(self.request_for(port), credential, restart)
         today, yesterday = self.seed(port, credential)
         web_log = self.directory / "web.log"
         if web_node is not None:
@@ -194,6 +183,37 @@ class Demo:
             if self.postgres.poll() is not None:
                 raise DemoError(f"PostgreSQL завершился\n{log_tail(postgres_log)}")
             sleep(0.2)
+
+    def start_postgres(self, env, log):
+        self.postgres = self.start_process(
+            ["postgres", "-D", self.data, "-k", self.socket_dir, "-p", str(POSTGRES_PORT),
+             "-c", "listen_addresses=", "-c", "unix_socket_permissions=0700"], env, log,
+        )
+        self.wait_for_log(self.postgres, log, POSTGRES_READY_LOG, "PostgreSQL", 20)
+
+    def start_api(self, binary, credential, log):
+        database_options = urlencode({
+            "host": str(self.socket_dir), "port": POSTGRES_PORT, "user": POSTGRES_USER,
+            "sslmode": "disable", "timezone": "UTC", "passfile": str(self.directory / "no-passfile"),
+        })
+        self.server = self.start_process([binary], {
+            "DAILY_DATABASE_URL": f"postgresql:///postgres?{database_options}",
+            "DAILY_HTTP_ADDR": LOCAL_HOST + ":0",
+            "DAILY_AUTH_MODE": "development",
+            "DAILY_DEV_TOKEN": credential,
+        }, log)
+        match = self.wait_for_log(self.server, log, API_ADDRESS_LOG, "API Lately", 20)
+        port = int(match[1])
+        if port > 65535:
+            raise DemoError("API Lately сообщил неверный порт")
+        return port
+
+    def restart_backend(self, binary, credential, postgres_env):
+        self.check_stop()
+        if self.server is None or self.postgres is None or not self.stop_backend(graceful=True):
+            raise DemoError("Не удалось штатно остановить API и PostgreSQL перед повтором импорта")
+        self.start_postgres(postgres_env, self.directory / "postgres-restart.log")
+        return self.start_api(binary, credential, self.directory / "server-restart.log")
 
     def start_web(self, node, api_port, log):
         self.web = self.start_process(
@@ -234,16 +254,20 @@ class Demo:
         request("DELETE", "/v1/auth/session", 204, token=token)
         return today, yesterday
 
+    def stop_backend(self, *, graceful=False):
+        if self.server is not None and stop_process(self.server, "API Lately", API_STOP_ATTEMPTS, graceful=graceful):
+            self.server = None
+        if graceful and self.server is not None:
+            return False
+        if self.postgres is not None and stop_process(
+            self.postgres, "PostgreSQL", POSTGRES_STOP_ATTEMPTS, graceful=graceful,
+        ) and not (self.data / "postmaster.pid").exists():
+            self.postgres = None
+        return self.server is None and self.postgres is None
+
     def close(self):
-        failure = False
-        if self.web is not None:
-            failure |= not stop_web_process(self.web)
-        if self.server is not None:
-            failure |= not stop_process(self.server, "API Lately", ((signal.SIGTERM, 8), (signal.SIGKILL, 5)))
-        if self.postgres is not None:
-            # PostgreSQL coordinates its own children, including immediate shutdown.
-            failure |= not stop_process(self.postgres, "PostgreSQL", ((signal.SIGINT, 8), (signal.SIGQUIT, 10)))
-            failure |= (self.data / "postmaster.pid").exists()
+        failure = self.web is not None and not stop_web_process(self.web)
+        failure |= not self.stop_backend()
         if self.keep_directory or failure:
             print(f"Не удалось подтвердить остановку. Временный каталог: {self.directory}", file=sys.stderr)
             return False
@@ -261,15 +285,21 @@ def log_tail(path):
         return stream.read(LOG_TAIL_BYTES).decode("utf-8", errors="replace").strip()
 
 
-def stop_process(process, name, attempts):
+def stop_process(process, name, attempts, *, graceful=False):
+    if graceful:
+        if process.poll() is not None:
+            return False
+        attempts = attempts[:1]
     for how, timeout in attempts:
         try:
             process.send_signal(how)
         except OSError as error:
             print(f"{name}: не удалось отправить {how.name} процессу {process.pid}: {error}", file=sys.stderr)
+            if graceful:
+                return False
         try:
-            process.wait(timeout=timeout)
-            return True
+            returncode = process.wait(timeout=timeout)
+            return not graceful or returncode == 0
         except subprocess.TimeoutExpired:
             continue
     return False
@@ -463,20 +493,26 @@ def verify_session_revoked(request, token):
     request("GET", SNAPSHOT_PATH, 401, token=token)
 
 
-def verify_demo_meal_import(request, credential):
-    from demo_meal_import import AuditError, prepare_plan, verify_first_attempt, verify_retry
+def verify_demo_meal_import(request, credential, restart):
+    from demo_meal_import import (
+        AuditError, expect, prepare_plan, verify_first_attempt, verify_partial_snapshot, verify_retry,
+    )
 
     try:
         candidates = prepare_plan()
         first_token = sign_in(request, credential, expected_account="local-development")
         first = verify_first_attempt(request, first_token, candidates[0])
         verify_session_revoked(request, first_token)
+        request = restart()
         token = sign_in(request, credential, expected_account="local-development")
         if token == first_token:
             raise DemoError("Для повтора импорта ожидалась новая сессия.")
-        report = verify_retry(request, token, candidates, first)
+        verify_partial_snapshot(request, token, first)
+        retry = prepare_plan()
+        expect(retry, candidates, "После перезапуска изменились команды или ключи повтора импорта.")
+        report = verify_retry(request, token, retry, first)
         verify_session_revoked(request, token)
-        return report
+        return {**report, "restart_verified": True}
     except AuditError as error:
         raise DemoError(str(error)) from None
 
@@ -485,7 +521,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Локальный демостенд Lately")
     parser.add_argument("--web", action="store_true", help="запустить веб на http://127.0.0.1:5174")
     parser.add_argument("--check", action="store_true", help="проверить демостенд и остановить запущенные процессы")
-    parser.add_argument("--check-meal-import", action="store_true", help="проверить повтор тестового импорта")
+    parser.add_argument("--check-meal-import", action="store_true", help="проверить повтор импорта после перезапуска")
     options = parser.parse_args(argv)
     if options.check_meal_import and (options.check or options.web):
         parser.error("--check-meal-import запускается отдельно")
