@@ -18,6 +18,9 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB_ROOT = ROOT / "web"
@@ -123,7 +126,7 @@ class Demo:
             sleep(0.1)
         raise DemoError(f"{label} не запустился\n{log_tail(log)}")
 
-    def run(self, web_node, check=False):
+    def run(self, web_node, check=False, *, check_meal_import=False):
         postgres_env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
         build_env = {name: os.environ[name] for name in ("PATH", "HOME", "GOCACHE", "GOMODCACHE")
                      if name in os.environ}
@@ -164,6 +167,8 @@ class Demo:
         port = int(match[1])
         if port > 65535:
             raise DemoError("API Lately сообщил неверный порт")
+        if check_meal_import:
+            return verify_demo_meal_import(self.request_for(port), credential)
         today, yesterday = self.seed(port, credential)
         web_log = self.directory / "web.log"
         if web_node is not None:
@@ -458,11 +463,32 @@ def verify_session_revoked(request, token):
     request("GET", SNAPSHOT_PATH, 401, token=token)
 
 
+def verify_demo_meal_import(request, credential):
+    from demo_meal_import import AuditError, prepare_plan, verify_first_attempt, verify_retry
+
+    try:
+        candidates = prepare_plan()
+        first_token = sign_in(request, credential, expected_account="local-development")
+        first = verify_first_attempt(request, first_token, candidates[0])
+        verify_session_revoked(request, first_token)
+        token = sign_in(request, credential, expected_account="local-development")
+        if token == first_token:
+            raise DemoError("Для повтора импорта ожидалась новая сессия.")
+        report = verify_retry(request, token, candidates, first)
+        verify_session_revoked(request, token)
+        return report
+    except AuditError as error:
+        raise DemoError(str(error)) from None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Локальный демостенд Lately")
     parser.add_argument("--web", action="store_true", help="запустить веб на http://127.0.0.1:5174")
     parser.add_argument("--check", action="store_true", help="проверить демостенд и остановить запущенные процессы")
+    parser.add_argument("--check-meal-import", action="store_true", help="проверить повтор тестового импорта")
     options = parser.parse_args(argv)
+    if options.check_meal_import and (options.check or options.web):
+        parser.error("--check-meal-import запускается отдельно")
     stop = SimpleNamespace(requested=False)
 
     def request_stop(_signum, _frame):
@@ -479,7 +505,10 @@ def main(argv=None):
             if shutil.which(tool) is None:
                 raise DemoError(f"Нужен {tool} в PATH")
         demo = Demo(stop)
-        report = demo.run(web_node, check=options.check)
+        if options.check_meal_import:
+            report = demo.run(web_node, check_meal_import=True)
+        else:
+            report = demo.run(web_node, check=options.check)
     except StopRequested:
         stop.requested = True
     except (DemoError, OSError) as error:
@@ -488,7 +517,7 @@ def main(argv=None):
     finally:
         if demo is not None and not demo.close():
             status = 1
-    if options.check and status == 0:
+    if (options.check or options.check_meal_import) and status == 0:
         if stop.requested:
             print("Проверка демостенда прервана", file=sys.stderr)
             return 1
