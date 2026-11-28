@@ -111,11 +111,11 @@ const goalForDay = `
 	CASE
 		WHEN habit.compound_from IS NULL THEN (
 			SELECT times_per_day FROM habit_daily_goals
-			WHERE account_id = habit.account_id AND habit_id = habit.id AND effective_date <= $3
+			WHERE account_id = habit.account_id AND habit_id = habit.id AND effective_date <= calendar.day
 			ORDER BY effective_date DESC
 			LIMIT 1
 		)
-		WHEN habit.compound_from <= $3 THEN (
+		WHEN habit.compound_from <= calendar.day THEN (
 			SELECT count(*) FROM habit_parts
 			WHERE account_id = habit.account_id AND habit_id = habit.id
 		)
@@ -131,6 +131,7 @@ func (s *Store) GoalAsOf(ctx context.Context, account, habitID, day string) (*in
 	err = s.db.QueryRow(ctx, `
 		SELECT `+goalForDay+`
 		FROM habits AS habit
+		CROSS JOIN (VALUES ($3::date)) AS calendar(day)
 		WHERE habit.account_id = $1 AND habit.id = $2`, account, id, asOf).Scan(&goal)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
