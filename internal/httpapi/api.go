@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"lately/internal/accounts"
+	"lately/internal/habits"
 	"lately/internal/nutrition"
 )
 
@@ -24,6 +25,7 @@ type sessions interface {
 
 type api struct {
 	store           *nutrition.Store
+	habitStore      *habits.Store
 	sessions        sessions
 	nutrientSources []nutrition.ExternalNutrientSource
 }
@@ -41,7 +43,11 @@ func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
 }
 
 func NewHandlerWithNutrientSource(store *nutrition.Store, sessions sessions, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
-	api := api{store: store, sessions: sessions, nutrientSources: nutrientSources}
+	return NewHandlerWithHabits(store, sessions, nil, nutrientSources...)
+}
+
+func NewHandlerWithHabits(store *nutrition.Store, sessions sessions, habitStore *habits.Store, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
+	api := api{store: store, habitStore: habitStore, sessions: sessions, nutrientSources: nutrientSources}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/auth/challenges", api.challenge)
 	mux.HandleFunc("POST /v1/auth/sessions", api.login)
@@ -78,6 +84,9 @@ func NewHandlerWithNutrientSource(store *nutrition.Store, sessions sessions, nut
 	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}", api.withSession(api.getPreparedBatch))
 	mux.HandleFunc("POST "+preparedBatchesPath+"/{id}/portions", api.withSession(api.createPreparedPortion))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
+	if habitStore != nil {
+		mux.HandleFunc("GET /v1/habits/{id}/history", api.withSession(api.getHabitHistory))
+	}
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -130,6 +139,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "operation_id_reused"}
 	case errors.Is(err, nutrition.ErrNotFound):
 		return http.StatusNotFound, apiError{Code: "meal_not_found"}
+	case errors.Is(err, habits.ErrNotFound):
+		return http.StatusNotFound, apiError{Code: "habit_not_found"}
 	case errors.Is(err, nutrition.ErrReceiptNotFound):
 		return http.StatusNotFound, apiError{Code: "receipt_not_found"}
 	case errors.Is(err, nutrition.ErrReceiptItemNotFound):
