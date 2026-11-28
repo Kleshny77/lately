@@ -3,7 +3,7 @@ info:
   title: Lately API
   version: '1.0.0'
   description: |
-    Интерфейс аккаунта, питания, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
+    Интерфейс аккаунта, питания, календаря привычек, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
 servers:
   - url: http://127.0.0.1:8080
     description: Адрес локальной разработки по умолчанию
@@ -1757,6 +1757,73 @@ paths:
           $ref: '#/components/responses/MealNotFound'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/habits/{id}/history:
+    get:
+      operationId: getHabitHistory
+      summary: Получить календарную историю одной привычки
+      description: |
+        Возвращает периоды в порядке календарных дат. Диапазон включительный, от 1 до 366 дней.
+        Каждый из параметров `from`, `to` и `group_by` должен встречаться ровно один раз.
+        Неделя начинается в понедельник. Для неполной недели или месяца учитываются только дни
+        диапазона. Достижение цели определяется отдельно для каждого дня.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: UUID привычки владельца сессии.
+          schema:
+            type: string
+            format: uuid
+        - name: from
+          in: query
+          required: true
+          description: Первый день диапазона.
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - name: to
+          in: query
+          required: true
+          description: Последний день диапазона.
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - name: group_by
+          in: query
+          required: true
+          description: Масштаб календарной истории.
+          schema:
+            $ref: '#/components/schemas/HabitHistoryGrouping'
+      responses:
+        '200':
+          description: История привычки в выбранном масштабе.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HabitHistory'
+        '400':
+          description: |
+            Поле `range` при неверных датах, границах или числе параметров `from` и `to`.
+            Поле `group_by` при неверном или неоднократно указанном масштабе либо его отсутствии.
+            Поле `query` при невозможности разобрать строку запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: range}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: UUID некорректен или привычка недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: habit_not_found}
+              example: {code: habit_not_found}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/nutrition/days/{date}:
     parameters:
       - name: date
@@ -1993,6 +2060,51 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    HabitHistoryGrouping:
+      type: string
+      enum: [day, week, month]
+    HabitHistory:
+      type: object
+      required: [group_by, periods]
+      additionalProperties: false
+      properties:
+        group_by:
+          $ref: '#/components/schemas/HabitHistoryGrouping'
+        periods:
+          type: array
+          minItems: 1
+          maxItems: 366
+          items:
+            $ref: '#/components/schemas/HabitHistoryPeriod'
+    HabitHistoryPeriod:
+      type: object
+      required: [period_start, first_day, last_day, completed_count, goal_total, days_with_goal, days_meeting_goal]
+      additionalProperties: false
+      properties:
+        period_start:
+          description: Дата дня, понедельник недели или первое число месяца. Может предшествовать первому учтённому дню.
+          $ref: '#/components/schemas/CalendarDate'
+        first_day:
+          $ref: '#/components/schemas/CalendarDate'
+        last_day:
+          $ref: '#/components/schemas/CalendarDate'
+        completed_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Все отметки учтённых дней, включая отметки без цели и сверх цели.
+        goal_total:
+          type: [string, 'null']
+          pattern: '^(0|[1-9][0-9]*)$'
+          description: Точная десятичная сумма целей учтённых дней. Null, если в периоде нет ни одного дня с целью.
+        days_with_goal:
+          type: integer
+          minimum: 0
+          maximum: 31
+        days_meeting_goal:
+          type: integer
+          minimum: 0
+          maximum: 31
     MealNotFoundError:
       type: object
       required: [code]
@@ -3209,6 +3321,8 @@ components:
             - Idempotency-Key
             - body
             - query
+            - range
+            - group_by
             - name
             - date
             - grams

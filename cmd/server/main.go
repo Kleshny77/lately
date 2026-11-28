@@ -118,7 +118,8 @@ func run() error {
 	if err := store.Migrate(ctx); err != nil {
 		return errors.New("could not connect to or migrate the development database")
 	}
-	if err := habits.NewStore(pool).Migrate(ctx); err != nil {
+	habitStore := habits.NewStore(pool)
+	if err := habitStore.Migrate(ctx); err != nil {
 		return errors.New("could not migrate the habits database")
 	}
 	if devAccount != "" {
@@ -128,7 +129,7 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	sessions := accounts.NewService(pool, verifier, devAccount)
-	mux.Handle("/", httpapi.NewHandlerWithNutrientSource(store, sessions, externalNutrients...))
+	mux.Handle("/", httpapi.NewHandlerWithHabits(store, sessions, habitStore, externalNutrients...))
 	if telegramVerifier != nil {
 		mux.Handle(httpapi.TelegramLinkPath, httpapi.NewTelegramLinkHandler(sessions, telegramVerifier))
 	}
