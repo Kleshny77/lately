@@ -27,10 +27,7 @@ def verify_delete_event(page, source_id, cursor):
         raise AuditError("Журнал должен содержать единственное подтверждённое удаление исходной записи.")
 
 
-def plan(packet):
-    if not isinstance(packet, dict):
-        raise AuditError("Нужен JSON-объект со снимками, контрольной точкой и подтверждением удаления.")
-    source_id, record_id, revision = read_checkpoint(packet.get("checkpoint"))
+def verify_deletion_source(packet, source_id):
     before_cursor, before = snapshot(packet.get("before"))
     after_cursor, after = snapshot(packet.get("after"))
     if after_cursor != before_cursor + 1:
@@ -49,10 +46,18 @@ def plan(packet):
     accepted_revision = packet.get("delete_revision")
     if type(accepted_revision) is not int or accepted_revision != previous["revision"]:
         raise AuditError("Ревизия команды удаления расходится с исходным снимком.")
+    return previous, protein_mg, event_cursor, len(after)
+
+
+def plan(packet):
+    if not isinstance(packet, dict):
+        raise AuditError("Нужен JSON-объект со снимками, контрольной точкой и подтверждением удаления.")
+    source_id, record_id, revision = read_checkpoint(packet.get("checkpoint"))
+    previous, protein_mg, event_cursor, unchanged = verify_deletion_source(packet, source_id)
     verify_destination(packet.get("destination"), record_id, revision, previous, protein_mg)
 
     return {
-        "schema_version": 1, "cursor_advance": 1, "unchanged_meals": len(after), "deleted_meals": 1,
+        "schema_version": 1, "cursor_advance": 1, "unchanged_meals": unchanged, "deleted_meals": 1,
         "grams": previous["grams"], "protein_mg": protein_mg,
     }, {
         "body": {"record_id": record_id, "revision": revision, "active": False, "reason": REASON},
