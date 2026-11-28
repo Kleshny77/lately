@@ -13,3 +13,14 @@ CREATE TABLE IF NOT EXISTS habit_daily_goals (
     PRIMARY KEY (account_id, habit_id, effective_date),
     FOREIGN KEY (account_id, habit_id) REFERENCES habits(account_id, id)
 );
+
+CREATE TABLE IF NOT EXISTS habit_completions (
+    account_id text NOT NULL,
+    habit_id uuid NOT NULL,
+    completion_id uuid NOT NULL,
+    completed_on date NOT NULL CHECK (completed_on BETWEEN DATE '0001-01-01' AND DATE '9999-12-31'),
+    PRIMARY KEY (account_id, habit_id, completion_id),
+    FOREIGN KEY (account_id, habit_id) REFERENCES habits(account_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS habit_completions_by_day ON habit_completions (account_id, habit_id, completed_on);
