@@ -10,43 +10,8 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 from audit_prime_meals import AuditError, read_export_file
+from meal_return_journal import journal_events
 from plan_meal_return import plan_creation, same_json, snapshot, validate_meal_id
-
-
-MAX_PAGE_SIZE = 200  # GET /v1/sync/changes maximum limit.
-
-
-def ordered_creation_ids(pages, before_cursor, after_cursor, new_rows):
-    if not isinstance(pages, list) or not pages:
-        raise AuditError("Нужны все сохранённые страницы журнала.")
-    cursor = before_cursor
-    remaining = set(new_rows)
-    for index, page in enumerate(pages):
-        if not isinstance(page, dict) or page.keys() != {"cursor", "has_more", "changes"}:
-            raise AuditError("Нужна полная страница журнала с курсором и признаком продолжения.")
-        changes = page["changes"]
-        if not isinstance(changes, list) or not 1 <= len(changes) <= MAX_PAGE_SIZE:
-            raise AuditError("Каждая страница журнала должна содержать от 1 до 200 событий.")
-        if page["has_more"] is not (index < len(pages) - 1):
-            raise AuditError("Признак продолжения журнала расходится с порядком страниц.")
-        for event in changes:
-            cursor += 1
-            if (not isinstance(event, dict) or event.keys() != {"cursor", "kind", "meal_id", "meal"}
-                    or event["kind"] != "upsert"):
-                raise AuditError("В пакете допустимы только события создания новых записей питания.")
-            if event["cursor"] != str(cursor):
-                raise AuditError("События журнала должны идти по непрерывным каноническим курсорам.")
-            identifier = event["meal_id"]
-            if not isinstance(identifier, str) or identifier not in remaining:
-                raise AuditError("Событие должно соответствовать новой записи и встречаться один раз.")
-            if not same_json(event["meal"], new_rows[identifier]):
-                raise AuditError("Запись в событии расходится с конечным снимком.")
-            remaining.remove(identifier)
-            yield identifier
-        if page["cursor"] != str(cursor):
-            raise AuditError("Курсор страницы должен совпадать с курсором её последнего события.")
-    if remaining or cursor != after_cursor:
-        raise AuditError("Журнал должен включать все новые записи вплоть до курсора конечного снимка.")
 
 
 def plan(packet):
@@ -67,7 +32,16 @@ def plan(packet):
     grams = 0
     known_protein_meals = 0
     known_protein_mg = 0
-    for identifier in ordered_creation_ids(packet.get("change_pages"), before_cursor, after_cursor, new_rows):
+    remaining = set(new_rows)
+    for event in journal_events(packet.get("change_pages"), before_cursor, after_cursor):
+        if event["kind"] != "upsert":
+            raise AuditError("В пакете допустимы только события создания новых записей питания.")
+        identifier = event["meal_id"]
+        if identifier not in remaining:
+            raise AuditError("Событие должно соответствовать новой записи и встречаться один раз.")
+        if not same_json(event["meal"], new_rows[identifier]):
+            raise AuditError("Запись в событии расходится с конечным снимком.")
+        remaining.remove(identifier)
         validate_meal_id(identifier)
         evidence = creations[identifier]
         if not isinstance(evidence, dict) or evidence.keys() != {"create_request", "stock_state"}:

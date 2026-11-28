@@ -9,8 +9,9 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from audit_prime_meals import AuditError
+from meal_return_journal import MAX_PAGE_SIZE
 from plan_meal_return import plan as plan_single
-from plan_meal_return_batch import MAX_PAGE_SIZE, plan
+from plan_meal_return_batch import plan
 
 
 NAME = "Вымышленный йогурт"
