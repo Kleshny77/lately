@@ -12,10 +12,12 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from audit_prime_meals import AuditError
 from rehearse_attachment_import import (
-    CREATE_STORAGE, READ_ORIGINAL, attachment_for_rehearsal, open_storage, rehearse, save_original,
+    CREATE_STORAGE, READ_ORIGINAL, attachment_for_rehearsal, backup_database,
+    open_storage, rehearse, restore_and_verify, save_original,
 )
 
 
@@ -42,6 +44,19 @@ def fixture():
     }
 
 
+def make_archive(directory, attachment):
+    database = directory / "attachments.sqlite3"
+    archive = directory / "backup.sqlite3"
+    with closing(open_storage(database)) as connection:
+        connection.executescript(CREATE_STORAGE)
+        with connection:
+            connection.execute("INSERT INTO meal_targets VALUES (?)", (attachment.meal_source_id,))
+        stored_id = save_original(connection, attachment)
+        backup_database(connection, archive)
+    database.unlink()
+    return archive, stored_id
+
+
 class AttachmentRehearsalTests(unittest.TestCase):
     def test_round_trip_reopen_and_repeat(self):
         source = fixture()
@@ -51,6 +66,40 @@ class AttachmentRehearsalTests(unittest.TestCase):
         })
         verified = attachment_for_rehearsal(source)
         self.assertEqual((verified.data, verified.name, verified.mime_type), (DATA, "Снимок 🙂.png", "image/png"))
+
+    def test_restores_original_id_and_bytes_from_independent_backup(self):
+        attachment = attachment_for_rehearsal(fixture())
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            archive, stored_id = make_archive(work, attachment)
+            archived_bytes = archive.read_bytes()
+            restored = work / "restored.sqlite3"
+            self.assertGreaterEqual(restore_and_verify(archive, restored, attachment, stored_id), 0)
+            self.assertEqual(archive.read_bytes(), archived_bytes)
+            with closing(open_storage(restored)) as connection:
+                self.assertEqual(connection.execute(READ_ORIGINAL, (attachment.source_id,)).fetchone(),
+                                 (stored_id, *attachment.values()))
+                self.assertEqual(connection.execute("SELECT source_id FROM meal_targets").fetchall(),
+                                 [(attachment.meal_source_id,)])
+
+    def test_rejects_archive_with_changed_bytes_or_missing_link_before_replay(self):
+        attachment = attachment_for_rehearsal(fixture())
+        for sql, values, message in (
+            ("UPDATE stored_files SET content = ?", (b"\x01" + DATA[1:],), "расходятся с источником"),
+            ("DELETE FROM meal_targets", (), "одна связь"),
+            ("UPDATE stored_files SET id = id + 1", (), "расходятся с источником"),
+        ):
+            with self.subTest(sql=sql), TemporaryDirectory() as directory:
+                work = Path(directory)
+                archive, stored_id = make_archive(work, attachment)
+                with closing(sqlite3.connect(archive)) as connection, connection:
+                    connection.execute("PRAGMA foreign_keys = OFF")
+                    connection.execute(sql, values)
+                damaged_bytes = archive.read_bytes()
+                with patch("rehearse_attachment_import.save_original") as replay, self.assertRaisesRegex(AuditError, message):
+                    restore_and_verify(archive, work / "restored.sqlite3", attachment, stored_id)
+                replay.assert_not_called()
+                self.assertEqual(archive.read_bytes(), damaged_bytes)
 
     def test_rejects_partial_metadata_only_missing_multiple_or_corrupt_originals(self):
         for case in ("partial", "metadata-only", "missing", "multiple", "corrupt", "digest"):
@@ -137,17 +186,26 @@ class AttachmentRehearsalTests(unittest.TestCase):
             path.write_text(original, encoding="utf-8")
             command = [sys.executable, script, path]
             env = {**os.environ, "TMPDIR": str(work)}
-            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout), rehearse(document))
-            for sensitive in (PRIVATE, DIGEST, document["attachments"][0]["base64"]):
-                self.assertNotIn(sensitive, result.stdout + result.stderr)
-            self.assertEqual(path.read_text(encoding="utf-8"), original)
-            self.assertEqual(list(work.iterdir()), [path])
+            for flags in ([], ["--verify-backup-restore"]):
+                with self.subTest(flags=flags):
+                    result = subprocess.run(command + flags, env=env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(result.stdout)
+                    if flags:
+                        self.assertIs(report.pop("verified_after_restore"), True)
+                        elapsed = report.pop("restore_and_verify_ms")
+                        self.assertIn(type(elapsed), (int, float))
+                        self.assertGreaterEqual(elapsed, 0)
+                    self.assertEqual(report, rehearse(document))
+                    for sensitive in (PRIVATE, DIGEST, document["attachments"][0]["base64"], str(path)):
+                        self.assertNotIn(sensitive, result.stdout + result.stderr)
+                    self.assertEqual(path.read_text(encoding="utf-8"), original)
+                    self.assertEqual(list(work.iterdir()), [path])
 
             document["tables"]["records"][0]["active"] = 0
             path.write_text(json.dumps(document), encoding="utf-8")
-            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+            result = subprocess.run(command + ["--verify-backup-restore"],
+                                    env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (1, ""))
             self.assertTrue(result.stderr)
             self.assertNotIn(PRIVATE, result.stderr)

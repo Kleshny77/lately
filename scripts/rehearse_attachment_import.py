@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -134,8 +135,45 @@ def confirm_saved(connection, attachment, stored_id):
         raise AuditError("После открытия хранилища размер или SHA-256 не совпадает.")
 
 
-def rehearse(export):
+def confirm_single_link(connection):
+    stored_files = connection.execute("SELECT count(*) FROM stored_files").fetchone()[0]
+    stored_links = connection.execute("""
+        SELECT count(*) FROM stored_files
+        JOIN meal_targets ON meal_targets.source_id = stored_files.meal_source_id
+        """).fetchone()[0]
+    if (stored_files, stored_links) != (1, 1):
+        raise AuditError("В хранилище ожидаются один файл и одна связь с записью питания.")
+    return stored_files, stored_links
+
+
+def verify_replay(connection, attachment, stored_id):
+    # Check the restored copy as read before replay can change it.
+    confirm_saved(connection, attachment, stored_id)
+    confirm_single_link(connection)
+    if save_original(connection, attachment) != stored_id:
+        raise AuditError("Повторное сохранение изменило идентификатор файла.")
+    confirm_saved(connection, attachment, stored_id)
+    return confirm_single_link(connection)
+
+
+def backup_database(source, destination):
+    destination.touch(mode=0o600, exist_ok=False)
+    with closing(open_storage(destination)) as copy:
+        source.backup(copy)
+
+
+def restore_and_verify(archive, restored, attachment, stored_id):
+    started = perf_counter()
+    with closing(sqlite3.connect(archive.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+        backup_database(source, restored)
+    with closing(open_storage(restored)) as connection:
+        verify_replay(connection, attachment, stored_id)
+    return round((perf_counter() - started) * 1000, 3)
+
+
+def rehearse(export, *, verify_backup_restore=False):
     attachment = attachment_for_rehearsal(export)
+    restore_ms = None
     with TemporaryDirectory(prefix="attachment-rehearsal-") as work:
         database = Path(work) / "attachments.sqlite3"
         database.touch(mode=0o600, exist_ok=False)
@@ -146,30 +184,29 @@ def rehearse(export):
             stored_id = save_original(connection, attachment)
 
         with closing(open_storage(database)) as connection:
-            confirm_saved(connection, attachment, stored_id)
-            if save_original(connection, attachment) != stored_id:
-                raise AuditError("Повторное сохранение изменило идентификатор файла.")
-            confirm_saved(connection, attachment, stored_id)
-            stored_files = connection.execute("SELECT count(*) FROM stored_files").fetchone()[0]
-            stored_links = connection.execute("""
-                SELECT count(*) FROM stored_files
-                JOIN meal_targets ON meal_targets.source_id = stored_files.meal_source_id
-                """).fetchone()[0]
-            if (stored_files, stored_links) != (1, 1):
-                raise AuditError("После повтора ожидаются один файл и одна связь с записью питания.")
+            stored_files, stored_links = verify_replay(connection, attachment, stored_id)
+            if verify_backup_restore:
+                archive = Path(work) / "backup.sqlite3"
+                backup_database(connection, archive)
+        if verify_backup_restore:
+            restore_ms = restore_and_verify(archive, Path(work) / "restored.sqlite3", attachment, stored_id)
 
-    return {
+    report = {
         "schema_version": 1, "scope": "all", "stored_files": stored_files, "stored_links": stored_links,
         "verified_bytes": attachment.size, "idempotent_replay": True, "verified_after_reopen": True,
     }
+    if restore_ms is not None:
+        report.update(verified_after_restore=True, restore_and_verify_ms=restore_ms)
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description="Проверить сохранение одного вложения во временной базе")
     parser.add_argument("path", type=Path, help="полный переносимый JSON-экспорт с оригиналом")
+    parser.add_argument("--verify-backup-restore", action="store_true", help="восстановить и проверить резервную копию")
     options = parser.parse_args()
     try:
-        report = rehearse(read_export_file(options.path))
+        report = rehearse(read_export_file(options.path), verify_backup_restore=options.verify_backup_restore)
     except AuditError as error:
         print(error, file=sys.stderr)
         return 1
