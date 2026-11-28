@@ -97,6 +97,11 @@ def protein_from_density(grams, density):
     return (grams * density + 50) // 100
 
 
+def validate_meal_id(identifier):
+    if not isinstance(identifier, str) or MEAL_UUID.fullmatch(identifier) is None:
+        raise AuditError("Нужен канонический UUID созданной записи.")
+
+
 def match_create_command(command, current, identifier):
     if (not isinstance(command, dict) or not CREATE_FIELDS <= command.keys()
             or command.keys() - CREATE_FIELDS - {"protein_mg_per_100g"}):
@@ -122,12 +127,24 @@ def match_create_command(command, current, identifier):
     return name, day, grams, protein_mg
 
 
+def plan_creation(identifier, current, command, stock_state):
+    if stock_state != {"status": "not_requested"}:
+        raise AuditError("Для простой записи нужно подтверждение отсутствия складского списания.")
+    name, day, grams, protein_mg = match_create_command(command, current, identifier)
+    fields = {"food": name, "portion": f"{grams} г"}
+    if protein_mg is not None:
+        fields["protein_g"] = protein_mg / 1000
+    return grams, protein_mg, {
+        "body": {"date": day, "fields": fields},
+        "idempotency_key": str(uuid5(RETURN_NAMESPACE, identifier)),
+    }
+
+
 def plan(packet):
     if not isinstance(packet, dict):
         raise AuditError("Нужен JSON-объект со снимками, командой и состоянием списания.")
     identifier = packet.get("created_meal_id")
-    if not isinstance(identifier, str) or MEAL_UUID.fullmatch(identifier) is None:
-        raise AuditError("Нужен канонический UUID созданной записи.")
+    validate_meal_id(identifier)
     before_cursor, before = snapshot(packet.get("before"))
     after_cursor, after = snapshot(packet.get("after"))
     if after_cursor != before_cursor + 1:
@@ -136,20 +153,13 @@ def plan(packet):
         raise AuditError("В снимках должна быть ровно одна заявленная новая запись.")
     if any(not same_json(row, after[key]) for key, row in before.items()):
         raise AuditError("Между снимками изменилась ранее сохранённая запись.")
-    if packet.get("stock_state") != {"status": "not_requested"}:
-        raise AuditError("Для простой записи нужно подтверждение отсутствия складского списания.")
-
-    name, day, grams, protein_mg = match_create_command(packet.get("create_request"), after[identifier], identifier)
-    fields = {"food": name, "portion": f"{grams} г"}
-    if protein_mg is not None:
-        fields["protein_g"] = protein_mg / 1000
+    grams, protein_mg, command = plan_creation(
+        identifier, after[identifier], packet.get("create_request"), packet.get("stock_state"),
+    )
     return {
         "schema_version": 1, "cursor_advance": 1, "unchanged_meals": len(before), "new_meals": 1,
         "grams": grams, "protein_mg": protein_mg,
-    }, {
-        "body": {"date": day, "fields": fields},
-        "idempotency_key": str(uuid5(RETURN_NAMESPACE, identifier)),
-    }
+    }, command
 
 
 def main():
