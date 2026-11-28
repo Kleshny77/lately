@@ -29,6 +29,7 @@ LOG_TAIL_BYTES = 16384
 API_ADDRESS_LOG = re.compile(r"^.*API listening on 127\.0\.0\.1:([1-9][0-9]{0,4})$", re.MULTILINE)
 POSTGRES_READY_LOG = re.compile(r"^.*database system is ready to accept connections$", re.MULTILINE)
 WEB_READY_LOG = re.compile(r"^Lately web ready$", re.MULTILINE)
+MEAL_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 # Keep the repository's proxy rules, but don't load a developer's .env files.
 START_WEB = """
@@ -119,7 +120,7 @@ class Demo:
             sleep(0.1)
         raise DemoError(f"{label} не запустился\n{log_tail(log)}")
 
-    def run(self, web_node):
+    def run(self, web_node, check=False):
         postgres_env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
         build_env = {name: os.environ[name] for name in ("PATH", "HOME", "GOCACHE", "GOMODCACHE")
                      if name in os.environ}
@@ -160,7 +161,9 @@ class Demo:
         port = int(match[1])
         if port > 65535:
             raise DemoError("API Lately сообщил неверный порт")
-        self.seed(port, credential)
+        today, yesterday = self.seed(port, credential)
+        if check:
+            return verify_demo(self.request_for(port), credential, today, yesterday)
         addresses = [f"API: http://{LOCAL_HOST}:{port}", f"Ключ для входа: {token_file}"]
         web_log = self.directory / "web.log"
         if web_node is not None:
@@ -188,31 +191,34 @@ class Demo:
         )
         self.wait_for_log(self.web, log, WEB_READY_LOG, "Веб Lately", 20)
 
-    def seed(self, port, credential):
-        def request(method, path, expected_status, payload=None, token=None, operation=None):
+    def request_for(self, port):
+        def request(method, path, expected_status, payload=None, token=None, operation=None, *, response_type=dict):
             self.check_stop()
-            return demo_request(port, method, path, expected_status, payload, token, operation)
+            return demo_request(port, method, path, expected_status, payload, token, operation, response_type=response_type)
 
-        session = request("POST", "/v1/auth/sessions", 201, {"credential": credential})
-        token = session.get("access_token")
-        if not isinstance(token, str) or not token:
-            raise DemoError("API Lately не вернул токен демо-сессии")
-        today = date.today()
-        yesterday = today - timedelta(days=1)
+        return request
+
+    def seed(self, port, credential):
+        request = self.request_for(port)
+        token = sign_in(request, credential)
+        seed_date = date.today()
+        today = seed_date.isoformat()
+        yesterday = (seed_date - timedelta(days=1)).isoformat()
         yogurt = request("POST", "/v1/meals", 201, {
-            "name": "Демо: йогурт", "date": today.isoformat(), "grams": 150, "protein_mg_per_100g": 12000,
+            "name": "Демо: йогурт", "date": today, "grams": 150, "protein_mg_per_100g": 12000,
         }, token, "demo-yogurt")
         meal_id = yogurt.get("id")
-        if not isinstance(meal_id, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", meal_id):
+        if not isinstance(meal_id, str) or MEAL_ID.fullmatch(meal_id) is None:
             raise DemoError("API Lately не вернул ID демо-записи")
         request("PATCH", f"/v1/meals/{meal_id}/portion", 200, {"grams": 125, "revision": 1},
                 token, "demo-yogurt-portion")
-        request("POST", "/v1/meals", 201, {"name": "Демо: яблоко", "date": yesterday.isoformat(), "grams": 180},
+        request("POST", "/v1/meals", 201, {"name": "Демо: яблоко", "date": yesterday, "grams": 180},
                 token, "demo-apple")
         request("POST", "/v1/meals", 201, {
-            "name": "Демо: творог", "date": yesterday.isoformat(), "grams": 100, "protein_mg_per_100g": 17000,
+            "name": "Демо: творог", "date": yesterday, "grams": 100, "protein_mg_per_100g": 17000,
         }, token, "demo-cottage-cheese")
         request("DELETE", "/v1/auth/session", 204, token=token)
+        return today, yesterday
 
     def close(self):
         failure = False
@@ -290,7 +296,7 @@ def find_web_node():
     return Path(node).resolve()
 
 
-def demo_request(port, method, path, expected_status, payload, token, operation):
+def demo_request(port, method, path, expected_status, payload, token, operation, *, response_type=dict):
     headers = {}
     body = None
     if payload is not None:
@@ -312,19 +318,90 @@ def demo_request(port, method, path, expected_status, payload, token, operation)
             if len(raw) > 16384:
                 raise DemoError(f"{method} {path}: слишком большой ответ API")
             result = json.loads(raw)
-            if not isinstance(result, dict):
+            if not isinstance(result, response_type):
                 raise DemoError(f"{method} {path}: неожиданный формат ответа API")
             return result
-    except (HTTPException, OSError, UnicodeError, json.JSONDecodeError) as error:
+    except (HTTPException, OSError, ValueError) as error:
         raise DemoError(f"{method} {path}: не удалось получить ответ API") from error
     finally:
         connection.close()
 
 
-def main():
+def sign_in(request, credential, *, expected_account=None):
+    session = request("POST", "/v1/auth/sessions", 201, {"credential": credential})
+    if expected_account is not None:
+        require_fields(session, {"account_id": expected_account}, "API вернул другой аккаунт демостенда")
+    token = session.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise DemoError("API Lately не вернул токен демо-сессии")
+    return token
+
+
+def require_fields(value, expected, message):
+    if not isinstance(value, dict) or any(
+        key not in value or type(value[key]) is not type(wanted) or value[key] != wanted
+        for key, wanted in expected.items()
+    ):
+        raise DemoError(message)
+
+
+def verify_demo(request, credential, today, yesterday):
+    token = sign_in(request, credential, expected_account="local-development")
+    snapshot_path = "/v1/sync/snapshot"
+    snapshot = request("GET", snapshot_path, 200, token=token)
+    require_fields(snapshot, {"cursor": "4"}, "Курсор демо-истории должен учитывать три создания и одну правку")
+    meals = snapshot.get("meals")
+    if not isinstance(meals, list) or len(meals) != 3:
+        raise DemoError("Демо-история должна содержать ровно три записи")
+    by_name = {}
+    ids = set()
+    for meal in meals:
+        if not isinstance(meal, dict) or not isinstance(meal.get("name"), str):
+            raise DemoError("Демо-история содержит некорректную запись")
+        name, identifier = meal["name"], meal.get("id")
+        if not isinstance(identifier, str) or MEAL_ID.fullmatch(identifier) is None or identifier in ids or name in by_name:
+            raise DemoError("Демо-история содержит повторяющуюся запись или некорректный ID")
+        by_name[name] = meal
+        ids.add(identifier)
+
+    for name, day, grams, revision, density, protein in (
+        ("Демо: йогурт", today, 125, 2, 12000, 15000),
+        ("Демо: яблоко", yesterday, 180, 1, None, None),
+        ("Демо: творог", yesterday, 100, 1, 17000, 17000),
+    ):
+        require_fields(by_name.get(name), {
+            "date": day, "grams": grams, "revision": revision, "protein_mg_per_100g": density, "protein_mg": protein,
+        }, f"Демо-история расходится с ожидаемыми полями записи «{name}»")
+
+    yogurt_id = by_name["Демо: йогурт"]["id"]
+    history = request("GET", f"/v1/meals/{yogurt_id}/revisions", 200, token=token, response_type=list)
+    if not isinstance(history, list) or len(history) != 2:
+        raise DemoError("История йогурта должна содержать ровно две ревизии")
+    for entry, (revision, grams, protein) in zip(history, ((1, 150, 18000), (2, 125, 15000))):
+        require_fields(entry, {
+            "id": yogurt_id, "name": "Демо: йогурт", "date": today, "revision": revision, "grams": grams,
+            "protein_mg_per_100g": 12000, "protein_mg": protein,
+        }, "История йогурта расходится с ожидаемыми ревизиями")
+
+    for day, count, total in ((today, 1, 15000), (yesterday, 2, 17000)):
+        summary = request("GET", f"/v1/nutrition/days/{day}", 200, token=token)
+        require_fields(summary, {
+            "date": day, "meal_count": count, "meals_with_protein": 1, "known_protein_mg": total,
+        }, "Дневная сводка демостенда расходится с ожидаемыми значениями")
+        require_fields(summary.get("total_protein_mg"), {
+            "min": total, "max": total,
+        }, "Диапазон белка в дневной сводке расходится с ожидаемым итогом")
+    request("DELETE", "/v1/auth/session", 204, token=token)
+    request("GET", snapshot_path, 401, token=token)
+    return {"status": "ok", "meal_count": len(meals), "history_revision_count": len(history), "day_count": 2}
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Локальный демостенд Lately")
-    parser.add_argument("--web", action="store_true", help="открыть веб на http://127.0.0.1:5174")
-    options = parser.parse_args()
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--web", action="store_true", help="открыть веб на http://127.0.0.1:5174")
+    modes.add_argument("--check", action="store_true", help="проверить чтение демо-данных и остановить стенд")
+    options = parser.parse_args(argv)
     stop = SimpleNamespace(requested=False)
 
     def request_stop(_signum, _frame):
@@ -334,21 +411,27 @@ def main():
         signal.signal(signum, request_stop)
     demo = None
     status = 0
+    report = None
     try:
         web_node = find_web_node() if options.web else None
         for tool in ("go", "initdb", "postgres"):
             if shutil.which(tool) is None:
                 raise DemoError(f"Нужен {tool} в PATH")
         demo = Demo(stop)
-        demo.run(web_node)
+        report = demo.run(web_node, check=options.check)
     except StopRequested:
-        pass
+        stop.requested = True
     except (DemoError, OSError) as error:
         print(error, file=sys.stderr)
         status = 1
     finally:
         if demo is not None and not demo.close():
             status = 1
+    if options.check and status == 0:
+        if stop.requested:
+            print("Проверка демостенда прервана", file=sys.stderr)
+            return 1
+        print(json.dumps(report), flush=True)
     return status
 
 
