@@ -88,11 +88,15 @@ def verify_first_attempt(request, token, first_candidate):
     expect(request("GET", SNAPSHOT, 200, token=token), {"cursor": "0", "meals": []},
            "Для репетиции импорта нужен пустой демостенд.")
     first = create_meal(request, token, first_candidate, EXPECTED_MEALS[0])
-    expect(request("GET", SNAPSHOT, 200, token=token), {"cursor": "1", "meals": [first]},
-           "После частичной отправки должны сохраниться одна запись и одно событие.")
+    verify_partial_snapshot(request, token, first)
     verify_day(request, token, DAY, 1, 1, 15000)
     verify_day(request, token, NEXT_DAY, 0, 0, None)
     return first
+
+
+def verify_partial_snapshot(request, token, first):
+    expect(request("GET", SNAPSHOT, 200, token=token), {"cursor": "1", "meals": [first]},
+           "Частичный снимок должен содержать ту же запись и курсор 1.")
 
 
 def verify_retry(request, token, candidates, first):
