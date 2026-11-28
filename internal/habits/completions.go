@@ -14,11 +14,6 @@ var (
 	ErrCompletionConflict  = errors.New("habit completion ID was already used for another day")
 )
 
-type Progress struct {
-	CompletedCount int64
-	Goal           *int
-}
-
 // RecordCompletion records one repetition. A retry on the original day returns false.
 func (s *Store) RecordCompletion(ctx context.Context, account, habitID, day, completionID string) (bool, error) {
 	id, completedOn, err := habitDay(habitID, day)
@@ -76,31 +71,4 @@ func (s *Store) RecordCompletion(ctx context.Context, account, habitID, day, com
 		return nil
 	})
 	return created && err == nil, err
-}
-
-// DailyProgress reads the count and goal for the same calendar day in one statement.
-func (s *Store) DailyProgress(ctx context.Context, account, habitID, day string) (Progress, error) {
-	id, date, err := habitDay(habitID, day)
-	if err != nil {
-		return Progress{}, err
-	}
-	var progress Progress
-	err = s.db.QueryRow(ctx, `
-		SELECT CASE
-			WHEN habit.compound_from IS NULL THEN (
-				SELECT count(*) FROM habit_completions
-				WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = $3
-			)
-			WHEN habit.compound_from <= $3 THEN (
-				SELECT count(*) FROM habit_part_completions
-				WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = $3
-			)
-			ELSE 0
-		END, `+goalForDay+`
-		FROM habits AS habit
-		WHERE habit.account_id = $1 AND habit.id = $2`, account, id, date).Scan(&progress.CompletedCount, &progress.Goal)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Progress{}, ErrNotFound
-	}
-	return progress, err
 }
