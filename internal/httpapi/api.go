@@ -86,6 +86,7 @@ func NewHandlerWithHabits(store *nutrition.Store, sessions sessions, habitStore 
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
 	if habitStore != nil {
 		mux.HandleFunc("GET /v1/habits/{id}/history", api.withSession(api.getHabitHistory))
+		mux.HandleFunc("PUT /v1/habits/{id}/completions/{completion_id}", api.withSession(api.recordHabitCompletion))
 	}
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))

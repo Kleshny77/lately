@@ -1812,7 +1812,61 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: UUID некорректен или привычка недоступна аккаунту.
+          $ref: '#/components/responses/HabitNotFound'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/habits/{id}/completions/{completion_id}:
+    put:
+      operationId: recordHabitCompletion
+      summary: Записать одно выполнение простой привычки
+      description: |
+        Сохраните отдельный UUID для каждого выполнения. Для повтора используйте тот же
+        UUID привычки, UUID выполнения и дату. Повтор с той же датой даёт тот же ответ
+        и не увеличивает счётчик. Для составных привычек действуют отметки их частей.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: UUID привычки владельца сессии.
+          schema:
+            type: string
+            format: uuid
+        - name: completion_id
+          in: path
+          required: true
+          description: UUID одного выполнения этой привычки.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 1 КиБ.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [date]
+              additionalProperties: false
+              properties:
+                date:
+                  $ref: '#/components/schemas/CalendarDate'
+            example: {date: '2024-02-29'}
+      responses:
+        '204':
+          description: Выполнение записано или уже существует с той же датой.
+        '400':
+          description: Неверный UUID выполнения, дата или тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: completion_id}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/HabitNotFound'
+        '409':
+          description: Этот UUID уже использован для другой даты или привычка отмечается по частям.
           content:
             application/json:
               schema:
@@ -1820,8 +1874,12 @@ paths:
                 required: [code]
                 additionalProperties: false
                 properties:
-                  code: {type: string, const: habit_not_found}
-              example: {code: habit_not_found}
+                  code: {type: string, enum: [completion_id_reused, habit_uses_parts]}
+              examples:
+                differentDate:
+                  value: {code: completion_id_reused}
+                compoundHabit:
+                  value: {code: habit_uses_parts}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/nutrition/days/{date}:
@@ -2022,6 +2080,17 @@ components:
           schema:
             $ref: '#/components/schemas/MealNotFoundError'
           example: {code: meal_not_found}
+    HabitNotFound:
+      description: UUID некорректен или привычка недоступна аккаунту.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: habit_not_found}
+          example: {code: habit_not_found}
     MealStockDebitState:
       description: Запрос не сделан, списание отложено с причиной или завершено.
       content:
@@ -3325,6 +3394,7 @@ components:
             - group_by
             - name
             - date
+            - completion_id
             - grams
             - protein_mg_per_100g
             - composition_version_id
