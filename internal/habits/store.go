@@ -53,13 +53,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 }
 
 func (s *Store) CreateHabit(ctx context.Context, account, name string) (Habit, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxNameRunes ||
-		strings.ContainsRune(name, 0) {
-		return Habit{}, ErrInvalidName
+	name, err := habitName(name)
+	if err != nil {
+		return Habit{}, err
 	}
 	var habit Habit
-	err := s.db.QueryRow(ctx, `
+	err = s.db.QueryRow(ctx, `
 		INSERT INTO habits (account_id, name) VALUES ($1, $2)
 		RETURNING id::text, name`, account, name).Scan(&habit.ID, &habit.Name)
 	return habit, err
@@ -75,13 +74,17 @@ func (s *Store) SetGoal(ctx context.Context, account, habitID, day string, times
 		return ErrInvalidGoal
 	}
 	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		var owned bool
+		var compound bool
 		if err := tx.QueryRow(ctx, `
-			SELECT true FROM habits WHERE account_id = $1 AND id = $2 FOR UPDATE`, account, id).Scan(&owned); err != nil {
+			SELECT compound_from IS NOT NULL FROM habits WHERE account_id = $1 AND id = $2 FOR UPDATE`,
+			account, id).Scan(&compound); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
 			return err
+		}
+		if compound {
+			return ErrCompoundHabit
 		}
 
 		// After a lock wait, this statement sees goal settings committed by the previous writer.
@@ -104,11 +107,19 @@ func (s *Store) SetGoal(ctx context.Context, account, habitID, day string, times
 	})
 }
 
-const latestGoalForDay = `
-	SELECT times_per_day FROM habit_daily_goals
-	WHERE account_id = habit.account_id AND habit_id = habit.id AND effective_date <= $3
-	ORDER BY effective_date DESC
-	LIMIT 1`
+const goalForDay = `
+	CASE
+		WHEN habit.compound_from IS NULL THEN (
+			SELECT times_per_day FROM habit_daily_goals
+			WHERE account_id = habit.account_id AND habit_id = habit.id AND effective_date <= $3
+			ORDER BY effective_date DESC
+			LIMIT 1
+		)
+		WHEN habit.compound_from <= $3 THEN (
+			SELECT count(*) FROM habit_parts
+			WHERE account_id = habit.account_id AND habit_id = habit.id
+		)
+	END`
 
 // GoalAsOf returns nil when an owned habit has no goal on the requested day.
 func (s *Store) GoalAsOf(ctx context.Context, account, habitID, day string) (*int, error) {
@@ -118,7 +129,7 @@ func (s *Store) GoalAsOf(ctx context.Context, account, habitID, day string) (*in
 	}
 	var goal *int
 	err = s.db.QueryRow(ctx, `
-		SELECT (`+latestGoalForDay+`)
+		SELECT `+goalForDay+`
 		FROM habits AS habit
 		WHERE habit.account_id = $1 AND habit.id = $2`, account, id, asOf).Scan(&goal)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -132,9 +143,23 @@ func habitDay(habitID, day string) (pgtype.UUID, pgtype.Date, error) {
 	if err := id.Scan(habitID); err != nil || !id.Valid {
 		return id, pgtype.Date{}, ErrNotFound
 	}
+	date, err := calendarDay(day)
+	return id, date, err
+}
+
+func calendarDay(day string) (pgtype.Date, error) {
 	date, err := time.Parse(time.DateOnly, day)
 	if err != nil || date.Year() < 1 || date.Format(time.DateOnly) != day {
-		return id, pgtype.Date{}, ErrInvalidDay
+		return pgtype.Date{}, ErrInvalidDay
 	}
-	return id, pgtype.Date{Time: date, Valid: true}, nil
+	return pgtype.Date{Time: date, Valid: true}, nil
+}
+
+func habitName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxNameRunes ||
+		strings.ContainsRune(name, 0) {
+		return "", ErrInvalidName
+	}
+	return name, nil
 }

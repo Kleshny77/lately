@@ -37,7 +37,7 @@ func (s *Store) RecordCompletion(ctx context.Context, account, habitID, day, com
 			INSERT INTO habit_completions (account_id, habit_id, completion_id, completed_on)
 			SELECT account_id, id, $3::uuid, $4::date
 			FROM habits
-			WHERE account_id = $1 AND id = $2
+			WHERE account_id = $1 AND id = $2 AND compound_from IS NULL
 			ON CONFLICT (account_id, habit_id, completion_id) DO NOTHING`, account, id, commandID, completedOn)
 		if err != nil {
 			return err
@@ -48,18 +48,29 @@ func (s *Store) RecordCompletion(ctx context.Context, account, habitID, day, com
 		}
 
 		// A separate statement sees the row that won a concurrent insert.
-		var sameDay bool
+		var compound bool
+		var sameDay *bool
 		err = tx.QueryRow(ctx, `
-			SELECT completed_on = $4 FROM habit_completions
-			WHERE account_id = $1 AND habit_id = $2 AND completion_id = $3`,
-			account, id, commandID, completedOn).Scan(&sameDay)
+			SELECT habit.compound_from IS NOT NULL, (
+				SELECT completed_on = $4 FROM habit_completions
+				WHERE account_id = habit.account_id AND habit_id = habit.id AND completion_id = $3
+			)
+			FROM habits AS habit
+			WHERE habit.account_id = $1 AND habit.id = $2`,
+			account, id, commandID, completedOn).Scan(&compound, &sameDay)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
 		}
-		if !sameDay {
+		if compound {
+			return ErrCompoundHabit
+		}
+		if sameDay == nil {
+			return ErrNotFound
+		}
+		if !*sameDay {
 			return ErrCompletionConflict
 		}
 		return nil
@@ -75,10 +86,17 @@ func (s *Store) DailyProgress(ctx context.Context, account, habitID, day string)
 	}
 	var progress Progress
 	err = s.db.QueryRow(ctx, `
-		SELECT (
-			SELECT count(*) FROM habit_completions
-			WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = $3
-		), (`+latestGoalForDay+`)
+		SELECT CASE
+			WHEN habit.compound_from IS NULL THEN (
+				SELECT count(*) FROM habit_completions
+				WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = $3
+			)
+			WHEN habit.compound_from <= $3 THEN (
+				SELECT count(*) FROM habit_part_completions
+				WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = $3
+			)
+			ELSE 0
+		END, `+goalForDay+`
 		FROM habits AS habit
 		WHERE habit.account_id = $1 AND habit.id = $2`, account, id, date).Scan(&progress.CompletedCount, &progress.Goal)
 	if errors.Is(err, pgx.ErrNoRows) {
