@@ -34,6 +34,7 @@ kotlin {
             implementation("io.ktor:ktor-client-core:3.6.1")
             implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.10.0")
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+            implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.8.0")
             implementation("androidx.sqlite:sqlite-bundled:2.6.2")
         }
         androidMain.dependencies {
