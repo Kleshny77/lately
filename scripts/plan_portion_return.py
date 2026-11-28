@@ -115,10 +115,7 @@ def verify_destination(destination, record_id, revision, previous, protein_mg):
         raise AuditError("Белок записи назначения расходится с исходным снимком.")
 
 
-def plan(packet):
-    if not isinstance(packet, dict):
-        raise AuditError("Нужен JSON-объект со снимками, привязкой и командой правки.")
-    source_id, record_id, revision = read_checkpoint(packet.get("checkpoint"))
+def verify_correction_source(packet, source_id):
     before_cursor, before = snapshot(packet.get("before"))
     after_cursor, after = snapshot(packet.get("after"))
     if after_cursor != before_cursor + 1:
@@ -132,11 +129,19 @@ def plan(packet):
 
     previous, corrected = before[source_id], after[source_id]
     before_protein, after_protein = verify_correction(previous, corrected, packet.get("correction_request"))
+    return previous, corrected, before_protein, after_protein, len(before) - 1
+
+
+def plan(packet):
+    if not isinstance(packet, dict):
+        raise AuditError("Нужен JSON-объект со снимками, привязкой и командой правки.")
+    source_id, record_id, revision = read_checkpoint(packet.get("checkpoint"))
+    previous, corrected, before_protein, after_protein, unchanged = verify_correction_source(packet, source_id)
     verify_destination(packet.get("destination"), record_id, revision, previous, before_protein)
     new_grams = corrected["grams"]
     new_revision = corrected["revision"]
     return {
-        "schema_version": 1, "cursor_advance": 1, "unchanged_meals": len(before) - 1, "corrected_meals": 1,
+        "schema_version": 1, "cursor_advance": 1, "unchanged_meals": unchanged, "corrected_meals": 1,
         "before_grams": previous["grams"], "after_grams": new_grams,
         "before_protein_mg": before_protein, "after_protein_mg": after_protein,
     }, {
