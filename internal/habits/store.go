@@ -24,7 +24,7 @@ const (
 var (
 	ErrNotFound        = errors.New("habit not found")
 	ErrInvalidName     = errors.New("habit name is invalid")
-	ErrInvalidDay      = errors.New("habit goal day must be a calendar date in YYYY-MM-DD")
+	ErrInvalidDay      = errors.New("habit day must be a calendar date in YYYY-MM-DD")
 	ErrInvalidGoal     = errors.New("habit goal must be a positive number of repetitions per day")
 	ErrRetroactiveGoal = errors.New("habit goal date precedes the latest setting")
 )
@@ -67,7 +67,7 @@ func (s *Store) CreateHabit(ctx context.Context, account, name string) (Habit, e
 
 // SetGoal records the setting from day onward. A nil goal ends the preceding goal.
 func (s *Store) SetGoal(ctx context.Context, account, habitID, day string, timesPerDay *int) error {
-	id, effectiveDate, err := goalPosition(habitID, day)
+	id, effectiveDate, err := habitDay(habitID, day)
 	if err != nil {
 		return err
 	}
@@ -104,22 +104,22 @@ func (s *Store) SetGoal(ctx context.Context, account, habitID, day string, times
 	})
 }
 
+const latestGoalForDay = `
+	SELECT times_per_day FROM habit_daily_goals
+	WHERE account_id = habit.account_id AND habit_id = habit.id AND effective_date <= $3
+	ORDER BY effective_date DESC
+	LIMIT 1`
+
 // GoalAsOf returns nil when an owned habit has no goal on the requested day.
 func (s *Store) GoalAsOf(ctx context.Context, account, habitID, day string) (*int, error) {
-	id, asOf, err := goalPosition(habitID, day)
+	id, asOf, err := habitDay(habitID, day)
 	if err != nil {
 		return nil, err
 	}
 	var goal *int
 	err = s.db.QueryRow(ctx, `
-		SELECT goal.times_per_day
+		SELECT (`+latestGoalForDay+`)
 		FROM habits AS habit
-		LEFT JOIN LATERAL (
-			SELECT times_per_day FROM habit_daily_goals
-			WHERE account_id = habit.account_id AND habit_id = habit.id AND effective_date <= $3
-			ORDER BY effective_date DESC
-			LIMIT 1
-		) AS goal ON true
 		WHERE habit.account_id = $1 AND habit.id = $2`, account, id, asOf).Scan(&goal)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -127,7 +127,7 @@ func (s *Store) GoalAsOf(ctx context.Context, account, habitID, day string) (*in
 	return goal, err
 }
 
-func goalPosition(habitID, day string) (pgtype.UUID, pgtype.Date, error) {
+func habitDay(habitID, day string) (pgtype.UUID, pgtype.Date, error) {
 	var id pgtype.UUID
 	if err := id.Scan(habitID); err != nil || !id.Valid {
 		return id, pgtype.Date{}, ErrNotFound
