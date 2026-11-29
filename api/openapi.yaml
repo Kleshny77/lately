@@ -1882,6 +1882,62 @@ paths:
                   value: {code: habit_uses_parts}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/habits/{id}/parts:
+    get:
+      operationId: getHabitDayParts
+      summary: Получить состояния частей составной привычки за день
+      description: |
+        Возвращает части в порядке, заданном при создании привычки. До даты начала
+        все части имеют состояние `completed: false`, итог равен нулю и цель равна `null`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: UUID составной привычки владельца сессии.
+          schema:
+            type: string
+            format: uuid
+        - name: date
+          in: query
+          required: true
+          description: Календарная дата. Параметр должен встречаться ровно один раз.
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+      responses:
+        '200':
+          description: Части и общий прогресс за указанную дату.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HabitDayParts'
+        '400':
+          description: Неверная, отсутствующая или повторённая дата либо некорректная строка запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              examples:
+                date:
+                  value: {code: invalid_request, field: date}
+                query:
+                  value: {code: invalid_request, field: query}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/HabitNotFound'
+        '409':
+          description: Простая привычка владельца не содержит частей.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: habit_has_no_parts}
+              example: {code: habit_has_no_parts}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/habits/{id}/parts/{part_id}/completions/{date}:
     put:
       operationId: recordHabitPartCompletion
@@ -2193,6 +2249,31 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    HabitDayParts:
+      type: object
+      required: [date, completed_count, goal, parts]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        completed_count:
+          type: integer
+          format: int64
+          minimum: 0
+        goal:
+          type: [integer, 'null']
+          minimum: 0
+          description: Количество частей. Null до даты начала привычки.
+        parts:
+          type: array
+          items:
+            type: object
+            required: [id, name, completed]
+            additionalProperties: false
+            properties:
+              id: {type: string, format: uuid}
+              name: {type: string}
+              completed: {type: boolean}
     HabitHistoryGrouping:
       type: string
       enum: [day, week, month]
