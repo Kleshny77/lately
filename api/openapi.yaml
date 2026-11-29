@@ -170,8 +170,13 @@ paths:
   /alice/webhook:
     post:
       operationId: verifyAliceLink
-      summary: Проверить связь с аккаунтом для навыка Алисы
-      description: Принимает запрос протокола Яндекс Диалогов для одного настроенного навыка.
+      summary: Проверить связь с аккаунтом или отметить привычку через Алису
+      description: |
+        Принимает запрос протокола Яндекс Диалогов для одного настроенного навыка.
+        Команда SimpleUtterance «отметь <название>» отмечает существующую простую привычку
+        при действующем согласии и scopes alice:invoke и alice:habits:write.
+        Для записи требуется часовой пояс IANA в meta.timezone.
+        Повтор подтверждает исходную отметку, пока действует согласие.
       security:
         - aliceAccessToken: []
         - {}
@@ -184,7 +189,7 @@ paths:
               $ref: '#/components/schemas/AliceWebhookRequest'
       responses:
         '200':
-          description: Подтверждение связи, нейтральный ответ или карточка авторизации.
+          description: Подтверждение связи или отметки, нейтральный ответ или карточка авторизации.
           content:
             application/json:
               schema:
@@ -2412,7 +2417,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: OAuth access token для отдельного клиента Алисы и точного audience webhook со scope `alice:invoke`.
+      description: OAuth access token для отдельного клиента Алисы и точного audience webhook со scope `alice:invoke`. Для отметки привычки требуется также `alice:habits:write`.
   parameters:
     MealId:
       name: id
@@ -2635,10 +2640,16 @@ components:
         meta:
           type: object
           properties:
+            timezone: {type: string, description: Часовой пояс IANA для записи отметки.}
             interfaces:
               type: object
               properties:
                 account_linking: {type: object}
+        request:
+          type: object
+          properties:
+            type: {type: string}
+            command: {type: string}
     AliceWebhookResponse:
       oneOf:
         - type: object

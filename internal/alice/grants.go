@@ -59,15 +59,20 @@ func (s *GrantStore) SetEnabled(ctx context.Context, account string, binding Bin
 
 // Resolve reads consent and maps a verified subject to its current account.
 func (s *GrantStore) Resolve(ctx context.Context, binding Binding, subject string) (string, error) {
+	return scanGrantAccount(s.db.QueryRow(ctx, selectGrantedAccount,
+		binding.Issuer, subject, binding.ClientID, binding.Resource, binding.SkillID))
+}
+
+const selectGrantedAccount = `
+	SELECT identity.account_id
+	FROM account_identities AS identity
+	JOIN alice_grants AS grant_row ON grant_row.account_id = identity.account_id AND grant_row.issuer = identity.issuer
+	WHERE identity.issuer=$1 AND identity.subject=$2 AND grant_row.client_id=$3 AND grant_row.resource=$4
+	  AND grant_row.skill_id=$5 AND grant_row.enabled`
+
+func scanGrantAccount(row pgx.Row) (string, error) {
 	var account string
-	err := s.db.QueryRow(ctx, `
-		SELECT identity.account_id
-		FROM account_identities AS identity
-		JOIN alice_grants AS grant_row ON grant_row.account_id = identity.account_id AND grant_row.issuer = identity.issuer
-		WHERE identity.issuer=$1 AND identity.subject=$2 AND grant_row.client_id=$3 AND grant_row.resource=$4
-		  AND grant_row.skill_id=$5 AND grant_row.enabled`,
-		binding.Issuer, subject, binding.ClientID, binding.Resource, binding.SkillID,
-	).Scan(&account)
+	err := row.Scan(&account)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrGrantDenied
 	}
