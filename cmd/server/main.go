@@ -153,6 +153,7 @@ func run() error {
 			grants := mcpauth.NewGrantStore(pool)
 			resolver = ownerGrantResolver{subject: mcpSubject, store: grants}
 			mux.Handle(httpapi.MCPGrantPath, httpapi.NewMCPGrantManagementHandler(sessions, binding, grants))
+			mux.Handle(httpapi.MCPDiaryGrantPath, httpapi.NewMCPDiaryGrantManagementHandler(sessions, binding, grants))
 		}
 		oauthMCP, err := httpapi.NewOAuthMCPHandler(store, mcpResource, issuer, mcpVerifier, resolver)
 		if err != nil {

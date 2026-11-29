@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -267,5 +269,165 @@ func TestMCPInventoryGrantIsIndependentAndCanOnlyNarrow(t *testing.T) {
 		if _, err := grants.Set(ctx, owner, binding, scopes); !errors.Is(err, mcpauth.ErrInvalidGrantScopes) {
 			t.Fatalf("invalid inventory scopes accepted: %v", err)
 		}
+	}
+}
+
+func TestMCPDiaryGrantScopesAndRevocation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	pool := openGrantTestPool(t, ctx)
+	if err := nutrition.NewStore(pool).Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const owner, other = "diary-grant-owner", "diary-grant-other-owner"
+	binding := mcpauth.GrantBinding{Issuer: "https://issuer.example.test", Subject: "diary-owner",
+		ClientID: "diary-client", Resource: "https://mcp.example.test/mcp"}
+	sibling := binding
+	sibling.ClientID = "sibling-client"
+	otherBinding := binding
+	otherBinding.Subject, otherBinding.ClientID = "other-owner", "other-owner-client"
+	for account, identity := range map[string]mcpauth.GrantBinding{owner: binding, other: otherBinding} {
+		if _, err := pool.Exec(ctx, `INSERT INTO accounts (id) VALUES ($1)`, account); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO account_identities (issuer, subject, account_id) VALUES ($1,$2,$3)`,
+			identity.Issuer, identity.Subject, account); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	grants := mcpauth.NewGrantStore(pool)
+	off, events, transcript := mcpauth.DiaryAccessOff, mcpauth.DiaryAccessEvents, mcpauth.DiaryAccessTranscript
+	if err := grants.SetDiaryAccess(ctx, owner, binding, transcript); !errors.Is(err, mcpauth.ErrGrantDenied) {
+		t.Fatalf("diary update created a grant: %v", err)
+	}
+	allLegacy := []string{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite}
+	for _, item := range []struct {
+		account string
+		binding mcpauth.GrantBinding
+	}{{owner, binding}, {owner, sibling}, {other, otherBinding}} {
+		if _, err := grants.Set(ctx, item.account, item.binding, allLegacy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrongResource := binding
+	wrongResource.Resource = "https://other.example.test/mcp"
+	for _, item := range []struct {
+		account string
+		binding mcpauth.GrantBinding
+	}{{other, binding}, {owner, otherBinding}, {owner, wrongResource}} {
+		if err := grants.SetDiaryAccess(ctx, item.account, item.binding, transcript); !errors.Is(err, mcpauth.ErrGrantDenied) {
+			t.Fatalf("unexpected grant update for a mismatched binding: %v", err)
+		}
+	}
+	if err := grants.SetDiaryAccess(ctx, owner, binding, "all"); !errors.Is(err, mcpauth.ErrInvalidDiaryAccess) {
+		t.Fatalf("unexpected enum validation: %v", err)
+	}
+	if _, err := grants.Set(ctx, owner, binding, []string{mcpauth.ScopeDiaryRead}); !errors.Is(err, mcpauth.ErrInvalidGrantScopes) {
+		t.Fatalf("legacy route accepted diary scope: %v", err)
+	}
+
+	both := []string{mcpauth.ScopeDiaryRead, mcpauth.ScopeDiaryTranscriptRead}
+	rawBoth := strings.Join(both, " ")
+	resolve := func(binding mcpauth.GrantBinding, scopes []string) (mcpauth.Grant, error) {
+		return grants.Resolve(ctx, binding.Resource, mcpauth.Principal{
+			Issuer: binding.Issuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: scopes,
+		})
+	}
+	checkScopes := func(binding mcpauth.GrantBinding, account string, incoming, expected []string) {
+		t.Helper()
+		got, err := resolve(binding, incoming)
+		if err != nil || got.AccountID != account || !reflect.DeepEqual(got.Scopes, expected) {
+			t.Fatalf("Resolve(%q) = %+v, %v; want %q %v", incoming, got, err, account, expected)
+		}
+	}
+	allScopes := slices.Concat(allLegacy, both)
+	checkScopes(binding, owner, allScopes, allLegacy)
+	for _, level := range []mcpauth.DiaryAccess{transcript, events, off} {
+		if err := grants.SetDiaryAccess(ctx, owner, binding, level); err != nil {
+			t.Fatal(err)
+		}
+		for _, test := range []struct {
+			raw      string
+			expected []string
+		}{
+			{"", nil},
+			{mcpauth.ScopeDiaryTranscriptRead, nil},
+			{mcpauth.ScopeDiaryRead, both[:1]},
+			{rawBoth, both},
+		} {
+			expected := test.expected
+			switch level {
+			case off:
+				expected = nil
+			case events:
+				if len(expected) > 1 {
+					expected = expected[:1]
+				}
+			}
+			checkScopes(binding, owner, slices.Concat(allLegacy, strings.Fields(test.raw)), slices.Concat(allLegacy, expected))
+		}
+	}
+	if err := grants.SetDiaryAccess(ctx, owner, binding, transcript); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		account string
+		binding mcpauth.GrantBinding
+	}{{owner, sibling}, {other, otherBinding}} {
+		checkScopes(item.binding, item.account, allScopes, allLegacy)
+	}
+	if _, err := grants.Set(ctx, owner, binding, allLegacy[:1]); err != nil {
+		t.Fatal(err)
+	}
+	checkScopes(binding, owner, both, both)
+	checkScopes(binding, owner, allScopes, slices.Concat(allLegacy[:1], both))
+
+	// Hold the revoking transaction so the level change sees the older row
+	// and then must recheck the revocation after waiting for the row lock.
+	revoking, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revoking.Rollback(ctx)
+	if _, err := revoking.Exec(ctx, `UPDATE mcp_grants SET revoked_at=clock_timestamp()
+		WHERE issuer=$1 AND client_id=$2`, binding.Issuer, binding.ClientID); err != nil {
+		t.Fatal(err)
+	}
+	updated := make(chan error, 1)
+	go func() { updated <- grants.SetDiaryAccess(ctx, owner, binding, events) }()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE wait_event_type='Lock' AND $1 = ANY(pg_blocking_pids(pid)))`,
+			int32(revoking.Conn().PgConn().PID())).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-updated:
+			t.Fatalf("level update did not wait for revocation: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the concurrent diary update")
+		case <-ticker.C:
+		}
+	}
+	if err := revoking.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-updated; !errors.Is(err, mcpauth.ErrGrantDenied) {
+		t.Fatalf("waiting level update passed revocation: %v", err)
+	}
+	if _, err := resolve(binding, allScopes); !errors.Is(err, mcpauth.ErrGrantRevoked) {
+		t.Fatalf("revoked grant still resolves: %v", err)
+	}
+	var level mcpauth.DiaryAccess
+	if err := pool.QueryRow(ctx, `SELECT diary_access FROM mcp_grants WHERE issuer=$1 AND client_id=$2`,
+		binding.Issuer, binding.ClientID).Scan(&level); err != nil || level != transcript {
+		t.Fatalf("concurrent update changed revoked grant level: %q, %v", level, err)
 	}
 }

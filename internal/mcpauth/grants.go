@@ -10,15 +10,26 @@ import (
 )
 
 const (
-	ScopeRead           = "meals:read"
-	ScopeWrite          = "meals:write"
-	ScopeInventoryWrite = "inventory:write"
+	ScopeRead                = "meals:read"
+	ScopeWrite               = "meals:write"
+	ScopeInventoryWrite      = "inventory:write"
+	ScopeDiaryRead           = "diary:read"
+	ScopeDiaryTranscriptRead = "diary:transcript:read"
+)
+
+type DiaryAccess string
+
+const (
+	DiaryAccessOff        DiaryAccess = "off"
+	DiaryAccessEvents     DiaryAccess = "events"
+	DiaryAccessTranscript DiaryAccess = "transcript"
 )
 
 var (
 	ErrGrantDenied            = errors.New("MCP grant not available")
 	ErrGrantRevoked           = errors.New("MCP grant revoked")
 	ErrInvalidGrantScopes     = errors.New("invalid MCP grant scopes")
+	ErrInvalidDiaryAccess     = errors.New("invalid MCP diary access")
 	ErrInsufficientGrantScope = errors.New("no effective MCP grant scope")
 )
 
@@ -75,6 +86,32 @@ func (s *GrantStore) Set(ctx context.Context, ownerAccountID string, binding Gra
 	return grantWithScopes(accountID, read, write, inventoryWrite), nil
 }
 
+// SetDiaryAccess changes diary access on an existing active grant for the owner.
+func (s *GrantStore) SetDiaryAccess(ctx context.Context, ownerAccountID string, binding GrantBinding, access DiaryAccess) error {
+	switch access {
+	case DiaryAccessOff, DiaryAccessEvents, DiaryAccessTranscript:
+	default:
+		return ErrInvalidDiaryAccess
+	}
+	result, err := s.db.Exec(ctx, `
+		UPDATE mcp_grants AS owner_grant
+		SET diary_access = $6
+		FROM account_identities AS identity
+		WHERE owner_grant.account_id = $1 AND owner_grant.issuer = $2 AND owner_grant.subject = $3
+		  AND owner_grant.client_id = $4 AND owner_grant.resource = $5 AND owner_grant.revoked_at IS NULL
+		  AND identity.issuer = owner_grant.issuer AND identity.subject = owner_grant.subject
+		  AND identity.account_id = owner_grant.account_id`,
+		ownerAccountID, binding.Issuer, binding.Subject, binding.ClientID, binding.Resource, access,
+	)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return ErrGrantDenied
+	}
+	return nil
+}
+
 func (s *GrantStore) Revoke(ctx context.Context, ownerAccountID string, binding GrantBinding) error {
 	result, err := s.db.Exec(ctx, `
 		UPDATE mcp_grants AS owner_grant
@@ -99,16 +136,17 @@ func (s *GrantStore) Revoke(ctx context.Context, ownerAccountID string, binding 
 func (s *GrantStore) Resolve(ctx context.Context, resource string, principal Principal) (Grant, error) {
 	var accountID string
 	var read, write, inventoryWrite, revoked bool
+	var diaryAccess DiaryAccess
 	err := s.db.QueryRow(ctx, `
 		SELECT owner_grant.account_id, owner_grant.can_read, owner_grant.can_write, owner_grant.can_inventory_write,
-		       owner_grant.revoked_at IS NOT NULL
+		       owner_grant.revoked_at IS NOT NULL, owner_grant.diary_access
 		FROM mcp_grants AS owner_grant
 		JOIN account_identities AS identity ON identity.issuer = owner_grant.issuer
 		  AND identity.subject = owner_grant.subject AND identity.account_id = owner_grant.account_id
 		WHERE owner_grant.issuer = $1 AND owner_grant.subject = $2
 		  AND owner_grant.client_id = $3 AND owner_grant.resource = $4`,
 		principal.Issuer, principal.Subject, principal.ClientID, resource,
-	).Scan(&accountID, &read, &write, &inventoryWrite, &revoked)
+	).Scan(&accountID, &read, &write, &inventoryWrite, &revoked, &diaryAccess)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Grant{}, ErrGrantDenied
 	}
@@ -125,6 +163,12 @@ func (s *GrantStore) Resolve(ctx context.Context, resource string, principal Pri
 		write && slices.Contains(principal.Scopes, ScopeWrite),
 		inventoryWrite && slices.Contains(principal.Scopes, ScopeInventoryWrite),
 	)
+	if (diaryAccess == DiaryAccessEvents || diaryAccess == DiaryAccessTranscript) && slices.Contains(principal.Scopes, ScopeDiaryRead) {
+		grant.Scopes = append(grant.Scopes, ScopeDiaryRead)
+		if diaryAccess == DiaryAccessTranscript && slices.Contains(principal.Scopes, ScopeDiaryTranscriptRead) {
+			grant.Scopes = append(grant.Scopes, ScopeDiaryTranscriptRead)
+		}
+	}
 	if len(grant.Scopes) == 0 {
 		return Grant{}, ErrInsufficientGrantScope
 	}
