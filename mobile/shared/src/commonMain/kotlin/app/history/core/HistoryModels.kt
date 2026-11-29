@@ -93,6 +93,19 @@ sealed class HabitPartMarkResult {
     data object Unconfirmed : HabitPartMarkResult()
 }
 
+data class SimpleHabitCreationCommand(val habitId: String, val name: String)
+
+@Serializable
+data class SimpleHabit(val id: String, val name: String)
+
+sealed class SimpleHabitCreationResult {
+    data class Accepted(val habit: SimpleHabit) : SimpleHabitCreationResult()
+    data object InvalidRequest : SimpleHabitCreationResult()
+    data object AuthRequired : SimpleHabitCreationResult()
+    data object IdReused : SimpleHabitCreationResult()
+    data object Unconfirmed : SimpleHabitCreationResult()
+}
+
 data class CompoundHabitCreationCommand(
     val habitId: String,
     val name: String,

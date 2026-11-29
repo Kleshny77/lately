@@ -149,6 +149,24 @@ internal class HistoryApi(private val http: HttpClient) {
         return HabitPartMarkResult.Accepted
     }
 
+    suspend fun createSimpleHabit(session: StoredSession, habitId: String, name: String): SimpleHabitCreationResult {
+        val response = http.put("${session.origin}/v1/habits/$habitId") {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(CreateSimpleHabitRequest(name)))
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return SimpleHabitCreationResult.InvalidRequest
+            HttpStatusCode.Conflict -> {
+                if (response.habitErrorCode() == "habit_id_reused") return SimpleHabitCreationResult.IdReused
+            }
+        }
+        if (response.status != HttpStatusCode.OK) response.requireStatus(HttpStatusCode.Created)
+        val habit = historyJson.decodeFromString<SimpleHabit>(response.bodyAsText())
+        check(habit.id == habitId && habit.name.isNotEmpty() && habit.name == name.trim { it.isGoWhitespace() })
+        return SimpleHabitCreationResult.Accepted(habit)
+    }
+
     suspend fun createCompoundHabit(
         session: StoredSession,
         habitId: String,
@@ -276,6 +294,9 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 
 @Serializable
 private data class LoginRequest(val credential: String)
+
+@Serializable
+private data class CreateSimpleHabitRequest(val name: String)
 
 @Serializable
 private data class CreateCompoundHabitRequest(

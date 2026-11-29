@@ -80,6 +80,21 @@ class HistoryClient internal constructor(
         }
 
     /**
+     * Creates a simple habit with the caller's UUID. Retry a
+     * [SimpleHabitCreationResult.Unconfirmed] result with the same command.
+     */
+    suspend fun createSimpleHabit(command: SimpleHabitCreationCommand): SimpleHabitCreationResult =
+        serialized(onFailure = { SimpleHabitCreationResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized SimpleHabitCreationResult.AuthRequired
+            val id = canonicalUuid(command.habitId) ?: return@serialized SimpleHabitCreationResult.InvalidRequest
+            try {
+                api.createSimpleHabit(session, id, command.name)
+            } catch (_: AuthenticationRequired) {
+                SimpleHabitCreationResult.AuthRequired
+            }
+        }
+
+    /**
      * Creates a compound habit with the caller's UUID. Retry an
      * [CompoundHabitCreationResult.Unconfirmed] result with the same command.
      */
