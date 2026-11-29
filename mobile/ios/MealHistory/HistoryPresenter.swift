@@ -5,12 +5,23 @@ import Observation
 @MainActor
 @Observable
 final class HistoryPresenter {
-    private let client = try? PlatformStorage.makeClient()
+    private let client: HistoryClient?
+    #if DEBUG
+    let diary: DiaryDemo
+    #endif
     private var state: HistoryState?
     private var requestFailed = false
     private var endpointRejected = false
     private(set) var hasLoaded = false
     private(set) var isBusy = false
+
+    init() {
+        let client = try? PlatformStorage.makeClient()
+        self.client = client
+        #if DEBUG
+        diary = DiaryDemo(client: client)
+        #endif
+    }
 
     var isSignedIn: Bool { state?.signedIn ?? false }
     var needsSignIn: Bool { state?.status == .authRequired }
@@ -69,10 +80,18 @@ final class HistoryPresenter {
             return false
         }
         let isRenewing = isSignedIn
+        #if DEBUG
+        diary.close()
+        #endif
         let result = await perform {
             try await client.signIn(baseUrl: endpoint, credential: credential)
         }
         guard let result, result.signedIn else { return false }
+        #if DEBUG
+        if result.status == .ready {
+            diary.didSignIn()
+        }
+        #endif
         if isRenewing {
             return result.status == .ready
         }
@@ -80,7 +99,10 @@ final class HistoryPresenter {
     }
 
     func signOut() async {
-        guard let client else { return }
+        guard !isBusy, let client else { return }
+        #if DEBUG
+        diary.close()
+        #endif
         await perform { try await client.signOut() }
     }
 
@@ -95,6 +117,11 @@ final class HistoryPresenter {
             let result = try await operation()
             try Task.checkCancellation()
             state = result
+            #if DEBUG
+            if result.status == .authRequired {
+                diary.requireSignIn()
+            }
+            #endif
             return result
         } catch {
             if !Task.isCancelled {
