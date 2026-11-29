@@ -3,6 +3,8 @@ package habits
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -13,6 +15,8 @@ var (
 	ErrCompoundHabit       = errors.New("compound habit uses its fixed parts")
 	ErrNotCompoundHabit    = errors.New("habit is not compound")
 	ErrBeforeCompoundStart = errors.New("habit completion day precedes the compound habit start")
+	ErrInvalidHabitID      = errors.New("habit ID must be a UUID")
+	ErrHabitIDReused       = errors.New("habit ID was already used for a different habit")
 )
 
 type Part struct {
@@ -38,27 +42,59 @@ type CompoundProgress struct {
 
 // CreateCompoundHabit saves the habit and its ordered, fixed parts atomically.
 func (s *Store) CreateCompoundHabit(ctx context.Context, account, name, startDay string, partNames []string) (CompoundHabit, error) {
+	habit, _, err := s.createCompoundHabit(ctx, account, pgtype.UUID{}, name, startDay, partNames)
+	return habit, err
+}
+
+// CreateCompoundHabitWithID creates a habit or returns the original matching habit and part IDs.
+func (s *Store) CreateCompoundHabitWithID(ctx context.Context, account, habitID, name, startDay string, partNames []string) (CompoundHabit, bool, error) {
+	var id pgtype.UUID
+	if err := id.Scan(habitID); err != nil || !id.Valid || !strings.EqualFold(id.String(), habitID) {
+		return CompoundHabit{}, false, ErrInvalidHabitID
+	}
+	return s.createCompoundHabit(ctx, account, id, name, startDay, partNames)
+}
+
+func (s *Store) createCompoundHabit(ctx context.Context, account string, clientID pgtype.UUID, name, startDay string, partNames []string) (CompoundHabit, bool, error) {
 	name, err := habitName(name)
 	if err != nil {
-		return CompoundHabit{}, err
+		return CompoundHabit{}, false, err
 	}
 	start, err := calendarDay(startDay)
 	if err != nil {
-		return CompoundHabit{}, err
+		return CompoundHabit{}, false, err
 	}
 	names, err := normalizedPartNames(partNames)
 	if err != nil {
-		return CompoundHabit{}, err
+		return CompoundHabit{}, false, err
 	}
 
 	habit := CompoundHabit{Habit: Habit{Name: name}, StartDay: startDay}
-	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{}, func(tx pgx.Tx) error {
+	created := false
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		var id pgtype.UUID
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO habits (account_id, name, compound_from)
-			VALUES ($1, $2, $3) RETURNING id`, account, name, start).Scan(&id); err != nil {
+		var err error
+		if clientID.Valid {
+			err = tx.QueryRow(ctx, `
+				INSERT INTO habits (account_id, id, name, compound_from)
+				VALUES ($1, $2, $3, $4)
+				ON CONFLICT (account_id, id) DO NOTHING
+				RETURNING id`, account, clientID, name, start).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				// A fresh statement sees the committed parts after a concurrent insert.
+				habit.ID = clientID.String()
+				habit.Parts, err = matchingCompoundParts(ctx, tx, account, clientID, name, start, names)
+				return err
+			}
+		} else {
+			err = tx.QueryRow(ctx, `
+				INSERT INTO habits (account_id, name, compound_from)
+				VALUES ($1, $2, $3) RETURNING id`, account, name, start).Scan(&id)
+		}
+		if err != nil {
 			return err
 		}
+		created = true
 		habit.ID = id.String()
 		rows, err := tx.Query(ctx, `
 			WITH inserted AS (
@@ -75,9 +111,29 @@ func (s *Store) CreateCompoundHabit(ctx context.Context, account, name, startDay
 		return err
 	})
 	if err != nil {
-		return CompoundHabit{}, err
+		return CompoundHabit{}, false, err
 	}
-	return habit, nil
+	return habit, created, nil
+}
+
+func matchingCompoundParts(ctx context.Context, tx pgx.Tx, account string, habitID pgtype.UUID, name string, start pgtype.Date, names []string) ([]Part, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT part.id::text, part.name
+		FROM habits AS habit
+		JOIN habit_parts AS part ON (part.account_id, part.habit_id) = (habit.account_id, habit.id)
+		WHERE habit.account_id = $1 AND habit.id = $2 AND habit.name COLLATE "C" = $3 AND habit.compound_from = $4
+		ORDER BY part.position`, account, habitID, name, start)
+	if err != nil {
+		return nil, err
+	}
+	parts, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Part])
+	if err != nil {
+		return nil, err
+	}
+	if !slices.EqualFunc(parts, names, func(part Part, name string) bool { return part.Name == name }) {
+		return nil, ErrHabitIDReused
+	}
+	return parts, nil
 }
 
 func normalizedPartNames(input []string) ([]string, error) {
