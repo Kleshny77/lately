@@ -38,43 +38,63 @@ type Verifier struct {
 
 // ParseResourceURL validates the canonical OAuth audience used by the MCP endpoint.
 func ParseResourceURL(raw string) (*url.URL, error) {
+	return parseResourceURL(raw, "/mcp", "MCP")
+}
+
+// ParseAliceResourceURL validates the exact audience for the Alice webhook.
+func ParseAliceResourceURL(raw string) (*url.URL, error) {
+	return parseResourceURL(raw, "/alice/webhook", "Alice")
+}
+
+func parseResourceURL(raw, path, profile string) (*url.URL, error) {
 	endpoint, err := parseHTTPSEndpoint(raw)
-	if err != nil || endpoint.EscapedPath() != "/mcp" || endpoint.Host != strings.ToLower(endpoint.Host) {
-		return nil, errors.New("MCP resource URL must be a canonical HTTPS URL with path /mcp")
+	if err != nil || endpoint.EscapedPath() != path || endpoint.Host != strings.ToLower(endpoint.Host) {
+		return nil, errors.New(profile + " resource URL must be a canonical HTTPS URL with path " + path)
 	}
 	return endpoint, nil
 }
 
+func ValidOAuthClientID(clientID string) bool { return validIdentifier(clientID) }
+
 // NewVerifier discovers the configured issuer's HTTPS keys. A supplied HTTP client
 // contributes its trusted transport, while the verifier sets request bounds and redirect policy.
 func NewVerifier(ctx context.Context, issuer, resource, clientID string, client *http.Client) (*Verifier, error) {
+	return newVerifier(ctx, issuer, resource, clientID, "/mcp", "MCP", client)
+}
+
+// NewAliceVerifier uses a separate client and audience with the same access-token checks.
+func NewAliceVerifier(ctx context.Context, issuer, resource, clientID string, client *http.Client) (*Verifier, error) {
+	return newVerifier(ctx, issuer, resource, clientID, "/alice/webhook", "Alice", client)
+}
+
+func newVerifier(ctx context.Context, issuer, resource, clientID, path, profile string, client *http.Client) (*Verifier, error) {
 	issuerURL, err := parseHTTPSEndpoint(issuer)
 	if err != nil {
-		return nil, errors.New("MCP OAuth issuer must be an HTTPS URL")
+		return nil, errors.New(profile + " OAuth issuer must be an HTTPS URL")
 	}
-	if _, err := ParseResourceURL(resource); err != nil {
+	if _, err := parseResourceURL(resource, path, profile); err != nil {
 		return nil, err
 	}
 	if !validIdentifier(clientID) {
-		return nil, errors.New("invalid MCP OAuth client ID")
+		return nil, errors.New("invalid " + profile + " OAuth client ID")
 	}
 
 	providerClient := newProviderClient(client)
 	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, providerClient), issuer)
 	if err != nil {
-		return nil, errors.New("could not discover the configured MCP OAuth issuer")
+		return nil, errors.New("could not discover the configured " + profile + " OAuth issuer")
 	}
 	var metadata struct {
 		Issuer  string `json:"issuer"`
 		JWKSURL string `json:"jwks_uri"`
 	}
 	if err := provider.Claims(&metadata); err != nil || metadata.Issuer != issuer {
-		return nil, errors.New("MCP OAuth discovery issuer does not match configuration")
+		return nil, errors.New(profile + " OAuth discovery issuer does not match configuration")
 	}
 	keysURL, err := parseHTTPSEndpoint(metadata.JWKSURL)
 	if err != nil || !strings.EqualFold(keysURL.Hostname(), issuerURL.Hostname()) ||
 		httpsPort(keysURL) != httpsPort(issuerURL) {
-		return nil, errors.New("MCP OAuth issuer must publish its signing keys on the same HTTPS origin")
+		return nil, errors.New(profile + " OAuth issuer must publish its signing keys on the same HTTPS origin")
 	}
 
 	// The resource audience is independent of the OAuth client (azp).
@@ -126,7 +146,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Principal, error) 
 	if expiresAt == nil || *expiresAt <= now {
 		return Principal{}, ErrInvalidToken
 	}
-	// The OIDC verifier allows a multi-minute nbf grace period. MCP access
+	// The OIDC verifier allows a multi-minute nbf grace period. Access
 	// starts only at the signed time in the Keycloak access token.
 	if _, present := signed["nbf"]; present && (notBefore == nil || *notBefore > now) {
 		return Principal{}, ErrInvalidToken
