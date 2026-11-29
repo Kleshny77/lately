@@ -72,7 +72,7 @@ func readDiaryClarificationEvent(w http.ResponseWriter, r *http.Request) (string
 	}
 	var raw json.RawMessage
 	var event string
-	if decoder.Decode(&raw) != nil || json.Unmarshal(raw, &event) != nil || !validClarificationSurrogates(raw) {
+	if decoder.Decode(&raw) != nil || json.Unmarshal(raw, &event) != nil || !validDiaryJSONSurrogates(raw) {
 		invalid(w, "event")
 		return "", false
 	}
@@ -86,7 +86,7 @@ func readDiaryClarificationEvent(w http.ResponseWriter, r *http.Request) (string
 
 // The JSON decoder validates escape syntax but replaces lone surrogates with U+FFFD.
 // Scan the already validated string to distinguish those from a real U+FFFD.
-func validClarificationSurrogates(raw []byte) bool {
+func validDiaryJSONSurrogates(raw []byte) bool {
 	for {
 		slash := bytes.IndexByte(raw, '\\')
 		if slash < 0 {
