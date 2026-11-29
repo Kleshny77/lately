@@ -2469,6 +2469,149 @@ class CompoundHabitCreationTest {
     ) = """{"id":"$id","name":"$name","start_date":"$date","parts":$parts}"""
 }
 
+class SimpleHabitCreationTest {
+    private val command = SimpleHabitCreationCommand(historyHabitId.uppercase(), " \u0085Крем для рук\u00a0 ")
+    private val accepted = SimpleHabitCreationResult.Accepted(SimpleHabit(historyHabitId, "Крем для рук"))
+
+    @Test
+    fun acceptsCreationAndRetriesTheExactPutAfterResponseLoss() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            for (loseResponse in listOf(false, true)) {
+                val bodies = mutableListOf<String>()
+                withHttp(MockEngine { request ->
+                    assertEquals(HttpMethod.Put, request.method)
+                    assertEquals("$origin/v1/habits/$historyHabitId", request.url.toString())
+                    assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                    assertNull(request.headers["Idempotency-Key"])
+                    val body = assertIs<TextContent>(request.body)
+                    assertEquals(ContentType.Application.Json, body.contentType)
+                    assertEquals(
+                        JsonObject(mapOf("name" to JsonPrimitive(command.name))),
+                        historyJson.decodeFromString<JsonObject>(body.text),
+                    )
+                    bodies += body.text
+                    if (loseResponse && bodies.size == 1) throw IOException("response lost after creation")
+                    respond(simpleHabitReceipt(), if (loseResponse) HttpStatusCode.OK else HttpStatusCode.Created)
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    if (loseResponse) {
+                        assertEquals(SimpleHabitCreationResult.Unconfirmed, client.createSimpleHabit(command))
+                    }
+                    assertEquals(accepted, client.createSimpleHabit(command))
+                    assertEquals(
+                        HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction)),
+                        client.cached(),
+                    )
+                    assertEquals("25", cache.cursor(scope))
+                    assertEquals(stored, vault.read())
+                }
+                assertEquals(if (loseResponse) 2 else 1, bodies.size)
+                assertEquals(1, bodies.distinct().size)
+            }
+        }
+    }
+
+    @Test
+    fun rejectsMissingSessionAndInvalidUuidWithoutRequest() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("A missing session or invalid UUID must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(SimpleHabitCreationResult.AuthRequired, client.createSimpleHabit(command))
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                for (id in listOf("../another", "$historyHabitId%2Fparts", " $historyHabitId")) {
+                    assertEquals(SimpleHabitCreationResult.InvalidRequest, client.createSimpleHabit(command.copy(habitId = id)))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesKnownRejectionsFromUnconfirmedResults() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            data class Case(
+                val status: HttpStatusCode,
+                val result: SimpleHabitCreationResult,
+                val body: String = "",
+                val inputName: String? = null,
+            )
+            val unconfirmed = SimpleHabitCreationResult.Unconfirmed
+            val cases = listOf(
+                Case(HttpStatusCode.BadRequest, SimpleHabitCreationResult.InvalidRequest, inputName = " \t"),
+                Case(HttpStatusCode.Unauthorized, SimpleHabitCreationResult.AuthRequired),
+                Case(HttpStatusCode.Conflict, SimpleHabitCreationResult.IdReused, """{"code":"habit_id_reused"}"""),
+                Case(HttpStatusCode.Conflict, unconfirmed, """{"code":"other"}"""),
+                Case(HttpStatusCode.Conflict, unconfirmed, "{"),
+                Case(HttpStatusCode.ServiceUnavailable, unconfirmed),
+                Case(HttpStatusCode.Accepted, unconfirmed, simpleHabitReceipt()),
+                Case(HttpStatusCode.OK, unconfirmed, simpleHabitReceipt(id = morningPartId)),
+                Case(HttpStatusCode.Created, unconfirmed, simpleHabitReceipt(id = historyHabitId.uppercase())),
+                Case(HttpStatusCode.Created, unconfirmed, simpleHabitReceipt(name = "Другое имя")),
+                Case(HttpStatusCode.Created, unconfirmed, simpleHabitReceipt(name = ""), inputName = " \t"),
+                Case(HttpStatusCode.OK, unconfirmed, "{"),
+            )
+            for (case in cases) {
+                var requests = 0
+                withHttp(MockEngine { request ->
+                    requests++
+                    val body = assertIs<TextContent>(request.body)
+                    assertEquals(
+                        JsonObject(mapOf("name" to JsonPrimitive(case.inputName ?: command.name))),
+                        historyJson.decodeFromString<JsonObject>(body.text),
+                    )
+                    respond(case.body, case.status)
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    val input = case.inputName?.let { command.copy(name = it) } ?: command
+                    assertEquals(case.result, client.createSimpleHabit(input), "${case.status} ${case.body}")
+                    assertEquals(stored, vault.read())
+                }
+                assertEquals(1, requests)
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationWhileAwaitingSimpleHabitReceipt() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            val propagated = CompletableDeferred<Unit>()
+            withHttp(MockEngine {
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val job = launch {
+                    try {
+                        client.createSimpleHabit(command)
+                    } catch (cancelled: CancellationException) {
+                        propagated.complete(Unit)
+                        throw cancelled
+                    }
+                }
+                started.await()
+                job.cancelAndJoin()
+                assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+
+    private fun simpleHabitReceipt(id: String = historyHabitId, name: String = "Крем для рук") =
+        """{"id":"$id","name":"$name"}"""
+}
+
 private const val historyHabitId = "b91c0817-b2e0-43b6-bbb9-88ccb5c0cd83"
 private const val habitHistoryPath = "/v1/habits/$historyHabitId/history"
 private const val historyDay = "2024-02-29"
