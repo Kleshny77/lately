@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -15,8 +14,6 @@ var (
 	ErrCompoundHabit       = errors.New("compound habit uses its fixed parts")
 	ErrNotCompoundHabit    = errors.New("habit is not compound")
 	ErrBeforeCompoundStart = errors.New("habit completion day precedes the compound habit start")
-	ErrInvalidHabitID      = errors.New("habit ID must be a UUID")
-	ErrHabitIDReused       = errors.New("habit ID was already used for a different habit")
 )
 
 type Part struct {
@@ -48,8 +45,8 @@ func (s *Store) CreateCompoundHabit(ctx context.Context, account, name, startDay
 
 // CreateCompoundHabitWithID creates a habit or returns the original matching habit and part IDs.
 func (s *Store) CreateCompoundHabitWithID(ctx context.Context, account, habitID, name, startDay string, partNames []string) (CompoundHabit, bool, error) {
-	var id pgtype.UUID
-	if err := id.Scan(habitID); err != nil || !id.Valid || !strings.EqualFold(id.String(), habitID) {
+	id, valid := parseClientHabitID(habitID)
+	if !valid {
 		return CompoundHabit{}, false, ErrInvalidHabitID
 	}
 	return s.createCompoundHabit(ctx, account, id, name, startDay, partNames)

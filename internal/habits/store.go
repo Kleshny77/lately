@@ -27,6 +27,8 @@ var (
 	ErrInvalidDay      = errors.New("habit day must be a calendar date in YYYY-MM-DD")
 	ErrInvalidGoal     = errors.New("habit goal must be a positive number of repetitions per day")
 	ErrRetroactiveGoal = errors.New("habit goal date precedes the latest setting")
+	ErrInvalidHabitID  = errors.New("habit ID must be a UUID")
+	ErrHabitIDReused   = errors.New("habit ID was already used for a different habit")
 )
 
 type Habit struct {
@@ -62,6 +64,49 @@ func (s *Store) CreateHabit(ctx context.Context, account, name string) (Habit, e
 		INSERT INTO habits (account_id, name) VALUES ($1, $2)
 		RETURNING id::text, name`, account, name).Scan(&habit.ID, &habit.Name)
 	return habit, err
+}
+
+// CreateHabitWithID creates a simple habit or returns the original matching habit.
+func (s *Store) CreateHabitWithID(ctx context.Context, account, habitID, name string) (Habit, bool, error) {
+	id, valid := parseClientHabitID(habitID)
+	if !valid {
+		return Habit{}, false, ErrInvalidHabitID
+	}
+	name, err := habitName(name)
+	if err != nil {
+		return Habit{}, false, err
+	}
+	var habit Habit
+	created := false
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO habits (account_id, id, name) VALUES ($1, $2, $3)
+			ON CONFLICT (account_id, id) DO NOTHING
+			RETURNING id::text, name`, account, id, name).Scan(&habit.ID, &habit.Name)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			created = err == nil
+			return err
+		}
+		// Read a fresh snapshot after the INSERT has waited for any concurrent creator.
+		err = tx.QueryRow(ctx, `
+			SELECT id::text, name FROM habits
+			WHERE account_id = $1 AND id = $2 AND compound_from IS NULL`,
+			account, id).Scan(&habit.ID, &habit.Name)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && habit.Name != name) {
+			return ErrHabitIDReused
+		}
+		return err
+	})
+	if err != nil {
+		return Habit{}, false, err
+	}
+	return habit, created, nil
+}
+
+func parseClientHabitID(raw string) (pgtype.UUID, bool) {
+	var id pgtype.UUID
+	err := id.Scan(raw)
+	return id, err == nil && id.Valid && strings.EqualFold(id.String(), raw)
 }
 
 // SetGoal records the setting from day onward. A nil goal ends the preceding goal.
