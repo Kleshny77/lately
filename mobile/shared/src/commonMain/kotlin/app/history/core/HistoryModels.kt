@@ -27,6 +27,24 @@ data class HistoryState(
 )
 
 @Serializable
+data class DiaryDayEntry(val id: String, val transcript: String, val events: List<String>)
+
+@Serializable
+data class DiaryDayPage(
+    val date: String,
+    val entries: List<DiaryDayEntry>,
+    @SerialName("next_after") val nextAfter: String?,
+)
+
+sealed class DiaryDayResult {
+    data class Loaded(val page: DiaryDayPage) : DiaryDayResult()
+    data object AuthRequired : DiaryDayResult()
+    data object InvalidRequest : DiaryDayResult()
+    data object Offline : DiaryDayResult()
+    data object Error : DiaryDayResult()
+}
+
+@Serializable
 enum class HabitKind {
     @SerialName("simple") SIMPLE,
     @SerialName("compound") COMPOUND,
