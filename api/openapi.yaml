@@ -125,6 +125,81 @@ paths:
           description: Маршрут выключен на сервере.
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/alice/grant:
+    put:
+      operationId: setAliceGrant
+      summary: Включить или выключить согласие для навыка Алисы
+      description: Доступен в настроенном профиле Алисы. Владельца определяет сессия приложения.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 1 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AliceGrantState'
+      responses:
+        '200':
+          description: Сохранённое согласие владельца.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AliceGrantState'
+        '400':
+          description: Некорректное тело запроса или поле enabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: enabled}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: У аккаунта отсутствует удостоверение настроенного OAuth-провайдера.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: access_denied}
+        '404':
+          description: Маршрут выключен.
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /alice/webhook:
+    post:
+      operationId: verifyAliceLink
+      summary: Проверить связь с аккаунтом для навыка Алисы
+      description: Принимает запрос протокола Яндекс Диалогов для одного настроенного навыка.
+      security:
+        - aliceAccessToken: []
+        - {}
+      requestBody:
+        required: true
+        description: Объект протокола 1.0 до 32 КиБ. Дополнительные поля Диалогов допустимы.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AliceWebhookRequest'
+      responses:
+        '200':
+          description: Подтверждение связи, нейтральный ответ или карточка авторизации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AliceWebhookResponse'
+        '400':
+          description: Некорректное тело запроса, версия или идентификаторы навыка и сессии.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: body}
+        '404':
+          description: Маршрут выключен.
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/mcp/grant:
     description: Доступен, когда для OAuth-профиля MCP настроен владелец.
     put:
@@ -2333,6 +2408,11 @@ components:
       type: http
       scheme: bearer
       description: Токен из `POST /v1/auth/sessions`. Сервер определяет владельца данных по сессии.
+    aliceAccessToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: OAuth access token для отдельного клиента Алисы и точного audience webhook со scope `alice:invoke`.
   parameters:
     MealId:
       name: id
@@ -2534,6 +2614,51 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    AliceGrantState:
+      type: object
+      required: [enabled]
+      additionalProperties: false
+      properties:
+        enabled: {type: boolean}
+    AliceWebhookRequest:
+      type: object
+      required: [version, session]
+      properties:
+        version: {type: string, const: '1.0'}
+        session:
+          type: object
+          required: [skill_id, session_id, message_id]
+          properties:
+            skill_id: {type: string, pattern: '^[!-~]{1,64}$'}
+            session_id: {type: string, pattern: '^[!-~]{1,64}$'}
+            message_id: {type: integer, minimum: 0, maximum: 99999999}
+        meta:
+          type: object
+          properties:
+            interfaces:
+              type: object
+              properties:
+                account_linking: {type: object}
+    AliceWebhookResponse:
+      oneOf:
+        - type: object
+          required: [version, response]
+          additionalProperties: false
+          properties:
+            version: {type: string, const: '1.0'}
+            response:
+              type: object
+              required: [text, end_session]
+              additionalProperties: false
+              properties:
+                text: {type: string}
+                end_session: {type: boolean}
+        - type: object
+          required: [version, start_account_linking]
+          additionalProperties: false
+          properties:
+            version: {type: string, const: '1.0'}
+            start_account_linking: {type: object, additionalProperties: false}
     DiaryDay:
       type: object
       required: [date, entries, next_after]
@@ -3918,6 +4043,7 @@ components:
             - revision
             - scopes
             - access
+            - enabled
             - fiscal_identity
             - purchased_at
             - store_name

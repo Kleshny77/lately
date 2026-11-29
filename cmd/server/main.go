@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lately/internal/accounts"
+	"lately/internal/alice"
 	"lately/internal/diary"
 	"lately/internal/fooddatacentral"
 	"lately/internal/habits"
@@ -87,7 +88,16 @@ func run() error {
 	}
 	mcpResource, mcpClientID := os.Getenv(mcpOAuthResourceSetting), os.Getenv(mcpOAuthClientSetting)
 	mcpSubject := os.Getenv(mcpOAuthSubjectSetting)
-	if err := validateMCPOAuthSettings(authMode, mcpResource, mcpClientID, os.Getenv("DAILY_OIDC_CLIENT_ID"), mcpSubject); err != nil {
+	appClientID := os.Getenv("DAILY_OIDC_CLIENT_ID")
+	if err := validateMCPOAuthSettings(authMode, mcpResource, mcpClientID, appClientID, mcpSubject); err != nil {
+		return err
+	}
+	issuer := os.Getenv("DAILY_OIDC_ISSUER")
+	aliceBinding := alice.Binding{
+		Issuer: issuer, Resource: os.Getenv(aliceOAuthResourceSetting),
+		ClientID: os.Getenv(aliceOAuthClientSetting), SkillID: os.Getenv(aliceSkillSetting),
+	}
+	if err := validateAliceSettings(authMode, aliceBinding, appClientID, mcpClientID); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -96,10 +106,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	issuer := os.Getenv("DAILY_OIDC_ISSUER")
 	var mcpVerifier *mcpauth.Verifier
 	if mcpResource != "" {
 		mcpVerifier, err = mcpauth.NewVerifier(ctx, issuer, mcpResource, mcpClientID, nil)
+		if err != nil {
+			return err
+		}
+	}
+	var aliceVerifier *mcpauth.Verifier
+	if aliceBinding.Resource != "" {
+		aliceVerifier, err = mcpauth.NewAliceVerifier(ctx, issuer, aliceBinding.Resource, aliceBinding.ClientID, nil)
 		if err != nil {
 			return err
 		}
@@ -137,6 +153,15 @@ func run() error {
 	mux.Handle("/", httpapi.NewHandlerWithDiary(store, sessions, habitStore, diaryStore, externalNutrients...))
 	if telegramVerifier != nil {
 		mux.Handle(httpapi.TelegramLinkPath, httpapi.NewTelegramLinkHandler(sessions, telegramVerifier))
+	}
+	if aliceVerifier != nil {
+		grants := alice.NewGrantStore(pool)
+		if err := grants.Migrate(ctx); err != nil {
+			return errors.New("could not migrate the Alice grants database")
+		}
+		handler := httpapi.NewAliceHandler(sessions, aliceVerifier, grants, aliceBinding)
+		mux.Handle(httpapi.AliceGrantPath, handler)
+		mux.Handle(httpapi.AliceWebhookPath, handler)
 	}
 	if mcpReadHash != nil || mcpWriteHash != nil {
 		mux.Handle("/mcp", httpapi.NewMealMCPHandler(store, devAccount, mcpReadHash, mcpWriteHash))
