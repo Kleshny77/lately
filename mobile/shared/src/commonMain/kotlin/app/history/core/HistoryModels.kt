@@ -44,6 +44,32 @@ sealed class DiaryDayResult {
     data object Error : DiaryDayResult()
 }
 
+/** A confirmed diary entry retained by the caller for an explicit retry. */
+class DiaryEntryCommand internal constructor(
+    internal val scope: CacheScope,
+    internal val path: String,
+    internal val body: String,
+    private val expectedEntry: DiaryDayEntry,
+) {
+    internal fun matches(receipt: DiaryDayEntry): Boolean = receipt == expectedEntry
+}
+
+sealed class DiaryEntryPreparationResult {
+    data class Ready(val command: DiaryEntryCommand) : DiaryEntryPreparationResult()
+    data object AuthRequired : DiaryEntryPreparationResult()
+    data object InvalidRequest : DiaryEntryPreparationResult()
+    data object Error : DiaryEntryPreparationResult()
+}
+
+sealed class DiaryEntryWriteResult {
+    data class Accepted(val entry: DiaryDayEntry) : DiaryEntryWriteResult()
+    data object AuthRequired : DiaryEntryWriteResult()
+    data object InvalidRequest : DiaryEntryWriteResult()
+    data object IdReused : DiaryEntryWriteResult()
+    data object StaleCommand : DiaryEntryWriteResult()
+    data object Unconfirmed : DiaryEntryWriteResult()
+}
+
 /** A confirmed clarification retained by the caller for an explicit retry. */
 class DiaryClarificationCommand internal constructor(
     internal val scope: CacheScope,

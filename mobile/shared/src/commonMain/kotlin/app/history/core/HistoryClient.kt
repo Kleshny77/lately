@@ -46,6 +46,48 @@ class HistoryClient internal constructor(
             }
         }
 
+    /** Prepares an entry for the current account and server without sending it. */
+    suspend fun prepareDiaryEntry(
+        date: String,
+        entryId: String,
+        transcript: String,
+        events: List<String>,
+    ): DiaryEntryPreparationResult = serialized(onFailure = { DiaryEntryPreparationResult.Error }) {
+        val session = readSession() ?: return@serialized DiaryEntryPreparationResult.AuthRequired
+        val id = canonicalUuid(entryId)
+        if (parseCalendarDate(date) == null || id == null ||
+            transcript.length > DIARY_ENTRY_BODY_LIMIT_BYTES || !transcript.isValidConfirmedText(allowBlank = true)
+        ) {
+            return@serialized DiaryEntryPreparationResult.InvalidRequest
+        }
+
+        // UTF-16 length and the event strings' surrounding quotes bound the JSON size from below.
+        var remainingBytes = DIARY_ENTRY_BODY_LIMIT_BYTES - transcript.length
+        val snapshot = mutableListOf<String>()
+        for (event in events) {
+            if (event.length > remainingBytes - 2 || !event.isValidConfirmedText(allowBlank = true)) {
+                return@serialized DiaryEntryPreparationResult.InvalidRequest
+            }
+            remainingBytes -= event.length + 2
+            snapshot.add(event)
+        }
+        val body = encodeDiaryEntryRequest(transcript, snapshot)
+        if (body.encodeToByteArray().size > DIARY_ENTRY_BODY_LIMIT_BYTES) {
+            return@serialized DiaryEntryPreparationResult.InvalidRequest
+        }
+        val path = "/v1/diary/days/$date/entries/$id"
+        val expected = DiaryDayEntry(id, transcript, snapshot)
+        DiaryEntryPreparationResult.Ready(DiaryEntryCommand(session.scope(), path, body, expected))
+    }
+
+    /** Sends the prepared entry once. Retry an unconfirmed result with the same command. */
+    suspend fun sendDiaryEntry(command: DiaryEntryCommand): DiaryEntryWriteResult =
+        serialized(onFailure = { DiaryEntryWriteResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized DiaryEntryWriteResult.AuthRequired
+            if (session.scope() != command.scope) return@serialized DiaryEntryWriteResult.StaleCommand
+            api.sendDiaryEntry(session, command)
+        }
+
     /** Prepares the confirmed event for the current account and server without sending it. */
     suspend fun prepareDiaryClarification(
         date: String,
@@ -584,6 +626,7 @@ private const val MAX_PORTION_GRAMS = 100_000
 private const val MAX_VOICE_TRANSCRIPT_CODE_POINTS = 2_000
 private const val MAX_MEAL_NAME_CODE_POINTS = 160
 private const val MEAL_BODY_LIMIT_BYTES = 32 * 1024
+private const val DIARY_ENTRY_BODY_LIMIT_BYTES = 32 * 1024
 private const val DIARY_CLARIFICATION_BODY_LIMIT_BYTES = 4096
 
 private val mealDateFormat = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -619,10 +662,10 @@ private fun String.isValidMealDate(): Boolean {
 
 private fun String.isValidVoiceTranscript(): Boolean = isValidConfirmedText(MAX_VOICE_TRANSCRIPT_CODE_POINTS)
 
-private fun String.isValidConfirmedText(maxCodePoints: Int = Int.MAX_VALUE): Boolean {
+private fun String.isValidConfirmedText(maxCodePoints: Int = Int.MAX_VALUE, allowBlank: Boolean = false): Boolean {
     var index = 0
     var codePoints = 0
-    var hasText = false
+    var hasText = allowBlank
     while (index < length) {
         if (++codePoints > maxCodePoints) return false
         when (val unit = this[index++]) {
