@@ -45,6 +45,32 @@ sealed class DiaryDayResult {
     data object Error : DiaryDayResult()
 }
 
+/** A prepared manual day title bound to the current server and account. */
+class DiaryDayTitleCommand internal constructor(
+    internal val scope: CacheScope,
+    internal val path: String,
+    internal val body: String,
+    private val expectedTitle: String,
+) {
+    internal fun matches(title: String): Boolean = title == expectedTitle
+}
+
+sealed class DiaryDayTitlePreparationResult {
+    data class Ready(val command: DiaryDayTitleCommand) : DiaryDayTitlePreparationResult()
+    data object AuthRequired : DiaryDayTitlePreparationResult()
+    data object InvalidRequest : DiaryDayTitlePreparationResult()
+    data object Error : DiaryDayTitlePreparationResult()
+}
+
+sealed class DiaryDayTitleWriteResult {
+    data class Accepted(val title: String) : DiaryDayTitleWriteResult()
+    data object InvalidRequest : DiaryDayTitleWriteResult()
+    data object AuthRequired : DiaryDayTitleWriteResult()
+    data object Unavailable : DiaryDayTitleWriteResult()
+    data object StaleCommand : DiaryDayTitleWriteResult()
+    data object Unconfirmed : DiaryDayTitleWriteResult()
+}
+
 /** A confirmed diary entry retained by the caller for an explicit retry. */
 class DiaryEntryCommand internal constructor(
     internal val scope: CacheScope,
