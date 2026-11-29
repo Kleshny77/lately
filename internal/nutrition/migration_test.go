@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 28
+const latestNutritionTestSchema = 29
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -67,7 +67,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		pendingStockSchema, stockCountsSchema, stockAdjustmentsSchema, preparedBatchesSchema, preparedPortionsSchema,
 		householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 		manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
-		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema,
+		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -84,6 +84,42 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	return pool
+}
+
+func TestUpgradeMCPDiaryGrantFromVersionTwentyEight(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 28)
+	store := NewStore(pool)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO accounts (id) VALUES ('existing-account');
+		INSERT INTO account_identities (issuer, subject, account_id) VALUES ('issuer','subject','existing-account');
+		INSERT INTO mcp_grants (issuer, client_id, subject, account_id, resource, can_read, can_write, can_inventory_write, revoked_at)
+		VALUES ('issuer','active','subject','existing-account','resource',true,false,true,NULL),
+		       ('issuer','revoked','subject','existing-account','resource',false,true,false,clock_timestamp())`); err != nil {
+		t.Fatal(err)
+	}
+	var before string
+	if err := pool.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(g) ORDER BY client_id)::text FROM mcp_grants g`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var after string
+	var defaultOff bool
+	var version int
+	err := pool.QueryRow(ctx, `
+		SELECT jsonb_agg(to_jsonb(g) - 'diary_access' ORDER BY client_id)::text, bool_and(diary_access = 'off'),
+		       (SELECT max(version) FROM schema_migrations)
+		FROM mcp_grants g`).Scan(&after, &defaultOff, &version)
+	if err != nil || after != before || !defaultOff || version != latestNutritionTestSchema {
+		t.Fatalf("migrated grant columns changed or default access missing (version=%d, error=%v)", version, err)
+	}
+	_, err = pool.Exec(ctx, `UPDATE mcp_grants SET diary_access='unsupported' WHERE client_id='active'`)
+	var check *pgconn.PgError
+	if !errors.As(err, &check) || check.Code != "23514" {
+		t.Fatalf("unsupported diary access did not fail the database check: %v", err)
+	}
 }
 
 func snapshotBeforePreparedPortions(t *testing.T, pool *pgxpool.Pool, account string) SyncSnapshot {

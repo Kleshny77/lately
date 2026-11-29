@@ -131,6 +131,13 @@ func TestVerifyKeycloakAccessToken(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(principal, want) {
 		t.Fatalf("valid token: principal=%+v err=%v", principal, err)
 	}
+	diary := testClaims(issuer)
+	diary["scope"] = "meals:read diary:read diary:transcript:read"
+	principal, err = verifier.Verify(t.Context(), key.jwt(t, diary, "RS256"))
+	want.Scopes = []string{ScopeRead, ScopeDiaryRead, ScopeDiaryTranscriptRead}
+	if err != nil || !reflect.DeepEqual(principal, want) {
+		t.Fatalf("diary token: principal=%+v err=%v", principal, err)
+	}
 	optional := testClaims(issuer)
 	optional["aud"] = []string{testResource}
 	delete(optional, "scope")

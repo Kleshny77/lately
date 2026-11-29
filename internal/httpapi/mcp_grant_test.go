@@ -127,3 +127,65 @@ func TestMCPGrantManagement(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPDiaryGrantManagement(t *testing.T) {
+	store, pool := openStore(t, testDatabase(t))
+	sessions := accounts.NewService(pool, testIdentityProvider{}, "")
+	binding := mcpauth.GrantBinding{Issuer: "https://identity.example.test", Subject: "diary-owner",
+		ClientID: "diary-client", Resource: "https://mcp.example.test/mcp"}
+	grants := mcpauth.NewGrantStore(pool)
+	mux := http.NewServeMux()
+	mux.Handle("/", NewHandler(store, sessions))
+	mux.Handle(MCPGrantPath, NewMCPGrantManagementHandler(sessions, binding, grants))
+	mux.Handle(MCPDiaryGrantPath, NewMCPDiaryGrantManagementHandler(sessions, binding, grants))
+	owner := decode[accounts.IssuedSession](t, exchange(t, mux, binding.Subject, challengeForTest(t, mux).Nonce), http.StatusCreated)
+	other := decode[accounts.IssuedSession](t, exchange(t, mux, "other-owner", challengeForTest(t, mux).Nonce), http.StatusCreated)
+	const events = `{"access":"events"}`
+	update := func(token, body string) *httptest.ResponseRecorder {
+		response := requestWithToken(mux, token, http.MethodPut, MCPDiaryGrantPath, "", body)
+		if response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("diary grant response cached")
+		}
+		return response
+	}
+	denied := func(session string) {
+		t.Helper()
+		if got := decode[apiError](t, update(session, events), http.StatusForbidden); got != (apiError{Code: "access_denied"}) {
+			t.Fatalf("unexpected access denial: %+v", got)
+		}
+	}
+	expectUnauthorized(t, update("", "{"))
+	expectUnauthorized(t, update("synthetic-mcp-token", events))
+	denied(owner.AccessToken)
+
+	expectStatus(t, requestWithToken(mux, owner.AccessToken, http.MethodPut, MCPGrantPath, "", `{"scopes":["meals:read"]}`), http.StatusOK)
+	denied(other.AccessToken)
+	for _, test := range []struct{ field, body string }{
+		{"body", `{}`},
+		{"body", `{"Access":"events"}`},
+		{"body", `{"access":"events","access":"off"}`},
+		{"body", `{"access":"events","account_id":"other","client_id":"other","resource":"other"}`},
+		{"body", events + ` {}`},
+		{"body", events + strings.Repeat(" ", 1025-len(events))},
+		{"access", `{"access":"invalid"}`},
+		{"access", `{"access":null}`},
+		{"access", `{"access":1}`},
+	} {
+		got := decode[apiError](t, update(owner.AccessToken, test.body), http.StatusBadRequest)
+		if got != (apiError{Code: "invalid_request", Field: test.field}) {
+			t.Fatalf("unexpected response for test body %q: %+v", test.body, got)
+		}
+	}
+	for _, access := range []mcpauth.DiaryAccess{mcpauth.DiaryAccessEvents, mcpauth.DiaryAccessTranscript, mcpauth.DiaryAccessOff} {
+		body := `{"access":"` + string(access) + `"}`
+		response := update(owner.AccessToken, body+strings.Repeat(" ", 1024-len(body)))
+		if got := decode[mcpDiaryGrantAccess](t, response, http.StatusOK); got.Access != access || response.Body.String() != body+"\n" {
+			t.Fatalf("unexpected diary grant response: %+v", got)
+		}
+	}
+
+	expectStatus(t, requestWithToken(mux, owner.AccessToken, http.MethodDelete, MCPGrantPath, "", ""), http.StatusNoContent)
+	denied(owner.AccessToken)
+	expectStatus(t, requestWithToken(mux, owner.AccessToken, http.MethodDelete, logoutPath, "", ""), http.StatusNoContent)
+	expectUnauthorized(t, update(owner.AccessToken, events))
+}
