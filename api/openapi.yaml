@@ -1902,6 +1902,46 @@ paths:
           $ref: '#/components/responses/MealNotFound'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/diary/days:
+    get:
+      operationId: listDiaryDays
+      summary: Получить сохранённые дни дневника
+      description: |
+        Возвращает даты с записями владельца действующей сессии от новых к старым.
+        Для следующей страницы передайте `next_before` в параметре `before`.
+        Граница исключительная. На указанную дату может не быть записей.
+      parameters:
+        - name: before
+          in: query
+          description: В ответ входят только даты раньше указанной.
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - name: limit
+          in: query
+          description: Максимальное число дат на странице.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Даты с сохранёнными заголовками при их наличии и курсор продолжения.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiaryDaysPage'
+        '400':
+          description: Некорректная дата, лимит или строка запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: before}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/diary/days/{date}:
     get:
       operationId: getDiaryDay
@@ -2883,6 +2923,29 @@ components:
           properties:
             version: {type: string, const: '1.0'}
             start_account_linking: {type: object, additionalProperties: false}
+    DiaryDaysPage:
+      type: object
+      required: [days, next_before]
+      additionalProperties: false
+      properties:
+        days:
+          type: array
+          maxItems: 100
+          description: По одной строке на дату с записями. Для пустой страницы возвращается пустой массив.
+          items:
+            type: object
+            required: [date]
+            additionalProperties: false
+            properties:
+              date:
+                $ref: '#/components/schemas/CalendarDate'
+              title:
+                type: string
+                description: Сохранённый заголовок. Поле отсутствует, если заголовка нет.
+        next_before:
+          type: [string, 'null']
+          format: date
+          description: Последняя выданная дата при наличии продолжения. В конце null.
     DiaryDay:
       type: object
       required: [date, entries, next_after]

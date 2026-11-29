@@ -100,6 +100,7 @@ func NewHandlerWithDiary(store *nutrition.Store, sessions sessions, habitStore *
 		mux.HandleFunc("PUT /v1/habits/{id}/parts/{part_id}/completions/{date}", api.withSession(api.recordHabitPartCompletion))
 	}
 	if diaryStore != nil {
+		mux.HandleFunc("GET /v1/diary/days", api.withSession(api.listDiaryDays))
 		mux.HandleFunc("GET /v1/diary/days/{date}", api.withSession(api.getDiaryDay))
 		mux.HandleFunc("PUT /v1/diary/days/{date}/title", api.withSession(api.saveDiaryDayTitle))
 		mux.HandleFunc("PUT /v1/diary/days/{date}/entries/{entry_id}", api.withSession(api.recordDiaryEntry))
