@@ -63,6 +63,23 @@ class HistoryClient internal constructor(
         }
 
     /**
+     * Marks one completion of a simple habit. Retry a [HabitCompletionMarkResult.Unconfirmed]
+     * result with the same habit ID, completion ID and date.
+     */
+    suspend fun markHabitCompletion(habitId: String, completionId: String, date: String): HabitCompletionMarkResult =
+        serialized(onFailure = { HabitCompletionMarkResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized HabitCompletionMarkResult.AuthRequired
+            val habit = canonicalUuid(habitId) ?: return@serialized HabitCompletionMarkResult.Unavailable
+            val completion = canonicalUuid(completionId) ?: return@serialized HabitCompletionMarkResult.InvalidRequest
+            if (parseHabitCalendarDate(date) == null) return@serialized HabitCompletionMarkResult.InvalidRequest
+            try {
+                api.markHabitCompletion(session, habit, completion, date)
+            } catch (_: AuthenticationRequired) {
+                HabitCompletionMarkResult.AuthRequired
+            }
+        }
+
+    /**
      * Marks one part for a civil date. Retry an [HabitPartMarkResult.Unconfirmed] result with
      * the same habit, part and date. Call [habitDayParts] to fetch updated progress.
      */
