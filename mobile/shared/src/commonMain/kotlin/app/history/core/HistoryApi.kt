@@ -92,6 +92,27 @@ internal class HistoryApi(private val http: HttpClient) {
         return historyJson.decodeFromString(response.bodyAsText())
     }
 
+    suspend fun diaryDays(session: StoredSession, before: String?, limit: Int): DiaryDaysResult {
+        val response = http.get("${session.origin}/v1/diary/days") {
+            bearerAuth(session.token)
+            parameter("limit", limit)
+            if (before != null) parameter("before", before)
+        }
+        if (response.status == HttpStatusCode.BadRequest) return DiaryDaysResult.InvalidRequest
+        response.requireStatus(HttpStatusCode.OK)
+        val page = historyJson.decodeFromString<DiaryDaysPage>(response.bodyAsText())
+        check(page.days.size <= limit)
+        var previous = before
+        for (day in page.days) {
+            check(parseCalendarDate(day.date) != null && (previous == null || day.date < previous))
+            previous = day.date
+        }
+        if (page.nextBefore != null) {
+            check(page.days.size == limit && page.nextBefore == previous)
+        }
+        return DiaryDaysResult.Loaded(page)
+    }
+
     suspend fun diaryDay(session: StoredSession, date: String, after: String?, limit: Int): DiaryDayResult {
         val response = http.get("${session.origin}/v1/diary/days/$date") {
             bearerAuth(session.token)

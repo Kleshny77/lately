@@ -29,6 +29,22 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    /** Reads saved diary days newest first. Pass nextBefore to request the next page. */
+    suspend fun diaryDays(before: String? = null, limit: Int = 20): DiaryDaysResult =
+        serialized(onFailure = { DiaryDaysResult.Error }) {
+            val session = readSession() ?: return@serialized DiaryDaysResult.AuthRequired
+            if (limit !in 1..100 || (before != null && parseCalendarDate(before) == null)) {
+                return@serialized DiaryDaysResult.InvalidRequest
+            }
+            try {
+                api.diaryDays(session, before, limit)
+            } catch (_: AuthenticationRequired) {
+                DiaryDaysResult.AuthRequired
+            } catch (_: IOException) {
+                DiaryDaysResult.Offline
+            }
+        }
+
     /** Reads one page of the chosen diary day. Pass its nextAfter to request the next page. */
     suspend fun diaryDay(date: String, after: String? = null, limit: Int = 20): DiaryDayResult =
         serialized(onFailure = { DiaryDayResult.Error }) {
