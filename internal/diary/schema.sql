@@ -6,3 +6,6 @@ CREATE TABLE IF NOT EXISTS diary_entries (
     events text[] NOT NULL CHECK (array_position(events, NULL) IS NULL),
     PRIMARY KEY (account_id, id)
 );
+
+CREATE INDEX IF NOT EXISTS diary_entries_by_account_date_id
+    ON diary_entries (account_id, entry_date, id);
