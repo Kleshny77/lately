@@ -26,6 +26,7 @@ type mcpGrantScopes struct {
 }
 
 type mcpDiaryGrantManager interface {
+	DiaryAccess(context.Context, string, mcpauth.GrantBinding) (mcpauth.DiaryAccess, error)
 	SetDiaryAccess(context.Context, string, mcpauth.GrantBinding, mcpauth.DiaryAccess) error
 }
 
@@ -68,6 +69,21 @@ func NewMCPGrantManagementHandler(sessions sessions, binding mcpauth.GrantBindin
 // NewMCPDiaryGrantManagementHandler serves the diary setting for the configured grant.
 func NewMCPDiaryGrantManagementHandler(sessions sessions, binding mcpauth.GrantBinding, grants mcpDiaryGrantManager) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+MCPDiaryGrantPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
+		if r.URL.RawQuery != "" {
+			invalid(w, "query")
+			return
+		}
+		if !readEmptyBody(w, r) {
+			return
+		}
+		access, err := grants.DiaryAccess(r.Context(), account, binding)
+		if err != nil {
+			writeMCPGrantError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, mcpDiaryGrantAccess{Access: access})
+	}))
 	mux.HandleFunc("PUT "+MCPDiaryGrantPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
 		var input mcpDiaryGrantAccess
 		if !readMCPGrantField(w, r, "access", &input.Access) {
