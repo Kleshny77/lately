@@ -87,7 +87,7 @@ func (s *Store) RecordEntry(ctx context.Context, account string, input Entry) (E
 		if !errors.Is(err, pgx.ErrNoRows) {
 			created = err == nil
 			if created && len(saved.Events) > 0 {
-				return bumpDayTitleRevision(ctx, tx, account, day)
+				return refreshDayTitleAfterEvents(ctx, tx, account, day)
 			}
 			return err
 		}

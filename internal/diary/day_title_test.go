@@ -3,6 +3,7 @@ package diary_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -62,7 +63,8 @@ func TestDiaryDayTitleTracksConfirmedWritesAndReplays(t *testing.T) {
 	foreign := legacy
 	foreign.Events = []string{"Событие второго владельца"}
 	wantDiaryRecord(t, ctx, store, other, foreign, foreign, true)
-	expectDayTitle(t, ctx, store, other, day, diary.DayTitle{Revision: 1})
+	expectDayTitle(t, ctx, store, other, day,
+		diary.DayTitle{Revision: 1, Title: new(foreign.Events[0]), Source: new(diary.DayTitleSourceAutomatic)})
 	expectDayTitle(t, ctx, store, owner, day, diary.DayTitle{})
 
 	const title = "  Название ☀️\r\n "
@@ -82,6 +84,7 @@ func TestDiaryDayTitleTracksConfirmedWritesAndReplays(t *testing.T) {
 		t.Fatalf("changed entry reused ID: created=%t, err=%v", created, err)
 	}
 	want.Revision = 2
+	want.Title = new("Старое событие")
 	expectDayTitle(t, ctx, store, owner, day, want)
 	expectAutomaticDayTitle(t, ctx, store, owner, day, 1, "Запоздало после записи", false)
 
@@ -265,11 +268,13 @@ func TestDiaryDayTitleConcurrentManualAndEventWrites(t *testing.T) {
 		if err != nil || !created || !reflect.DeepEqual(actual, entry) {
 			t.Fatalf("confirmed event: created=%t, entry=%+v, err=%v, want %+v", created, actual, err, entry)
 		}
-		want := diary.DayTitle{Revision: initialRevision + 1}
+		want := diary.DayTitle{
+			Revision: initialRevision + 1,
+			Title:    new("Исходное событие · Новое событие"),
+			Source:   new(diary.DayTitleSourceAutomatic),
+		}
 		if applied {
 			want.Revision++
-			want.Title = new(automatic)
-			want.Source = new(diary.DayTitleSourceAutomatic)
 		}
 		expectDayTitle(t, ctx, store, owner, entry.Date, want)
 		expectAutomaticDayTitle(t, ctx, store, owner, entry.Date, initialRevision, "Запоздалый расчёт", false)
@@ -310,7 +315,7 @@ func overlapDayTitleWrites(t *testing.T, ctx context.Context, first, second func
 		}
 	})
 	secondCtx := context.WithValue(ctx, dayTitleTraceKey{}, func(sql string) {
-		if strings.Contains(sql, "WITH existing_day") {
+		if strings.Contains(sql, "WITH existing_day") || strings.Contains(sql, "RETURNING revision, source") {
 			close(secondStarted)
 		}
 	})
@@ -363,6 +368,101 @@ func TestDiaryDayTitleRejectsInvalidInput(t *testing.T) {
 		t.Fatalf("invalid title revision: %t, %v", applied, err)
 	}
 	expectDayTitle(t, ctx, store, owner, day, diary.DayTitle{})
+}
+
+func TestDiaryAutomaticTitleUsesOnlyConfirmedEventsFromItsDay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	_, pool := diaryDatabase(t, ctx)
+	store := diary.NewStore(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entry := diary.Entry{ID: id, Date: day, Transcript: "Альбом куплен утром", Events: []string{"Дома", "Встреча с командой."}}
+	foreign := diary.Entry{ID: id, Date: day, Events: []string{"Атлас другой учётной записи"}}
+	neighbor := diary.Entry{ID: "b2345678-1234-4abc-8def-1234567890ab", Date: "2024-03-01", Events: []string{"Архив городской библиотеки"}}
+	wantDiaryRecord(t, ctx, store, other, foreign, foreign, true)
+	const clarificationID = "c2345678-1234-4abc-8def-1234567890ab"
+	if created, err := store.RecordClarification(ctx, other, day, id, clarificationID, "Авиарейс в другом аккаунте"); err != nil || !created {
+		t.Fatalf("record other account's clarification: created=%t, err=%v", created, err)
+	}
+	wantDiaryRecord(t, ctx, store, owner, neighbor, neighbor, true)
+	wantDiaryRecord(t, ctx, store, owner, entry, entry, true)
+	source := new(diary.DayTitleSourceAutomatic)
+	expectDayTitle(t, ctx, store, owner, day, diary.DayTitle{Revision: 1, Title: new("Встреча с командой"), Source: source})
+
+	for _, created := range []bool{true, false} {
+		got, err := store.RecordClarification(ctx, owner, day, id, clarificationID, "Тренировка в парке")
+		if err != nil || got != created {
+			t.Fatalf("record clarification: created=%t, err=%v, want created=%t", got, err, created)
+		}
+	}
+	wantDiaryRecord(t, ctx, store, owner, entry, entry, false)
+	expectDayTitle(t, ctx, store, owner, day,
+		diary.DayTitle{Revision: 2, Title: new("Встреча с командой · Тренировка в парке"), Source: source})
+	expectDayTitle(t, ctx, store, other, day, diary.DayTitle{
+		Revision: 2, Title: new("Авиарейс в другом аккаунте · Атлас другой учётной записи"), Source: source,
+	})
+	expectDayTitle(t, ctx, store, owner, neighbor.Date, diary.DayTitle{Revision: 1, Title: new(neighbor.Events[0]), Source: source})
+}
+
+func TestDiaryAutomaticTitleReadsWholeDayAndSkipsEmptyCandidates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	_, pool := diaryDatabase(t, ctx)
+	store := diary.NewStore(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 20; i++ {
+		entry := diary.Entry{
+			ID: fmt.Sprintf("%08x-1234-4abc-8def-1234567890ab", i), Date: day,
+			Transcript: "Только расшифровка", Events: []string{},
+		}
+		wantDiaryRecord(t, ctx, store, owner, entry, entry, true)
+	}
+	expectDayTitle(t, ctx, store, owner, day, diary.DayTitle{})
+	last := diary.Entry{ID: "a2345678-1234-4abc-8def-1234567890ab", Date: day, Events: []string{"Забрал книги в библиотеке"}}
+	wantDiaryRecord(t, ctx, store, owner, last, last, true)
+	source := new(diary.DayTitleSourceAutomatic)
+	expectDayTitle(t, ctx, store, owner, day, diary.DayTitle{Revision: 1, Title: new(last.Events[0]), Source: source})
+
+	empty := diary.Entry{
+		ID: "b2345678-1234-4abc-8def-1234567890ab", Date: "2024-03-01",
+		Transcript: "Подробное описание в расшифровке", Events: []string{"", "…", "123", "☀️"},
+	}
+	wantDiaryRecord(t, ctx, store, owner, empty, empty, true)
+	expectDayTitle(t, ctx, store, owner, empty.Date, diary.DayTitle{Revision: 1})
+	const previous = "Автоматический заголовок из предыдущего расчёта"
+	expectAutomaticDayTitle(t, ctx, store, owner, empty.Date, 1, previous, true)
+	empty.ID = "c2345678-1234-4abc-8def-1234567890ab"
+	wantDiaryRecord(t, ctx, store, owner, empty, empty, true)
+	expectDayTitle(t, ctx, store, owner, empty.Date, diary.DayTitle{Revision: 3, Title: new(previous), Source: source})
+}
+
+func TestDiaryAutomaticTitleCombinesOverlappingWrites(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	config, _ := diaryDatabase(t, ctx)
+	config.ConnConfig.Tracer = dayTitleQueryTracer{}
+	store := diary.NewStore(openDiaryPool(t, ctx, config))
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	write := func(entryID, event string) func(context.Context) error {
+		return func(ctx context.Context) error {
+			_, created, err := store.RecordEntry(ctx, owner, diary.Entry{ID: entryID, Date: day, Events: []string{event}})
+			if err == nil && !created {
+				return errors.New("expected a new diary entry")
+			}
+			return err
+		}
+	}
+	overlapDayTitleWrites(t, ctx, write(id, "Тренировка в парке"),
+		write("b2345678-1234-4abc-8def-1234567890ab", "Встреча с командой"))
+	expectDayTitle(t, ctx, store, owner, day, diary.DayTitle{
+		Revision: 2, Title: new("Встреча с командой · Тренировка в парке"), Source: new(diary.DayTitleSourceAutomatic),
+	})
 }
 
 func expectDayTitle(t *testing.T, ctx context.Context, store *diary.Store, account, date string, want diary.DayTitle) {

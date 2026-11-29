@@ -48,7 +48,7 @@ func (s *Store) RecordClarification(ctx context.Context, account, date, entryID,
 		}
 		if inserted.RowsAffected() == 1 {
 			created = true
-			return bumpDayTitleRevision(ctx, tx, account, day)
+			return refreshDayTitleAfterEvents(ctx, tx, account, day)
 		}
 
 		// A conflicting request for another entry may have just committed the same key.
