@@ -39,7 +39,7 @@ func NewMCPGrantManagementHandler(sessions sessions, binding mcpauth.GrantBindin
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT "+MCPGrantPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
 		var scopes []string
-		if !readMCPGrantField(w, r, "scopes", &scopes) {
+		if !readGrantField(w, r, "scopes", &scopes) {
 			return
 		}
 		grant, err := grants.Set(r.Context(), account, binding, scopes)
@@ -86,7 +86,7 @@ func NewMCPDiaryGrantManagementHandler(sessions sessions, binding mcpauth.GrantB
 	}))
 	mux.HandleFunc("PUT "+MCPDiaryGrantPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
 		var input mcpDiaryGrantAccess
-		if !readMCPGrantField(w, r, "access", &input.Access) {
+		if !readGrantField(w, r, "access", &input.Access) {
 			return
 		}
 		if err := grants.SetDiaryAccess(r.Context(), account, binding, input.Access); err != nil {
@@ -125,7 +125,7 @@ func noStoreMCPGrantManagement(handler http.Handler) http.Handler {
 	})
 }
 
-func readMCPGrantField(w http.ResponseWriter, r *http.Request, field string, value any) bool {
+func readGrantField(w http.ResponseWriter, r *http.Request, field string, value any) bool {
 	// The default struct decoder accepts duplicate and case-insensitive keys.
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
 	open, err := decoder.Token()
