@@ -86,6 +86,24 @@ func (s *GrantStore) Set(ctx context.Context, ownerAccountID string, binding Gra
 	return grantWithScopes(accountID, read, write, inventoryWrite), nil
 }
 
+// DiaryAccess reads the owner's setting for the exact active binding.
+func (s *GrantStore) DiaryAccess(ctx context.Context, ownerAccountID string, binding GrantBinding) (DiaryAccess, error) {
+	var access DiaryAccess
+	err := s.db.QueryRow(ctx, `
+		SELECT owner_grant.diary_access
+		FROM mcp_grants AS owner_grant
+		JOIN account_identities AS identity ON identity.issuer = owner_grant.issuer
+		  AND identity.subject = owner_grant.subject AND identity.account_id = owner_grant.account_id
+		WHERE owner_grant.account_id = $1 AND owner_grant.issuer = $2 AND owner_grant.subject = $3
+		  AND owner_grant.client_id = $4 AND owner_grant.resource = $5 AND owner_grant.revoked_at IS NULL`,
+		ownerAccountID, binding.Issuer, binding.Subject, binding.ClientID, binding.Resource,
+	).Scan(&access)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrGrantDenied
+	}
+	return access, err
+}
+
 // SetDiaryAccess changes diary access on an existing active grant for the owner.
 func (s *GrantStore) SetDiaryAccess(ctx context.Context, ownerAccountID string, binding GrantBinding, access DiaryAccess) error {
 	switch access {

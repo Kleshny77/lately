@@ -1,5 +1,7 @@
 export type Session = Readonly<{ accessToken: string }>;
 
+export type DiaryAccess = "off" | "events" | "transcript";
+
 export type Meal = Readonly<{
   id: string;
   name: string;
@@ -72,6 +74,39 @@ async function request(path: string, status: number | readonly number[], init: R
 
 function bearer(session: Session) {
   return { Authorization: "Bearer " + session.accessToken };
+}
+
+async function readDiaryAccessResponse(response: Response): Promise<DiaryAccess | null> {
+  if (response.status === 403 || response.status === 404) return null;
+  const data: unknown = await response.json();
+  if (object(data) && Object.keys(data).length === 1 &&
+      (data.access === "off" || data.access === "events" || data.access === "transcript")) {
+    return data.access;
+  }
+  throw new Error("Invalid diary access response");
+}
+
+const diaryAccessPath = "/v1/mcp/grant/diary";
+
+export async function getDiaryAccess(session: Session, signal: AbortSignal): Promise<DiaryAccess | null> {
+  const response = await request(diaryAccessPath, [200, 403, 404], { headers: bearer(session), signal });
+  return readDiaryAccessResponse(response);
+}
+
+export async function setDiaryAccess(
+  session: Session,
+  access: DiaryAccess,
+  signal: AbortSignal,
+): Promise<DiaryAccess | null> {
+  const response = await request(diaryAccessPath, [200, 403, 404], {
+    method: "PUT",
+    headers: { ...bearer(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ access }),
+    signal,
+  });
+  const confirmed = await readDiaryAccessResponse(response);
+  if (confirmed !== null && confirmed !== access) throw new Error("Unexpected saved diary access");
+  return confirmed;
 }
 
 export async function signIn(credential: string, signal: AbortSignal): Promise<Session> {

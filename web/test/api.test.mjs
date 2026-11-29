@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  correctPortion, getHistory, getMeal, revokeSession, SessionRequired, signIn,
+  correctPortion, getDiaryAccess, getHistory, getMeal, revokeSession, SessionRequired, setDiaryAccess, signIn,
   validCorrectionRevision, validPortionGrams,
 } from "../src/api.ts";
 
@@ -62,6 +62,58 @@ test("handles empty history, a prepared portion without weight, and an expired s
   assert.deepEqual(await getHistory(session, signal), []);
   assert.deepEqual(await getMeal(session, id, signal), { ...oldMeal, grams: null, prepared: true });
   await assert.rejects(getHistory(session, signal), SessionRequired);
+});
+
+test("reads and explicitly saves only the diary level with the application session", async (t) => {
+  const calls = [];
+  const replies = ["off", "events", "transcript", "transcript"];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push([path, init]);
+    return Response.json({ access: replies.shift() });
+  });
+  const { signal } = new AbortController();
+  const session = { accessToken: token };
+  assert.equal(await getDiaryAccess(session, signal), "off");
+  assert.equal(await getDiaryAccess(session, signal), "events");
+  assert.equal(await setDiaryAccess(session, "transcript", signal), "transcript");
+  assert.equal(await getDiaryAccess(session, signal), "transcript");
+  const common = { cache: "no-store", credentials: "omit", redirect: "error", signal };
+  const headers = { Authorization: "Bearer " + token };
+  const read = ["/v1/mcp/grant/diary", { ...common, headers }];
+  assert.deepEqual(calls, [read, read, [
+    "/v1/mcp/grant/diary",
+    { ...common, method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: '{"access":"transcript"}' },
+  ], read]);
+});
+
+test("distinguishes inaccessible diary settings from an expired session and an unconfirmed save", async (t) => {
+  const replies = [
+    () => new Response(null, { status: 403 }),
+    () => new Response("route not found", { status: 404 }),
+    () => new Response(null, { status: 401 }),
+    () => Response.json({ access: "unknown" }),
+    () => Response.json({ access: "off", extra: 1 }),
+    () => new Response("broken JSON"),
+    () => Response.json({ access: "events" }),
+    () => { throw new TypeError("Response lost"); },
+    () => Response.json({ access: "transcript" }),
+    () => new Response(null, { status: 403 }),
+    () => new Response(null, { status: 401 }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift()());
+  const { signal } = new AbortController();
+  const session = { accessToken: token };
+  assert.equal(await getDiaryAccess(session, signal), null);
+  assert.equal(await getDiaryAccess(session, signal), null);
+  await assert.rejects(getDiaryAccess(session, signal), SessionRequired);
+  await assert.rejects(getDiaryAccess(session, signal), /Invalid diary access response/);
+  await assert.rejects(getDiaryAccess(session, signal), /Invalid diary access response/);
+  await assert.rejects(getDiaryAccess(session, signal), SyntaxError);
+  await assert.rejects(setDiaryAccess(session, "transcript", signal), /Unexpected saved diary access/);
+  await assert.rejects(setDiaryAccess(session, "transcript", signal), TypeError);
+  assert.equal(await getDiaryAccess(session, signal), "transcript");
+  assert.equal(await setDiaryAccess(session, "off", signal), null);
+  await assert.rejects(setDiaryAccess(session, "off", signal), SessionRequired);
 });
 
 const correction = Object.freeze({ mealId: id, grams: 28, revision: 1, idempotencyKey: "test-correction-1" });
