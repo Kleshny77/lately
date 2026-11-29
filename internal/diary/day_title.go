@@ -31,7 +31,11 @@ func (s *Store) DayTitle(ctx context.Context, account, date string) (DayTitle, e
 	if err != nil {
 		return DayTitle{}, err
 	}
-	return readDayTitle(s.db.QueryRow(ctx, `
+	return queryDayTitle(ctx, s.db, account, day)
+}
+
+func queryDayTitle(ctx context.Context, db dayQuerier, account string, day pgtype.Date) (DayTitle, error) {
+	return readDayTitle(db.QueryRow(ctx, `
 		SELECT COALESCE(state.revision, 0), state.title, state.source
 		FROM (
 			SELECT account_id, entry_date FROM diary_entries

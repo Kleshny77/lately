@@ -66,9 +66,9 @@ func TestDiaryClarificationAppendsInOrderAndReplays(t *testing.T) {
 	get := func(token, date string) *httptest.ResponseRecorder {
 		return requestWithToken(handler, token, http.MethodGet, "/v1/diary/days/"+date, "", "")
 	}
-	expectDiaryDay(t, get(bearer, original.Date), original.Date, []diary.Entry{want}, nil)
-	expectDiaryDay(t, get(bearer, today.Date), today.Date, []diary.Entry{today}, nil)
-	expectDiaryDay(t, get(otherBearer, foreign.Date), foreign.Date, []diary.Entry{foreign}, nil)
+	expectDiaryDay(t, get(bearer, original.Date), original.Date, []diary.Entry{want}, nil, new("Вернулся к книге 📚 Позже · Позвонил другу"))
+	expectDiaryDay(t, get(bearer, today.Date), today.Date, []diary.Entry{today}, nil, nil)
+	expectDiaryDay(t, get(otherBearer, foreign.Date), foreign.Date, []diary.Entry{foreign}, nil, new("Событие второго аккаунта"))
 
 	reopenedPool, err := pgxpool.NewWithConfig(t.Context(), pool.Config())
 	if err != nil {
@@ -139,7 +139,7 @@ func TestDiaryClarificationRequiresSessionAndValidBody(t *testing.T) {
 	expectDiaryClarificationAccepted(t, put(bearer, path, body), http.StatusCreated)
 	original.Events = []string{"  😀 \ufffd \\ud800  "}
 	page := requestWithToken(handler, bearer, http.MethodGet, diaryTestPath, "", "")
-	expectDiaryDay(t, page, original.Date, []diary.Entry{original}, nil)
+	expectDiaryDay(t, page, original.Date, []diary.Entry{original}, nil, new("😀 \ufffd \\ud800"))
 }
 
 func TestDiaryClarificationConcurrentRetryAndConflict(t *testing.T) {
@@ -188,7 +188,7 @@ func TestDiaryClarificationConcurrentRetryAndConflict(t *testing.T) {
 		last.Events = []string{"Общий ключ"}
 	}
 	page := requestWithToken(handler, bearer, http.MethodGet, diaryTestPath, "", "")
-	expectDiaryDay(t, page, first.Date, []diary.Entry{first, last}, nil)
+	expectDiaryDay(t, page, first.Date, []diary.Entry{first, last}, nil, new("Общий ключ · Одно событие"))
 }
 
 func diaryClarificationPath(date, entryID, clarificationID string) string {
