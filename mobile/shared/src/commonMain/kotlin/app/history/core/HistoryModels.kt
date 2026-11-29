@@ -27,6 +27,29 @@ data class HistoryState(
 )
 
 @Serializable
+enum class HabitKind {
+    @SerialName("simple") SIMPLE,
+    @SerialName("compound") COMPOUND,
+}
+
+@Serializable
+data class HabitListEntry(val id: String, val name: String, val kind: HabitKind)
+
+@Serializable
+data class HabitListPage(
+    val habits: List<HabitListEntry>,
+    @SerialName("next_after") val nextAfter: String?,
+)
+
+sealed class HabitListResult {
+    data class Loaded(val page: HabitListPage) : HabitListResult()
+    data object AuthRequired : HabitListResult()
+    data object InvalidRequest : HabitListResult()
+    data object Offline : HabitListResult()
+    data object Error : HabitListResult()
+}
+
+@Serializable
 enum class HabitHistoryGrouping(internal val queryValue: String) {
     @SerialName("day") DAY("day"),
     @SerialName("week") WEEK("week"),

@@ -29,6 +29,21 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    /** Reads one page of the active account's habits. Pass the returned cursor to continue. */
+    suspend fun habitList(after: String? = null, limit: Int = 50): HabitListResult =
+        serialized(onFailure = { HabitListResult.Error }) {
+            val session = readSession() ?: return@serialized HabitListResult.AuthRequired
+            if (limit !in 1..100) return@serialized HabitListResult.InvalidRequest
+            val cursor = after?.let { canonicalUuid(it) ?: return@serialized HabitListResult.InvalidRequest }
+            try {
+                api.habitList(session, cursor, limit)
+            } catch (_: AuthenticationRequired) {
+                HabitListResult.AuthRequired
+            } catch (_: IOException) {
+                HabitListResult.Offline
+            }
+        }
+
     /** Reads the active account's habit history from the server. */
     suspend fun habitHistory(
         habitId: String,
