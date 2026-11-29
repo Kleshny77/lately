@@ -113,6 +113,28 @@ internal class HistoryApi(private val http: HttpClient) {
         return DiaryDayResult.Loaded(page)
     }
 
+    suspend fun sendDiaryEntry(session: StoredSession, command: DiaryEntryCommand): DiaryEntryWriteResult {
+        val response = http.put(session.origin + command.path) {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(command.body)
+        }
+        return when (response.status) {
+            HttpStatusCode.Created, HttpStatusCode.OK -> {
+                val entry = historyJson.decodeFromString<DiaryDayEntry>(response.bodyAsText())
+                if (command.matches(entry)) DiaryEntryWriteResult.Accepted(entry) else DiaryEntryWriteResult.Unconfirmed
+            }
+            HttpStatusCode.BadRequest -> DiaryEntryWriteResult.InvalidRequest
+            HttpStatusCode.Unauthorized -> DiaryEntryWriteResult.AuthRequired
+            HttpStatusCode.Conflict -> if (response.errorCode() == "diary_entry_id_reused") {
+                DiaryEntryWriteResult.IdReused
+            } else {
+                DiaryEntryWriteResult.Unconfirmed
+            }
+            else -> DiaryEntryWriteResult.Unconfirmed
+        }
+    }
+
     suspend fun sendDiaryClarification(
         session: StoredSession,
         command: DiaryClarificationCommand,
@@ -385,6 +407,12 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 
 @Serializable
 private data class LoginRequest(val credential: String)
+
+internal fun encodeDiaryEntryRequest(transcript: String, events: List<String>): String =
+    historyJson.encodeToString(DiaryEntryRequest(transcript, events))
+
+@Serializable
+private data class DiaryEntryRequest(val transcript: String, val events: List<String>)
 
 internal fun encodeDiaryClarificationRequest(event: String): String =
     historyJson.encodeToString(DiaryClarificationRequest(event))
