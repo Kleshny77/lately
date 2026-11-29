@@ -47,9 +47,10 @@ func TestDiaryEntryWritePreservesOriginalOnReplay(t *testing.T) {
 	for _, fixture := range []struct {
 		bearer string
 		entry  diary.Entry
-	}{{bearer, original}, {otherBearer, other}} {
+		title  *string
+	}{{bearer, original, new("Ещё строка")}, {otherBearer, other, nil}} {
 		page := requestWithToken(handler, fixture.bearer, http.MethodGet, diaryTestPath, "", "")
-		expectDiaryDay(t, page, fixture.entry.Date, []diary.Entry{fixture.entry}, nil)
+		expectDiaryDay(t, page, fixture.entry.Date, []diary.Entry{fixture.entry}, nil, fixture.title)
 	}
 }
 
@@ -124,7 +125,7 @@ func TestDiaryEntryWriteConcurrentReplay(t *testing.T) {
 	expectDiaryEntryWritten(t, created, http.StatusCreated, entry)
 	expectDiaryEntryWritten(t, replayed, http.StatusOK, entry)
 	page := requestWithToken(handler, bearer, http.MethodGet, diaryTestPath, "", "")
-	expectDiaryDay(t, page, entry.Date, []diary.Entry{entry}, nil)
+	expectDiaryDay(t, page, entry.Date, []diary.Entry{entry}, nil, new("Событие"))
 }
 
 func diaryEntryPath(date, id string) string {
