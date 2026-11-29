@@ -186,6 +186,45 @@ paths:
           description: Маршрут выключен.
         '503':
           $ref: '#/components/responses/MCPGrantUnavailable'
+  /v1/mcp/grant/diary:
+    description: Доступен, когда для OAuth-профиля MCP настроен владелец.
+    put:
+      operationId: setMCPDiaryGrant
+      summary: Установить уровень доступа MCP к дневнику
+      description: |
+        Владелец меняет уровень действующего разрешения своей сессией приложения.
+        События доступны с правом OAuth `diary:read` на уровнях `events` и `transcript`.
+        Исходный текст требует уровня `transcript` и обоих прав OAuth,
+        `diary:read` и `diary:transcript:read`. Уровень `off` закрывает доступ к дневнику.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 1 КиБ с одним полем `access`.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPDiaryGrantAccess'
+      responses:
+        '200':
+          description: Сохранённый уровень доступа к дневнику.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPDiaryGrantAccess'
+        '400':
+          description: Некорректный JSON, лишние поля или недопустимый уровень.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: access}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
   /v1/sync/snapshot:
     get:
       operationId: getMealSnapshot
@@ -2650,6 +2689,15 @@ components:
             type: string
             enum: ['meals:read', 'meals:write', 'inventory:write']
           example: ['meals:read']
+    MCPDiaryGrantAccess:
+      type: object
+      required: [access]
+      additionalProperties: false
+      properties:
+        access:
+          type: string
+          enum: ['off', events, transcript]
+          example: events
     SyncCursor:
       type: string
       description: Неотрицательный курсор аккаунта от 0 до 9223372036854775807. Передаётся строкой без ведущих нулей.
@@ -3843,6 +3891,7 @@ components:
             - composition_version_id
             - revision
             - scopes
+            - access
             - fiscal_identity
             - purchased_at
             - store_name
