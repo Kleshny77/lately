@@ -65,6 +65,9 @@ def smoke(serial, port, credential):
     if result.returncode or not DEVICE_TESTS <= passed or not re.search(r"(?m)^OK \([0-9]+ tests?\)$", output):
         print(output, file=sys.stderr)
         print(errors, file=sys.stderr)
+        crash = adb(serial, "logcat", "-d", "-b", "crash", "-t", "120")
+        if crash.returncode == 0 and crash.stdout.strip():
+            print(crash.stdout.replace(credential, "[temporary demo key]"), file=sys.stderr)
         raise RuntimeError("Compose-тест истории или проверка Android-хранилища не прошли.")
     print("Android UI verified: 3 meals, 125 g, revision 2. Device tests passed.")
 
