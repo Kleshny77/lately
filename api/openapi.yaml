@@ -1757,6 +1757,47 @@ paths:
           $ref: '#/components/responses/MealNotFound'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/habits:
+    get:
+      operationId: listHabits
+      summary: Получить список привычек текущего аккаунта
+      description: |
+        Возвращает привычки по возрастанию UUID. Для следующей страницы передайте
+        `next_after` из предыдущего ответа. Курсор обозначает позицию в этом порядке.
+        Составные привычки входят в список и до даты начала.
+      parameters:
+        - name: after
+          in: query
+          description: UUID, после которого начинается страница.
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          description: Максимальное число привычек на странице.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        '200':
+          description: Привычки текущей страницы и курсор продолжения.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HabitListPage'
+        '400':
+          description: Некорректный или повторённый параметр after либо limit или повреждённая строка запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: after}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/habits/{id}:
     put:
       operationId: createSimpleHabit
@@ -2381,6 +2422,26 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    HabitListPage:
+      type: object
+      required: [habits, next_after]
+      additionalProperties: false
+      properties:
+        habits:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [id, name, kind]
+            additionalProperties: false
+            properties:
+              id: {type: string, format: uuid}
+              name: {type: string, minLength: 1, maxLength: 160}
+              kind: {type: string, enum: [simple, compound]}
+        next_after:
+          type: [string, 'null']
+          format: uuid
+          description: UUID последней выданной привычки при наличии продолжения. В конце null.
     SimpleHabit:
       type: object
       required: [id, name]
@@ -3693,6 +3754,8 @@ components:
             - Idempotency-Key
             - body
             - query
+            - after
+            - limit
             - range
             - group_by
             - name
