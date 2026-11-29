@@ -8,6 +8,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
 import io.ktor.http.content.TextContent
 import io.ktor.http.encodedPath
 import kotlinx.coroutines.CancellationException
@@ -27,6 +28,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class HistoryClientTest {
@@ -2119,9 +2121,197 @@ class HabitHistoryTest {
     }
 }
 
+class HabitPartsClientTest {
+    @Test
+    fun readsPartsAndRepeatsTheExactEmptyPutAfterALostResponse() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+
+            val beforeStart = "2024-02-28"
+            var marked = false
+            val received = mutableListOf<Pair<HttpMethod, String>>()
+            withHttp(MockEngine { request ->
+                assertEquals("127.0.0.1", request.url.host)
+                assertEquals(8080, request.url.port)
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                assertNull(request.headers["Idempotency-Key"])
+                assertIs<OutgoingContent.NoContent>(request.body)
+                assertFalse(request.url.toString().contains(token))
+                received += request.method to request.url.toString()
+                when (request.method) {
+                    HttpMethod.Get -> {
+                        assertEquals(habitPartsPath, request.url.encodedPath)
+                        assertEquals(setOf("date"), request.url.parameters.names())
+                        val day = assertNotNull(request.url.parameters.getAll("date")).single()
+                        assertTrue(day == beforeStart || day == historyDay)
+                        respond(partStatesJson(day, if (day == beforeStart) null else 2, marked && day == historyDay))
+                    }
+                    HttpMethod.Put -> {
+                        assertEquals(habitPartMarkPath, request.url.encodedPath)
+                        assertTrue(request.url.parameters.names().isEmpty())
+                        if (!marked) {
+                            marked = true
+                            throw IOException("response lost after the mark was stored")
+                        }
+                        respond("", HttpStatusCode.NoContent)
+                    }
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(partsLoaded(beforeStart, null, false), client.habitDayParts(historyHabitId, beforeStart))
+                assertEquals(partsLoaded(historyDay, 2, false), client.habitDayParts(historyHabitId.uppercase(), historyDay))
+                assertEquals(
+                    HabitPartMarkResult.Unconfirmed,
+                    client.markHabitPart(historyHabitId.uppercase(), morningPartId.uppercase(), historyDay),
+                )
+                assertEquals(
+                    HabitPartMarkResult.Accepted,
+                    client.markHabitPart(historyHabitId, morningPartId, historyDay),
+                )
+                assertEquals(
+                    HabitPartMarkResult.Accepted,
+                    client.markHabitPart(historyHabitId, morningPartId, historyDay),
+                )
+                assertEquals(partsLoaded(historyDay, 2, true), client.habitDayParts(historyHabitId, historyDay))
+                assertEquals(HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction)), client.cached())
+                assertEquals("25", cache.cursor(scope))
+                assertEquals(stored, vault.read())
+            }
+            assertEquals(
+                listOf(HttpMethod.Get, HttpMethod.Get, HttpMethod.Put, HttpMethod.Put, HttpMethod.Put, HttpMethod.Get),
+                received.map { it.first },
+            )
+            assertEquals(List(3) { "$origin$habitPartMarkPath" }, received.filter { it.first == HttpMethod.Put }.map { it.second })
+        }
+    }
+
+    @Test
+    fun doesNotSendRequestsForMissingSessionOrInvalidPathInputs() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("A missing session or invalid path input must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HabitDayPartsResult.AuthRequired, client.habitDayParts(historyHabitId, historyDay))
+                assertEquals(HabitPartMarkResult.AuthRequired, client.markHabitPart(historyHabitId, morningPartId, historyDay))
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                for (id in listOf("../another", "$historyHabitId%2Fparts", " $historyHabitId")) {
+                    assertEquals(HabitDayPartsResult.Unavailable, client.habitDayParts(id, historyDay))
+                    assertEquals(HabitPartMarkResult.Unavailable, client.markHabitPart(id, morningPartId, historyDay))
+                    assertEquals(HabitPartMarkResult.Unavailable, client.markHabitPart(historyHabitId, id, historyDay))
+                }
+                for (date in listOf("2024-02-30", "2024-2-29", "0000-02-29", "$historyDay/../completions")) {
+                    assertEquals(HabitDayPartsResult.InvalidRequest, client.habitDayParts(historyHabitId, date))
+                    assertEquals(HabitPartMarkResult.InvalidRequest, client.markHabitPart(historyHabitId, morningPartId, date))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesKnownErrorsAndKeepsUncertainWritesUnconfirmed() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            data class Case(
+                val status: HttpStatusCode?,
+                val read: HabitDayPartsResult,
+                val mark: HabitPartMarkResult,
+                val body: String = "",
+            )
+            val cases = listOf(
+                Case(HttpStatusCode.BadRequest, HabitDayPartsResult.InvalidRequest, HabitPartMarkResult.InvalidRequest),
+                Case(HttpStatusCode.Unauthorized, HabitDayPartsResult.AuthRequired, HabitPartMarkResult.AuthRequired),
+                Case(HttpStatusCode.NotFound, HabitDayPartsResult.Unavailable, HabitPartMarkResult.Unavailable),
+                Case(HttpStatusCode.Conflict, HabitDayPartsResult.NoParts, HabitPartMarkResult.Unconfirmed,
+                    """{"code":"habit_has_no_parts"}"""),
+                Case(HttpStatusCode.Conflict, HabitDayPartsResult.Error, HabitPartMarkResult.NotStarted,
+                    """{"code":"habit_not_started"}"""),
+                Case(HttpStatusCode.Conflict, HabitDayPartsResult.Error, HabitPartMarkResult.Unconfirmed, """{"code":"other"}"""),
+                Case(HttpStatusCode.Conflict, HabitDayPartsResult.Error, HabitPartMarkResult.Unconfirmed, "{"),
+                Case(null, HabitDayPartsResult.Offline, HabitPartMarkResult.Unconfirmed),
+                Case(HttpStatusCode.ServiceUnavailable, HabitDayPartsResult.Offline, HabitPartMarkResult.Unconfirmed),
+                Case(HttpStatusCode.InternalServerError, HabitDayPartsResult.Error, HabitPartMarkResult.Unconfirmed),
+                Case(HttpStatusCode.OK, HabitDayPartsResult.Error, HabitPartMarkResult.Unconfirmed, "{"),
+                Case(HttpStatusCode.OK, HabitDayPartsResult.Error, HabitPartMarkResult.Unconfirmed,
+                    partStatesJson("2024-03-01", 2, false)),
+                Case(HttpStatusCode.OK, HabitDayPartsResult.Error, HabitPartMarkResult.Unconfirmed,
+                    partStatesJson(historyDay, null, false).replace("\"goal\":null,", "")),
+            )
+            for (case in cases) {
+                withHttp(MockEngine {
+                    val status = case.status ?: throw IOException("connection interrupted")
+                    respond(case.body, status)
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    assertEquals(case.read, client.habitDayParts(historyHabitId, historyDay))
+                    assertEquals(case.mark, client.markHabitPart(historyHabitId, morningPartId, historyDay))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationDuringReadAndWrite() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            for (method in listOf(HttpMethod.Get, HttpMethod.Put)) {
+                val started = CompletableDeferred<Unit>()
+                val propagated = CompletableDeferred<Unit>()
+                withHttp(MockEngine { request ->
+                    assertEquals(method, request.method)
+                    started.complete(Unit)
+                    awaitCancellation()
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    val job = launch {
+                        try {
+                            if (method == HttpMethod.Get) {
+                                client.habitDayParts(historyHabitId, historyDay)
+                            } else {
+                                client.markHabitPart(historyHabitId, morningPartId, historyDay)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            propagated.complete(Unit)
+                            throw cancelled
+                        }
+                    }
+                    started.await()
+                    job.cancelAndJoin()
+                    assertTrue(propagated.isCompleted)
+                }
+            }
+        }
+    }
+
+    private fun partsLoaded(date: String, goal: Int?, morningDone: Boolean) = HabitDayPartsResult.Loaded(
+        HabitDayParts(date, if (morningDone) 1L else 0L, goal, listOf(
+            HabitDayPart(morningPartId, "Утро", morningDone),
+            HabitDayPart(eveningPartId, "Вечер", false),
+        )),
+    )
+
+    private fun partStatesJson(date: String, goal: Int?, morningDone: Boolean) = """
+        {"date":"$date","completed_count":${if (morningDone) 1 else 0},"goal":$goal,
+         "parts":[{"id":"$morningPartId","name":"Утро","completed":$morningDone},
+         {"id":"$eveningPartId","name":"Вечер","completed":false}]}
+    """.trimIndent()
+}
+
 private const val historyHabitId = "b91c0817-b2e0-43b6-bbb9-88ccb5c0cd83"
 private const val habitHistoryPath = "/v1/habits/$historyHabitId/history"
 private const val historyDay = "2024-02-29"
+private const val morningPartId = "6bb18080-919f-4031-9333-6ec66e28f72b"
+private const val eveningPartId = "1d00e782-c77b-45d6-b898-a97867ac8f3e"
+private const val habitPartsPath = "/v1/habits/$historyHabitId/parts"
+private const val habitPartMarkPath = "$habitPartsPath/$morningPartId/completions/$historyDay"
 
 private class TestVault : SessionVault {
     private var stored: String? = null

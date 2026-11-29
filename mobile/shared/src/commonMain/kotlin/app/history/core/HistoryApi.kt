@@ -10,6 +10,7 @@ import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.request.patch
 import io.ktor.client.request.post
+import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
@@ -115,6 +116,39 @@ internal class HistoryApi(private val http: HttpClient) {
         return HabitHistoryResult.Loaded(history)
     }
 
+    suspend fun habitDayParts(session: StoredSession, habitId: String, date: String): HabitDayPartsResult {
+        val response = http.get("${session.origin}/v1/habits/$habitId/parts") {
+            bearerAuth(session.token)
+            parameter("date", date)
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return HabitDayPartsResult.InvalidRequest
+            HttpStatusCode.NotFound -> return HabitDayPartsResult.Unavailable
+            HttpStatusCode.Conflict -> {
+                if (response.habitPartsErrorCode() == "habit_has_no_parts") return HabitDayPartsResult.NoParts
+            }
+        }
+        response.requireStatus(HttpStatusCode.OK)
+        val day = historyJson.decodeFromString<HabitDayParts>(response.bodyAsText())
+        check(day.date == date)
+        return HabitDayPartsResult.Loaded(day)
+    }
+
+    suspend fun markHabitPart(session: StoredSession, habitId: String, partId: String, date: String): HabitPartMarkResult {
+        val response = http.put("${session.origin}/v1/habits/$habitId/parts/$partId/completions/$date") {
+            bearerAuth(session.token)
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return HabitPartMarkResult.InvalidRequest
+            HttpStatusCode.NotFound -> return HabitPartMarkResult.Unavailable
+            HttpStatusCode.Conflict -> {
+                if (response.habitPartsErrorCode() == "habit_not_started") return HabitPartMarkResult.NotStarted
+            }
+        }
+        response.requireStatus(HttpStatusCode.NoContent)
+        return HabitPartMarkResult.Accepted
+    }
+
     suspend fun createMealFromVoice(session: StoredSession, command: VoiceMealCommand): MealEntry {
         if (!isValidOperationKey(command.idempotencyKey)) {
             throw MealCreationRejected(MealCreationRejection.INVALID_REQUEST)
@@ -192,6 +226,12 @@ internal class HistoryApi(private val http: HttpClient) {
 }
 
 private val goalTotalFormat = Regex("0|[1-9][0-9]*")
+
+private suspend fun HttpResponse.habitPartsErrorCode(): String =
+    historyJson.decodeFromString<HabitPartsError>(bodyAsText()).code
+
+@Serializable
+private data class HabitPartsError(val code: String)
 
 private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
     if (status == HttpStatusCode.Unauthorized) throw AuthenticationRequired()
