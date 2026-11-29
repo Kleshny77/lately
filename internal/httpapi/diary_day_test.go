@@ -41,19 +41,25 @@ func TestDiaryDayPagesAndOwnership(t *testing.T) {
 	for _, entry := range []diary.Entry{sameID, foreignCursor} {
 		recordDiaryFixture(t, store, "other-account", entry)
 	}
+	const title = "Читал «Книгу»"
+	const otherTitle = "  Заголовок другого аккаунта\n "
+	if _, err := store.SaveManualDayTitle(t.Context(), "other-account", diaryTestDay, otherTitle); err != nil {
+		t.Fatal(err)
+	}
 	get := func(path string) *httptest.ResponseRecorder {
 		return requestWithToken(handler, bearer, http.MethodGet, path, "", "")
 	}
 
-	expectDiaryDay(t, get(diaryTestPath+"?limit=1&account_id=other-account"), diaryTestDay, []diary.Entry{first}, new(first.ID))
-	expectDiaryDay(t, get(diaryTestPath+"?limit=1&after="+strings.ToUpper(first.ID)), diaryTestDay, []diary.Entry{last}, nil)
-	expectDiaryDay(t, get(diaryTestPath+"?limit=1&after="+foreignCursor.ID), diaryTestDay, []diary.Entry{last}, nil)
-	expectDiaryDay(t, get(diaryTestPath+"?limit=2"), diaryTestDay, []diary.Entry{first, last}, nil)
-	expectDiaryDay(t, get("/v1/diary/days/2024-03-01"), anotherDay.Date, []diary.Entry{anotherDay}, nil)
-	expectDiaryDay(t, get("/v1/diary/days/2024-02-28"), "2024-02-28", nil, nil)
+	expectDiaryDay(t, get(diaryTestPath+"?limit=1&account_id=other-account"), diaryTestDay, []diary.Entry{first}, new(first.ID), new(title))
+	expectDiaryDay(t, get(diaryTestPath+"?limit=1&after="+strings.ToUpper(first.ID)), diaryTestDay, []diary.Entry{last}, nil, new(title))
+	expectDiaryDay(t, get(diaryTestPath+"?limit=1&after="+foreignCursor.ID), diaryTestDay, []diary.Entry{last}, nil, new(title))
+	expectDiaryDay(t, get(diaryTestPath+"?limit=1&after="+last.ID), diaryTestDay, nil, nil, new(title))
+	expectDiaryDay(t, get(diaryTestPath+"?limit=2"), diaryTestDay, []diary.Entry{first, last}, nil, new(title))
+	expectDiaryDay(t, get("/v1/diary/days/2024-03-01"), anotherDay.Date, []diary.Entry{anotherDay}, nil, nil)
+	expectDiaryDay(t, get("/v1/diary/days/2024-02-28"), "2024-02-28", nil, nil, nil)
 	otherBearer := loginAs("other-account")
 	otherDay := requestWithToken(handler, otherBearer, http.MethodGet, diaryTestPath+"?account_id="+owner, "", "")
-	expectDiaryDay(t, otherDay, diaryTestDay, []diary.Entry{sameID, foreignCursor}, nil)
+	expectDiaryDay(t, otherDay, diaryTestDay, []diary.Entry{sameID, foreignCursor}, nil, new(otherTitle))
 
 	snapshot := decode[map[string]any](t, get("/v1/sync/snapshot"), http.StatusOK)
 	if !reflect.DeepEqual(snapshot, map[string]any{"cursor": "0", "meals": []any{}}) {
@@ -71,9 +77,9 @@ func TestDiaryDayDefaultLimit(t *testing.T) {
 		entries = append(entries, entry)
 	}
 	response := requestWithToken(handler, bearer, http.MethodGet, diaryTestPath, "", "")
-	expectDiaryDay(t, response, diaryTestDay, entries[:20], new(entries[19].ID))
+	expectDiaryDay(t, response, diaryTestDay, entries[:20], new(entries[19].ID), nil)
 	response = requestWithToken(handler, bearer, http.MethodGet, diaryTestPath+"?limit=100", "", "")
-	expectDiaryDay(t, response, diaryTestDay, entries, nil)
+	expectDiaryDay(t, response, diaryTestDay, entries, nil, nil)
 }
 
 func TestDiaryDaySessionScopeAndRequestValidation(t *testing.T) {
@@ -127,10 +133,51 @@ func TestDiaryDaySessionScopeAndRequestValidation(t *testing.T) {
 		w := requestWithToken(handler, bearer, http.MethodGet, test.path, "", "")
 		expectHabitCompletionError(t, w, http.StatusBadRequest, apiError{Code: "invalid_request", Field: test.field})
 	}
-	expectDiaryDay(t, requestWithToken(handler, bearer, http.MethodGet, diaryTestPath, "", ""), diaryTestDay, []diary.Entry{record}, nil)
+	expectDiaryDay(t, requestWithToken(handler, bearer, http.MethodGet, diaryTestPath, "", ""), diaryTestDay, []diary.Entry{record}, nil, nil)
 	expectStatus(t, requestWithToken(handler, bearer, http.MethodDelete, logoutPath, "", ""), http.StatusNoContent)
 	expectUnauthorized(t, requestWithToken(handler, bearer, http.MethodGet, diaryTestPath, "", ""))
-	expectDiaryDay(t, requestWithToken(handler, second, http.MethodGet, diaryTestPath, "", ""), diaryTestDay, []diary.Entry{record}, nil)
+	expectDiaryDay(t, requestWithToken(handler, second, http.MethodGet, diaryTestPath, "", ""), diaryTestDay, []diary.Entry{record}, nil, nil)
+}
+
+func TestDiaryDayTitleFollowsClarificationAndPreservesManualTitle(t *testing.T) {
+	store, _, handler, loginAs := setupDiaryDayHTTP(t)
+	bearer := loginAs(owner)
+	ctx := t.Context()
+	yesterday := diary.Entry{ID: diaryTestID, Date: diaryTestDay, Events: []string{"Встреча с командой"}}
+	today := diary.Entry{ID: "c2345678-1234-4abc-8def-1234567890ab", Date: "2024-03-01", Events: []string{"Забрал книги в библиотеке"}}
+	recordDiaryFixture(t, store, owner, yesterday)
+	recordDiaryFixture(t, store, owner, today)
+	get := func(date string) *httptest.ResponseRecorder {
+		return requestWithToken(handler, bearer, http.MethodGet, "/v1/diary/days/"+date, "", "")
+	}
+	clarify := func(id, event string) {
+		t.Helper()
+		path := diaryClarificationPath(yesterday.Date, yesterday.ID, id)
+		response := requestWithToken(handler, bearer, http.MethodPut, path, "", clarificationBody(t, event))
+		expectDiaryClarificationAccepted(t, response, http.StatusCreated)
+		yesterday.Events = append(yesterday.Events, event)
+	}
+
+	expectDiaryDay(t, get(yesterday.Date), yesterday.Date, []diary.Entry{yesterday}, nil, new("Встреча с командой"))
+	expectDiaryDay(t, get(today.Date), today.Date, []diary.Entry{today}, nil, new("Забрал книги в библиотеке"))
+	clarify(firstClarificationID, "Тренировка в парке")
+	expectDiaryDay(t, get(yesterday.Date), yesterday.Date, []diary.Entry{yesterday}, nil, new("Встреча с командой · Тренировка в парке"))
+	expectDiaryDay(t, get(today.Date), today.Date, []diary.Entry{today}, nil, new("Забрал книги в библиотеке"))
+
+	beforeManual, err := store.DayTitle(ctx, owner, yesterday.Date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const manual = "  Моё название\r\n "
+	if _, err := store.SaveManualDayTitle(ctx, owner, yesterday.Date, manual); err != nil {
+		t.Fatal(err)
+	}
+	clarify(secondClarificationID, "Подготовил созвон")
+	if applied, err := store.ApplyAutomaticDayTitle(ctx, owner, yesterday.Date, beforeManual.Revision, "Запоздалое название"); err != nil || applied {
+		t.Fatalf("apply stale automatic title: applied=%t, err=%v", applied, err)
+	}
+	expectDiaryDay(t, get(yesterday.Date), yesterday.Date, []diary.Entry{yesterday}, nil, new(manual))
+	expectDiaryDay(t, get(today.Date), today.Date, []diary.Entry{today}, nil, new("Забрал книги в библиотеке"))
 }
 
 func setupDiaryDayHTTP(t *testing.T) (*diary.Store, *pgxpool.Pool, http.Handler, func(string) string) {
@@ -164,7 +211,7 @@ func recordDiaryFixture(t *testing.T, store *diary.Store, account string, entry 
 	}
 }
 
-func expectDiaryDay(t *testing.T, response *httptest.ResponseRecorder, date string, entries []diary.Entry, after *string) {
+func expectDiaryDay(t *testing.T, response *httptest.ResponseRecorder, date string, entries []diary.Entry, after, title *string) {
 	t.Helper()
 	items := make([]any, len(entries))
 	for i, entry := range entries {
@@ -177,6 +224,9 @@ func expectDiaryDay(t *testing.T, response *httptest.ResponseRecorder, date stri
 	want := map[string]any{"date": date, "entries": items, "next_after": nil}
 	if after != nil {
 		want["next_after"] = *after
+	}
+	if title != nil {
+		want["title"] = *title
 	}
 	got := decode[map[string]any](t, response, http.StatusOK)
 	if !reflect.DeepEqual(got, want) || response.Header().Get("Cache-Control") != "no-store" {

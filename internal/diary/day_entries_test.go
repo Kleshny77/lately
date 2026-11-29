@@ -94,5 +94,69 @@ func TestDayEntriesRejectsInvalidDateCursorAndLimit(t *testing.T) {
 		if _, err := store.DayEntries(t.Context(), owner, test.date, test.after, test.limit); !errors.Is(err, test.want) {
 			t.Fatalf("invalid page parameters returned %v, want %v", err, test.want)
 		}
+		if _, _, err := store.DayEntriesWithTitle(t.Context(), owner, test.date, test.after, test.limit); !errors.Is(err, test.want) {
+			t.Fatalf("invalid titled page parameters returned %v, want %v", err, test.want)
+		}
+	}
+}
+
+func TestDayEntriesWithTitleUsesOneSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	config, pool := diaryDatabase(t, ctx)
+	writer := diary.NewStore(pool)
+	if err := writer.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entry := diary.Entry{ID: id, Date: day, Events: []string{"Встреча с командой"}}
+	wantDiaryRecord(t, ctx, writer, owner, entry, entry, true)
+
+	config.ConnConfig.Tracer = dayTitleQueryTracer{}
+	reader := diary.NewStore(openDiaryPool(t, ctx, config))
+	titleQueryStarted := make(chan struct{})
+	releaseRead := make(chan struct{})
+	readCtx := context.WithValue(ctx, dayTitleTraceKey{}, func(sql string) {
+		if strings.Contains(sql, "LEFT JOIN diary_day_titles") {
+			close(titleQueryStarted)
+			select {
+			case <-releaseRead:
+			case <-ctx.Done():
+			}
+		}
+	})
+	type result struct {
+		page  diary.DayEntriesPage
+		title *string
+		err   error
+	}
+	resultChannel := make(chan result, 1)
+	go func() {
+		page, title, err := reader.DayEntriesWithTitle(readCtx, owner, day, nil, 1)
+		resultChannel <- result{page, title, err}
+	}()
+	select {
+	case <-titleQueryStarted:
+	case actual := <-resultChannel:
+		t.Fatalf("read did not reach the title query: %v", actual.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	const event = "Тренировка в парке"
+	if created, err := writer.RecordClarification(ctx, owner, day, entry.ID, "b2345678-1234-4abc-8def-1234567890ab", event); err != nil || !created {
+		t.Fatalf("clarification between the read statements: created=%t, err=%v", created, err)
+	}
+	close(releaseRead)
+
+	previous := <-resultChannel
+	want := diary.DayEntriesPage{Entries: []diary.Entry{entry}}
+	if previous.err != nil || !reflect.DeepEqual(previous.page, want) || previous.title == nil ||
+		*previous.title != "Встреча с командой" {
+		t.Fatalf("changes escaped the original snapshot: %+v", previous)
+	}
+	want.Entries[0].Events = append(want.Entries[0].Events, event)
+	current, title, err := reader.DayEntriesWithTitle(ctx, owner, day, nil, 1)
+	if err != nil || !reflect.DeepEqual(current, want) || title == nil ||
+		*title != "Встреча с командой · Тренировка в парке" {
+		t.Fatalf("new snapshot: page=%+v, title=%v, err=%v", current, title, err)
 	}
 }
