@@ -44,7 +44,8 @@ func queryDayTitle(ctx context.Context, db dayQuerier, account string, day pgtyp
 		LEFT JOIN diary_day_titles AS state USING (account_id, entry_date)`, account, day))
 }
 
-// SaveManualDayTitle sets the owner's title for a day and advances its revision.
+// SaveManualDayTitle sets the owner's title for a day. An exact repeat of the
+// current manual title leaves the revision unchanged.
 func (s *Store) SaveManualDayTitle(ctx context.Context, account, date, title string) (DayTitle, error) {
 	day, err := parseDayTitle(date, title)
 	if err != nil {
@@ -57,7 +58,11 @@ func (s *Store) SaveManualDayTitle(ctx context.Context, account, date, title str
 		}
 		var err error
 		saved, err = readDayTitle(tx.QueryRow(ctx, `
-			UPDATE diary_day_titles SET title = $3, source = 'manual', revision = revision + 1
+			UPDATE diary_day_titles SET title = $3, source = 'manual',
+				revision = CASE
+					WHEN title IS DISTINCT FROM $3 OR source IS DISTINCT FROM 'manual' THEN revision + 1
+					ELSE revision
+				END
 			WHERE account_id = $1 AND entry_date = $2
 			RETURNING revision, title, source`, account, day, title))
 		return err

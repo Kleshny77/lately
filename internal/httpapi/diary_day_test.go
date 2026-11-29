@@ -169,14 +169,16 @@ func TestDiaryDayTitleFollowsClarificationAndPreservesManualTitle(t *testing.T) 
 		t.Fatal(err)
 	}
 	const manual = "  Моё название\r\n "
-	if _, err := store.SaveManualDayTitle(ctx, owner, yesterday.Date, manual); err != nil {
-		t.Fatal(err)
-	}
+	expectDiaryDayTitleResponse(t, putDiaryDayTitle(t, handler, bearer, yesterday.Date, manual), manual)
 	clarify(secondClarificationID, "Подготовил созвон")
+	late := diary.Entry{ID: "f2345678-1234-4abc-8def-1234567890ab", Date: yesterday.Date, Events: []string{"Подвёл итог встречи"}}
+	created := requestWithToken(handler, bearer, http.MethodPut, diaryEntryPath(late.Date, late.ID), "",
+		diaryEntryBody(t, late.Transcript, late.Events))
+	expectDiaryEntryWritten(t, created, http.StatusCreated, late)
 	if applied, err := store.ApplyAutomaticDayTitle(ctx, owner, yesterday.Date, beforeManual.Revision, "Запоздалое название"); err != nil || applied {
 		t.Fatalf("apply stale automatic title: applied=%t, err=%v", applied, err)
 	}
-	expectDiaryDay(t, get(yesterday.Date), yesterday.Date, []diary.Entry{yesterday}, nil, new(manual))
+	expectDiaryDay(t, get(yesterday.Date), yesterday.Date, []diary.Entry{yesterday, late}, nil, new(manual))
 	expectDiaryDay(t, get(today.Date), today.Date, []diary.Entry{today}, nil, new("Забрал книги в библиотеке"))
 }
 
