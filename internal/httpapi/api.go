@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"lately/internal/accounts"
+	"lately/internal/diary"
 	"lately/internal/habits"
 	"lately/internal/nutrition"
 )
@@ -26,6 +27,7 @@ type sessions interface {
 type api struct {
 	store           *nutrition.Store
 	habitStore      *habits.Store
+	diaryStore      *diary.Store
 	sessions        sessions
 	nutrientSources []nutrition.ExternalNutrientSource
 }
@@ -47,7 +49,11 @@ func NewHandlerWithNutrientSource(store *nutrition.Store, sessions sessions, nut
 }
 
 func NewHandlerWithHabits(store *nutrition.Store, sessions sessions, habitStore *habits.Store, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
-	api := api{store: store, habitStore: habitStore, sessions: sessions, nutrientSources: nutrientSources}
+	return NewHandlerWithDiary(store, sessions, habitStore, nil, nutrientSources...)
+}
+
+func NewHandlerWithDiary(store *nutrition.Store, sessions sessions, habitStore *habits.Store, diaryStore *diary.Store, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
+	api := api{store: store, habitStore: habitStore, diaryStore: diaryStore, sessions: sessions, nutrientSources: nutrientSources}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/auth/challenges", api.challenge)
 	mux.HandleFunc("POST /v1/auth/sessions", api.login)
@@ -92,6 +98,9 @@ func NewHandlerWithHabits(store *nutrition.Store, sessions sessions, habitStore 
 		mux.HandleFunc("GET /v1/habits/{id}/parts", api.withSession(api.getHabitDayParts))
 		mux.HandleFunc("PUT /v1/habits/{id}/completions/{completion_id}", api.withSession(api.recordHabitCompletion))
 		mux.HandleFunc("PUT /v1/habits/{id}/parts/{part_id}/completions/{date}", api.withSession(api.recordHabitPartCompletion))
+	}
+	if diaryStore != nil {
+		mux.HandleFunc("GET /v1/diary/days/{date}", api.withSession(api.getDiaryDay))
 	}
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
