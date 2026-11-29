@@ -72,6 +72,12 @@ jobs:
         shell: bash
         run: |
           image='system-images;android-35;google_apis;x86_64'
+          # App and test APKs are already built. Free space for the fresh AVD on this disposable runner.
+          for ndk in "$ANDROID_HOME"/ndk/*; do
+            if [[ -f "$ndk/source.properties" ]]; then
+              sdkmanager --uninstall "ndk;${ndk##*/}"
+            fi
+          done
           sdkmanager --install emulator "$image"
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           export ANDROID_USER_HOME="$RUNNER_TEMP/android-demo"
@@ -79,10 +85,7 @@ jobs:
           export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
           mkdir -p "$ANDROID_AVD_HOME"
           printf 'no\n' | avdmanager create avd --name lately-demo --package "$image" --device pixel_6
-          # This disposable AVD only installs the demo APK and its test APK.
-          avd_config="$ANDROID_AVD_HOME/lately-demo.avd/config.ini"
-          sed -i '/^disk\.dataPartition\.size=/d' "$avd_config"
-          printf '\ndisk.dataPartition.size=2048M\n' >> "$avd_config"
+          df -h "$ANDROID_AVD_HOME"
           "$ANDROID_HOME/emulator/emulator" @lately-demo -port 5554 -no-window -no-audio \
             -no-snapshot -no-boot-anim -no-metrics -gpu swiftshader > "$RUNNER_TEMP/android-emulator.log" 2>&1 &
           emulator_pid=$!
