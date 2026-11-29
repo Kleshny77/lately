@@ -195,6 +195,8 @@ func TestOAuthMCPDiaryDay(t *testing.T) {
 		t.Fatal(err)
 	}
 	rest := NewHandlerWithDiary(nutritionStore, sessions, nil, store)
+	expectUnauthorized(t, requestWithToken(rest, "both", http.MethodPut, diaryEntryPath(day, first.ID), "",
+		diaryEntryBody(t, first.Transcript, first.Events)))
 	path := diaryClarificationPath(day, first.ID, firstClarificationID)
 	body := clarificationBody(t, clarification)
 	expectUnauthorized(t, requestWithToken(rest, "both", http.MethodPut, path, "", body))

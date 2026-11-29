@@ -1950,6 +1950,77 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/diary/days/{date}/entries/{entry_id}:
+    put:
+      operationId: recordDiaryEntry
+      summary: Сохранить подтверждённую запись дневника
+      description: |
+        Сохраняет расшифровку и события в аккаунте владельца действующей сессии Lately.
+        Точный повтор возвращает исходную запись. Уточнения доступны при чтении дня.
+      parameters:
+        - name: date
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - name: entry_id
+          in: path
+          required: true
+          description: UUID записи, уникальный в аккаунте.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        description: JSON в UTF-8 размером до 32 КиБ. Текст сохраняется дословно. Символ NUL и непарные суррогаты запрещены.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transcript, events]
+              additionalProperties: false
+              properties:
+                transcript:
+                  type: string
+                  description: Исходная расшифровка. Допустима пустая строка.
+                events:
+                  type: array
+                  items: {type: string}
+                  description: Подтверждённые события в исходном порядке. Допустимы пустой список и повторы.
+      responses:
+        '200':
+          description: Исходная запись при точном повторе.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiaryEntry'
+        '201':
+          description: Новая запись дневника.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiaryEntry'
+        '400':
+          description: Некорректная дата, UUID или тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: transcript}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: UUID уже использован в аккаунте с другой датой, расшифровкой или списком событий.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: diary_entry_id_reused}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/diary/days/{date}/entries/{entry_id}/clarifications/{clarification_id}:
     put:
       operationId: recordDiaryClarification
@@ -2759,22 +2830,24 @@ components:
           type: array
           maxItems: 100
           items:
-            type: object
-            required: [id, transcript, events]
-            additionalProperties: false
-            properties:
-              id: {type: string, format: uuid}
-              transcript:
-                type: string
-                description: Исходный текст расшифровки.
-              events:
-                type: array
-                items: {type: string}
-                description: Подтверждённые события в сохранённом порядке, включая повторы.
+            $ref: '#/components/schemas/DiaryEntry'
         next_after:
           type: [string, 'null']
           format: uuid
           description: UUID последней выданной записи при наличии продолжения. В конце null.
+    DiaryEntry:
+      type: object
+      required: [id, transcript, events]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        transcript:
+          type: string
+          description: Исходный текст расшифровки.
+        events:
+          type: array
+          items: {type: string}
+          description: Подтверждённые события в сохранённом порядке, включая повторы.
     HabitListPage:
       type: object
       required: [habits, next_after]
