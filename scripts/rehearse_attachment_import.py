@@ -172,7 +172,10 @@ def restore_and_verify(archive, restored, attachment, stored_id):
 
 
 def rehearse(export, *, verify_backup_restore=False):
-    attachment = attachment_for_rehearsal(export)
+    return rehearse_original(attachment_for_rehearsal(export), verify_backup_restore=verify_backup_restore)
+
+
+def rehearse_original(attachment, *, verify_backup_restore=False):
     restore_ms = None
     with TemporaryDirectory(prefix="attachment-rehearsal-") as work:
         database = Path(work) / "attachments.sqlite3"

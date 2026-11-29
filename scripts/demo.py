@@ -153,14 +153,15 @@ class Demo:
         port = self.start_api(binary, credential, self.directory / "server.log")
         return port, binary, credential, postgres_env
 
-    def run(self, web_node, check=False, *, check_meal_import=False):
+    def run(self, web_node, check=False, *, check_meal_import=False, check_linked_import=False):
         port, binary, credential, postgres_env = self.start_backend()
-        if check_meal_import:
+        if check_meal_import or check_linked_import:
             def restart():
                 restarted_port = self.restart_backend(binary, credential, postgres_env)
                 return self.request_for(restarted_port)
 
-            return verify_demo_meal_import(self.request_for(port), credential, restart)
+            verify = verify_demo_linked_import if check_linked_import else verify_demo_meal_import
+            return verify(self.request_for(port), credential, restart)
         today, yesterday = self.seed(port, credential)
         web_log = self.directory / "web.log"
         if web_node is not None:
@@ -520,12 +521,40 @@ def verify_demo_meal_import(request, credential, restart):
         raise DemoError(str(error)) from None
 
 
+def verify_demo_linked_import(request, credential, restart):
+    from demo_linked_import import AuditError, apply_chain, expect, prepare_plan, verify_destination, verify_original
+
+    try:
+        commands, attachment = prepare_plan()
+        first_token = sign_in(request, credential, expected_account="local-development")
+        expect(request("GET", SNAPSHOT_PATH, 200, token=first_token), {"cursor": "0", "meals": []},
+               "Для связанного импорта нужен пустой демостенд.")
+        initial = apply_chain(request, first_token, commands)
+        verify_destination(request, first_token, initial)
+        verify_session_revoked(request, first_token)
+
+        request = restart()
+        token = sign_in(request, credential, expected_account="local-development")
+        if token == first_token:
+            raise DemoError("Для повтора связанного импорта ожидалась новая сессия.")
+        verify_destination(request, token, initial)
+        replayed = apply_chain(request, token, commands, prior=initial)
+        verify_destination(request, token, replayed)
+        verify_session_revoked(request, token)
+        return verify_original(attachment, replayed["meal"]["id"])
+    except AuditError as error:
+        raise DemoError(str(error)) from None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Локальный демостенд Lately")
     parser.add_argument("--web", action="store_true", help="запустить веб на http://127.0.0.1:5174")
     parser.add_argument("--check", action="store_true", help="проверить демостенд и остановить запущенные процессы")
     parser.add_argument("--check-meal-import", action="store_true", help="проверить повтор импорта после перезапуска")
+    parser.add_argument("--check-linked-import", action="store_true", help="проверить связанный импорт приёма, остатка и оригинала")
     options = parser.parse_args(argv)
+    if options.check_linked_import and (options.check or options.web or options.check_meal_import):
+        parser.error("--check-linked-import запускается отдельно")
     if options.check_meal_import and (options.check or options.web):
         parser.error("--check-meal-import запускается отдельно")
     stop = SimpleNamespace(requested=False)
@@ -544,7 +573,9 @@ def main(argv=None):
             if shutil.which(tool) is None:
                 raise DemoError(f"Нужен {tool} в PATH")
         demo = Demo(stop)
-        if options.check_meal_import:
+        if options.check_linked_import:
+            report = demo.run(web_node, check_linked_import=True)
+        elif options.check_meal_import:
             report = demo.run(web_node, check_meal_import=True)
         else:
             report = demo.run(web_node, check=options.check)
@@ -556,7 +587,7 @@ def main(argv=None):
     finally:
         if demo is not None and not demo.close():
             status = 1
-    if (options.check or options.check_meal_import) and status == 0:
+    if (options.check or options.check_meal_import or options.check_linked_import) and status == 0:
         if stop.requested:
             print("Проверка демостенда прервана", file=sys.stderr)
             return 1
