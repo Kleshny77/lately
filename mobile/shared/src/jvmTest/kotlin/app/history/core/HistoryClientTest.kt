@@ -1964,6 +1964,180 @@ class HistoryClientTest {
     }
 }
 
+class HabitListClientTest {
+    private val simpleId = "a1000000-1234-4abc-8def-1234567890ab"
+    private val compoundId = "b1000000-1234-4abc-8def-1234567890ab"
+    private val simple = """{"id":"$simpleId","name":"Крем для рук","kind":"simple"}"""
+    private val compound = """{"id":"$compoundId","name":"Зубы","kind":"compound"}"""
+
+    @Test
+    fun readsPagesOnDemandAndLeavesLocalStateUntouched() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            val requests = mutableListOf<Pair<String, String?>>()
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Get, request.method)
+                assertEquals("/v1/habits", request.url.encodedPath)
+                assertEquals("127.0.0.1", request.url.host)
+                assertEquals(8080, request.url.port)
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                assertIs<OutgoingContent.NoContent>(request.body)
+                val limit = assertNotNull(request.url.parameters.getAll("limit")).single()
+                val after = request.url.parameters.getAll("after")?.single()
+                assertEquals(if (after == null) setOf("limit") else setOf("limit", "after"), request.url.parameters.names())
+                requests += limit to after
+                when {
+                    after == null && limit == "1" -> respond(pageJson(listOf(simple), simpleId))
+                    after == null && limit == "2" -> respond(pageJson(listOf(simple, compound)))
+                    after == simpleId -> respond(pageJson(listOf(compound)))
+                    after == compoundId -> respond(pageJson(emptyList()))
+                    else -> error("Unexpected list cursor")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val first = assertIs<HabitListResult.Loaded>(client.habitList(limit = 1)).page
+                assertEquals(HabitListPage(listOf(HabitListEntry(simpleId, "Крем для рук", HabitKind.SIMPLE)), simpleId), first)
+                assertEquals(listOf<Pair<String, String?>>("1" to null), requests)
+                val cursor = assertNotNull(first.nextAfter).uppercase()
+                assertEquals(
+                    HabitListResult.Loaded(HabitListPage(listOf(HabitListEntry(compoundId, "Зубы", HabitKind.COMPOUND)), null)),
+                    client.habitList(after = cursor, limit = 1),
+                )
+                assertEquals(listOf("1" to null, "1" to simpleId), requests)
+                assertEquals(HabitListResult.Loaded(HabitListPage(emptyList(), null)), client.habitList(after = compoundId))
+                assertEquals(
+                    HabitListResult.Loaded(HabitListPage(listOf(
+                        HabitListEntry(simpleId, "Крем для рук", HabitKind.SIMPLE),
+                        HabitListEntry(compoundId, "Зубы", HabitKind.COMPOUND),
+                    ), null)),
+                    client.habitList(limit = 2),
+                )
+                assertEquals(listOf("1" to null, "1" to simpleId, "50" to compoundId, "2" to null), requests)
+                assertEquals(
+                    HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction)),
+                    client.cached(),
+                )
+                assertEquals("25", cache.cursor(scope))
+                assertEquals(stored, vault.read())
+            }
+        }
+    }
+
+    @Test
+    fun rejectsMissingSessionAndInvalidLimitOrCursorWithoutSending() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("Missing session or invalid parameters must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HabitListResult.AuthRequired, client.habitList())
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                for (cursor in listOf("", " $simpleId", "$simpleId%2fparts")) {
+                    assertEquals(HabitListResult.InvalidRequest, client.habitList(after = cursor))
+                }
+                for (limit in listOf(-1, 0, 101, Int.MAX_VALUE)) {
+                    assertEquals(HabitListResult.InvalidRequest, client.habitList(limit = limit))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun rejectsMalformedOrInconsistentPages() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            data class Case(val body: String, val limit: Int = 2, val after: String? = null)
+            val cases = listOf(
+                Case("{"),
+                Case("""{"habits":[]}"""),
+                Case(pageJson(listOf(simple.replace(simpleId, simpleId.uppercase())))),
+                Case(pageJson(listOf(simple.replace(simpleId, "invalid-id")))),
+                Case(pageJson(listOf(simple.replace("simple", "other")))),
+                Case(pageJson(listOf(simple, compound)), limit = 1),
+                Case(pageJson(listOf(compound, simple))),
+                Case(pageJson(listOf(simple, simple))),
+                Case(pageJson(listOf(simple)), after = simpleId),
+                Case(pageJson(listOf(simple)), after = compoundId),
+                Case(pageJson(listOf(simple), simpleId)),
+                Case(pageJson(listOf(simple, compound), simpleId)),
+                Case(pageJson(listOf(simple, compound), compoundId.uppercase())),
+                Case(pageJson(emptyList(), simpleId)),
+            )
+            for (case in cases) {
+                withHttp(MockEngine { respond(case.body) }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    assertEquals(HabitListResult.Error, client.habitList(case.after, case.limit), case.body)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun separatesHttpRejectionsAndTemporaryFailures() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val cases = listOf(
+                HttpStatusCode.BadRequest to HabitListResult.InvalidRequest,
+                HttpStatusCode.Unauthorized to HabitListResult.AuthRequired,
+                HttpStatusCode.ServiceUnavailable to HabitListResult.Offline,
+                HttpStatusCode.InternalServerError to HabitListResult.Error,
+                HttpStatusCode.NoContent to HabitListResult.Error,
+                null to HabitListResult.Offline,
+            )
+            for ((status, expected) in cases) {
+                withHttp(MockEngine {
+                    if (status == null) throw IOException("connection interrupted")
+                    respond("", status)
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    assertEquals(expected, client.habitList())
+                    assertEquals(stored, vault.read())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationWhileAwaitingThePage() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            val propagated = CompletableDeferred<Unit>()
+            withHttp(MockEngine {
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val job = launch {
+                    try {
+                        client.habitList()
+                    } catch (cancelled: CancellationException) {
+                        propagated.complete(Unit)
+                        throw cancelled
+                    }
+                }
+                started.await()
+                job.cancelAndJoin()
+                assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+
+    private fun pageJson(entries: List<String>, cursor: String? = null): String {
+        val next = cursor?.let { "\"$it\"" } ?: "null"
+        return """{"habits":[${entries.joinToString(",")}],"next_after":$next}"""
+    }
+}
+
 class HabitHistoryTest {
     @Test
     fun readsTheThreeGroupingsWithoutChangingTheMealCacheOrQueue() = runTest {

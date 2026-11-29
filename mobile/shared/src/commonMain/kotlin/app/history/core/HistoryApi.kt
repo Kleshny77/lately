@@ -92,6 +92,28 @@ internal class HistoryApi(private val http: HttpClient) {
         return historyJson.decodeFromString(response.bodyAsText())
     }
 
+    suspend fun habitList(session: StoredSession, after: String?, limit: Int): HabitListResult {
+        val response = http.get("${session.origin}/v1/habits") {
+            bearerAuth(session.token)
+            parameter("limit", limit)
+            if (after != null) parameter("after", after)
+        }
+        if (response.status == HttpStatusCode.BadRequest) return HabitListResult.InvalidRequest
+        response.requireStatus(HttpStatusCode.OK)
+        val page = historyJson.decodeFromString<HabitListPage>(response.bodyAsText())
+        check(page.habits.size <= limit)
+        var previous = after
+        for (habit in page.habits) {
+            // Canonical UUID text has the same order as the underlying UUID bytes.
+            check(canonicalUuid(habit.id) == habit.id && (previous == null || habit.id > previous))
+            previous = habit.id
+        }
+        if (page.nextAfter != null) {
+            check(page.habits.size == limit && page.nextAfter == previous)
+        }
+        return HabitListResult.Loaded(page)
+    }
+
     suspend fun habitHistory(
         session: StoredSession,
         habitId: String,
