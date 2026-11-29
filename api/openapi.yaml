@@ -1757,6 +1757,80 @@ paths:
           $ref: '#/components/responses/MealNotFound'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/habits/{id}/compound:
+    put:
+      operationId: createCompoundHabit
+      summary: Создать составную привычку с UUID клиента
+      description: |
+        UUID закрепляется за привычкой в аккаунте текущей сессии. Повтор с теми же именем,
+        датой начала и частями в том же порядке возвращает прежние UUID привычки и её частей.
+        Перед сравнением сервер обрезает пробелы вокруг имён. Ранее сделанные отметки остаются.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: UUID для новой привычки, созданный клиентом.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 32 КиБ.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, start_date, parts]
+              additionalProperties: false
+              properties:
+                name:
+                  type: string
+                  description: От 1 до 160 символов после обрезки пробелов.
+                start_date:
+                  $ref: '#/components/schemas/CalendarDate'
+                parts:
+                  type: array
+                  minItems: 2
+                  uniqueItems: true
+                  items:
+                    type: string
+                  description: Имена частей в нужном порядке, каждое от 1 до 160 символов и уникально после обрезки пробелов.
+            example: {name: Зубы, start_date: '2026-11-29', parts: [Утро, Вечер]}
+      responses:
+        '200':
+          description: Привычка с тем же содержимым и прежними UUID частей.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompoundHabit'
+        '201':
+          description: Созданная привычка с UUID частей в исходном порядке.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompoundHabit'
+        '400':
+          description: Некорректный UUID, тело, имя, дата начала или список частей.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: parts}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: UUID принадлежит простой привычке или сохранённая составная привычка отличается именем, датой начала или частями.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: habit_id_reused}
+              example: {code: habit_id_reused}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/habits/{id}/history:
     get:
       operationId: getHabitHistory
@@ -2249,6 +2323,25 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    CompoundHabit:
+      type: object
+      required: [id, name, start_date, parts]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, minLength: 1, maxLength: 160}
+        start_date:
+          $ref: '#/components/schemas/CalendarDate'
+        parts:
+          type: array
+          minItems: 2
+          items:
+            type: object
+            required: [id, name]
+            additionalProperties: false
+            properties:
+              id: {type: string, format: uuid}
+              name: {type: string, minLength: 1, maxLength: 160}
     HabitDayParts:
       type: object
       required: [date, completed_count, goal, parts]
@@ -3539,6 +3632,9 @@ components:
             - group_by
             - name
             - date
+            - id
+            - start_date
+            - parts
             - completion_id
             - grams
             - protein_mg_per_100g
