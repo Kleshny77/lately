@@ -27,6 +27,23 @@ data class HistoryState(
 )
 
 @Serializable
+data class DiaryDayListItem(val date: String, val title: String? = null)
+
+@Serializable
+data class DiaryDaysPage(
+    val days: List<DiaryDayListItem>,
+    @SerialName("next_before") val nextBefore: String?,
+)
+
+sealed class DiaryDaysResult {
+    data class Loaded(val page: DiaryDaysPage) : DiaryDaysResult()
+    data object AuthRequired : DiaryDaysResult()
+    data object InvalidRequest : DiaryDaysResult()
+    data object Offline : DiaryDaysResult()
+    data object Error : DiaryDaysResult()
+}
+
+@Serializable
 data class DiaryDayEntry(val id: String, val transcript: String, val events: List<String>)
 
 @Serializable

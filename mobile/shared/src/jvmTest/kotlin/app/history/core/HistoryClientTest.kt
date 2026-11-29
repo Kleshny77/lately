@@ -1966,6 +1966,173 @@ class HistoryClientTest {
     }
 }
 
+class DiaryDaysClientTest {
+    private val newest = "2024-03-01"
+    private val cursor = "2024-02-29"
+    private val oldest = "2024-02-25"
+    private val title = "  Встреча 📚\r\nЗаметки\t "
+    private val wireTitle = """  Встреча 📚\r\nЗаметки\t """
+
+    @Test
+    fun loadsTwoPagesAndOpensTheSelectedDay() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val requested = mutableListOf<String>()
+            val entryId = "a1000000-1234-4abc-8def-1234567890ab"
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Get, request.method)
+                assertEquals("127.0.0.1", request.url.host)
+                assertEquals(8080, request.url.port)
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                assertIs<OutgoingContent.NoContent>(request.body)
+                val route = request.url.encodedPath
+                requested += route
+                val before = request.url.parameters.getAll("before")?.single()
+                assertEquals(
+                    if (before == null) setOf("limit") else setOf("limit", "before"),
+                    request.url.parameters.names(),
+                )
+                val limit = request.url.parameters.getAll("limit")?.single()
+                when (route) {
+                    "/v1/diary/days" -> when (before) {
+                        null -> {
+                            assertEquals("2", limit)
+                            respond("""{"days":[{"date":"$newest","title":"$wireTitle"},{"date":"$cursor"}],"next_before":"$cursor"}""")
+                        }
+                        cursor -> {
+                            assertEquals("2", limit)
+                            respond("""{"days":[{"date":"2024-02-27","title":null},{"date":"$oldest"}],"next_before":null}""")
+                        }
+                        oldest -> {
+                            assertEquals("20", limit)
+                            respond("""{"days":[],"next_before":null}""")
+                        }
+                        else -> throw AssertionError("Unexpected diary list cursor")
+                    }
+                    "/v1/diary/days/$newest" -> {
+                        assertNull(before)
+                        assertEquals("20", limit)
+                        respond("""
+                            {"date":"$newest","entries":[{"id":"$entryId","transcript":"День","events":["Встреча"]}],
+                             "next_after":null,"title":"$wireTitle"}
+                        """.trimIndent())
+                    }
+                    else -> throw AssertionError("Unexpected diary route")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val first = assertIs<DiaryDaysResult.Loaded>(client.diaryDays(limit = 2)).page
+                assertEquals(DiaryDaysPage(listOf(DiaryDayListItem(newest, title), DiaryDayListItem(cursor)), cursor), first)
+                assertEquals(listOf("/v1/diary/days"), requested)
+                val second = assertIs<DiaryDaysResult.Loaded>(client.diaryDays(first.nextBefore, limit = 2)).page
+                assertEquals(DiaryDaysPage(listOf(DiaryDayListItem("2024-02-27"), DiaryDayListItem(oldest)), null), second)
+                assertEquals(DiaryDaysResult.Loaded(DiaryDaysPage(emptyList(), null)), client.diaryDays(before = second.days.last().date))
+                val entry = DiaryDayEntry(entryId, "День", listOf("Встреча"))
+                assertEquals(
+                    DiaryDayResult.Loaded(DiaryDayPage(newest, listOf(entry), null, title)),
+                    client.diaryDay(first.days.first().date),
+                )
+                assertEquals(4, requested.size)
+                assertEquals(stored, vault.read())
+                assertFalse(Files.exists(Path.of(path)))
+            }
+        }
+    }
+
+    @Test
+    fun rejectsInvalidDiaryListParametersWithoutSending() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("Invalid parameters must not send requests") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(DiaryDaysResult.AuthRequired, client.diaryDays())
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                for (before in listOf("", "0000-01-01", "2023-02-29", "2024-2-29", "$cursor&limit=1")) {
+                    assertEquals(DiaryDaysResult.InvalidRequest, client.diaryDays(before))
+                }
+                for (limit in listOf(0, 101)) {
+                    assertEquals(DiaryDaysResult.InvalidRequest, client.diaryDays(limit = limit))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun rejectsInvalidDiaryListPagesAndSeparatesRequestFailures() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val badPages = listOf(
+                "{",
+                """{"days":[]}""",
+                """{"next_before":null}""",
+                """{"days":[{"date":"2024-02-30"}],"next_before":null}""",
+                """{"days":[{"date":"$cursor"},{"date":"$newest"}],"next_before":null}""",
+                """{"days":[{"date":"$cursor"},{"date":"$cursor"}],"next_before":null}""",
+                """{"days":[{"date":"$newest"},{"date":"$cursor"},{"date":"$oldest"}],"next_before":null}""",
+                """{"days":[{"date":"$newest"}],"next_before":"$newest"}""",
+                """{"days":[{"date":"$newest"},{"date":"$cursor"}],"next_before":"$newest"}""",
+                """{"days":[{"date":"$newest"},{"date":"$cursor"}],"next_before":"2024-2-29"}""",
+            )
+            for (body in badPages) {
+                withHttp(MockEngine { respond(body) }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    assertEquals(DiaryDaysResult.Error, client.diaryDays(limit = 2), body)
+                }
+            }
+            withHttp(MockEngine { respond("""{"days":[{"date":"$cursor"}],"next_before":null}""") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(DiaryDaysResult.Error, client.diaryDays(before = cursor))
+            }
+            val errors = listOf(
+                HttpStatusCode.BadRequest to DiaryDaysResult.InvalidRequest,
+                HttpStatusCode.Unauthorized to DiaryDaysResult.AuthRequired,
+                HttpStatusCode.ServiceUnavailable to DiaryDaysResult.Offline,
+                HttpStatusCode.NotFound to DiaryDaysResult.Error,
+                null to DiaryDaysResult.Offline,
+            )
+            for ((status, expected) in errors) {
+                withHttp(MockEngine {
+                    if (status == null) throw IOException("Diary list connection interrupted")
+                    respond("", status)
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    assertEquals(expected, client.diaryDays())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationWhileLoadingDiaryDays() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            val propagated = CompletableDeferred<Unit>()
+            withHttp(MockEngine {
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val job = launch {
+                    try {
+                        client.diaryDays()
+                    } catch (cancelled: CancellationException) {
+                        propagated.complete(Unit)
+                        throw cancelled
+                    }
+                }
+                started.await()
+                job.cancelAndJoin()
+                assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+}
+
 class DiaryDayClientTest {
     private val day = "2024-02-29"
     private val nextDay = "2024-03-01"
