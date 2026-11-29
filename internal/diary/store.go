@@ -129,15 +129,28 @@ func readEntry(row pgx.Row) (Entry, error) {
 }
 
 func parseEntryKey(rawID, date string) (pgtype.UUID, pgtype.Date, error) {
+	id, err := parseEntryID(rawID)
+	if err != nil {
+		return pgtype.UUID{}, pgtype.Date{}, err
+	}
+	day, err := parseEntryDate(date)
+	return id, day, err
+}
+
+func parseEntryID(rawID string) (pgtype.UUID, error) {
 	var id pgtype.UUID
 	if err := id.Scan(rawID); err != nil || !id.Valid || !strings.EqualFold(id.String(), rawID) {
-		return pgtype.UUID{}, pgtype.Date{}, ErrInvalidID
+		return pgtype.UUID{}, ErrInvalidID
 	}
+	return id, nil
+}
+
+func parseEntryDate(date string) (pgtype.Date, error) {
 	day, err := time.Parse(time.DateOnly, date)
 	if err != nil || day.Year() < 1 || day.Format(time.DateOnly) != date {
-		return pgtype.UUID{}, pgtype.Date{}, ErrInvalidDate
+		return pgtype.Date{}, ErrInvalidDate
 	}
-	return id, pgtype.Date{Time: day, Valid: true}, nil
+	return pgtype.Date{Time: day, Valid: true}, nil
 }
 
 func validPostgresText(value string) bool {
