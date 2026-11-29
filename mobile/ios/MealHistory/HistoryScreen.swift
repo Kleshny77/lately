@@ -6,6 +6,26 @@ struct HistoryScreen: View {
     @State private var presentsSignIn = false
 
     var body: some View {
+        navigation
+        #if DEBUG
+            .fullScreenCover(isPresented: Binding(
+                get: { presenter.diary.isPresented },
+                set: { if !$0 { presenter.diary.close() } }
+            )) {
+                DiaryDemoScreen(presenter: presenter)
+            }
+        #endif
+    }
+
+    private var needsSignIn: Bool {
+        #if DEBUG
+        presenter.needsSignIn || presenter.diary.needsSignIn
+        #else
+        presenter.needsSignIn
+        #endif
+    }
+
+    private var navigation: some View {
         NavigationStack {
             Group {
                 if !presenter.hasLoaded {
@@ -26,9 +46,18 @@ struct HistoryScreen: View {
             }
             .toolbar {
                 if presenter.isSignedIn {
+                    #if DEBUG
+                    if !needsSignIn {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Дневник") { presenter.diary.open() }
+                                .accessibilityIdentifier("diary.open")
+                                .disabled(presenter.isBusy)
+                        }
+                    }
+                    #endif
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
-                            if presenter.needsSignIn {
+                            if needsSignIn {
                                 Button("Войти снова") { presentsSignIn = true }
                             }
                             Button("Обновить", systemImage: "arrow.clockwise") {
