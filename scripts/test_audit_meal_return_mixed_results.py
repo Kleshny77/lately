@@ -269,6 +269,10 @@ def replay_capture():
         ]},
         EMPTY_DAY: {"hasMore": False, "items": []},
     }
+    destination_before_days = {
+        DAY: {"hasMore": False, "items": [recent_item(packet["correction"]["destination"]), recent_item(untouched)]},
+        EMPTY_DAY: {"hasMore": False, "items": [recent_item(packet["deletion"]["destination"])]},
+    }
     replay = deepcopy(first)
     for receipt in replay["receipts"]:
         receipt["created"] = False
@@ -278,7 +282,10 @@ def replay_capture():
               "total_protein_mg": {"min": 2791, "max": 2791}},
         EMPTY_DAY: {"date": EMPTY_DAY, "meal_count": 0, "meals_with_protein": 0, "known_protein_mg": None},
     }
-    return {"packet": packet, "first": first, "replay": replay, "source_days": source_days}
+    return {
+        "packet": packet, "first": first, "replay": replay, "source_days": source_days,
+        "destination_before_days": destination_before_days,
+    }
 
 
 class MixedMealReturnReplayAuditTests(unittest.TestCase):
@@ -288,6 +295,37 @@ class MixedMealReturnReplayAuditTests(unittest.TestCase):
         self.assertEqual(audit_replay(evidence), REPLAY_COUNTS)
         self.assertEqual(audit_replay(read_export(StringIO(json.dumps(evidence)))), REPLAY_COUNTS)
         self.assertEqual(evidence, original)
+
+    def test_requires_initial_days_and_matches_both_existing_targets(self):
+        for change in (
+            lambda evidence: evidence.pop("destination_before_days"),
+            lambda evidence: evidence["destination_before_days"].pop(EMPTY_DAY),
+            lambda evidence: evidence["destination_before_days"][EMPTY_DAY]["items"][0].update(id="native:other"),
+        ):
+            evidence = replay_capture()
+            change(evidence)
+            with self.assertRaises(AuditError):
+                audit_replay(evidence)
+
+        evidence = replay_capture()
+        created_id = next(receipt["id"] for receipt in evidence["first"]["receipts"] if receipt["id"].startswith("native:"))
+        evidence["destination_before_days"][DAY]["items"][-1]["id"] = created_id
+        with self.assertRaisesRegex(AuditError, "уже присутствовал"):
+            audit_replay(evidence)
+
+    def test_untouched_records_keep_the_same_ids_and_fields_since_before_first_application(self):
+        for field in ("id", "note"):
+            evidence = replay_capture()
+            item = evidence["first"]["days"][DAY]["items"][-1]
+            item[field] = "другое значение"
+            if field == "note":
+                item["raw"][10] = item["note"]
+                active = {**item, "active": True}
+                rehash(active)
+                item["revision"] = active["revision"]
+            evidence["replay"]["days"] = deepcopy(evidence["first"]["days"])
+            with self.subTest(field=field), self.assertRaisesRegex(AuditError, "незатронутых записей"):
+                audit_replay(evidence)
 
     def test_rejects_false_replay_and_changed_state_between_stages(self):
         for label, change in (
