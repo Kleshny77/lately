@@ -64,6 +64,11 @@ func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, wr
 
 func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite, canInventoryWrite bool) http.Handler {
 	server := newMealMCPServer()
+	registerMealMCPTools(server, store, authorizedAccount, canRead, canWrite, canInventoryWrite)
+	return streamableMealMCP(server)
+}
+
+func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite, canInventoryWrite bool) {
 	if canRead {
 		registerMealReadTool(server, store, authorizedAccount)
 	}
@@ -76,7 +81,6 @@ func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.
 	if canWrite && canInventoryWrite {
 		registerPreparedMealPortionTool(server, store, authorizedAccount)
 	}
-	return streamableMealMCP(server)
 }
 
 func registerMealReadTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
