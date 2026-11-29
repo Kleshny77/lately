@@ -21,6 +21,7 @@ import kotlinx.io.IOException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -2122,6 +2123,158 @@ class DiaryDayClientTest {
                 val job = launch {
                     try {
                         client.diaryDay(day)
+                    } catch (cancelled: CancellationException) {
+                        propagated.complete(Unit)
+                        throw cancelled
+                    }
+                }
+                started.await()
+                job.cancelAndJoin()
+                assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+}
+
+class DiaryClarificationClientTest {
+    private val day = "2024-02-29"
+    private val entryId = "a1000000-1234-4abc-8def-1234567890ab"
+    private val clarificationId = "b1000000-1234-4abc-8def-1234567890ab"
+    private val event = "\ufeff  Уточнение 🫐.\r\nЕщё строка\t "
+
+    @Test
+    fun retriesTheSameDiaryCommandOnlyInItsOriginalScope() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val session = StoredSession(origin, accountID, token)
+            vault.write(historyJson.encodeToString(session))
+            val refreshed = session.copy(token = "b".repeat(43))
+            val bodies = mutableListOf<String>()
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Put, request.method)
+                assertEquals(
+                    "/v1/diary/days/$day/entries/$entryId/clarifications/$clarificationId",
+                    request.url.encodedPath,
+                )
+                assertEquals("127.0.0.1", request.url.host)
+                assertEquals(8080, request.url.port)
+                assertTrue(request.url.parameters.names().isEmpty())
+                assertNull(request.headers["Idempotency-Key"])
+                val expectedToken = if (bodies.isEmpty()) token else refreshed.token
+                assertEquals("Bearer $expectedToken", request.headers[HttpHeaders.Authorization])
+                val body = assertIs<TextContent>(request.body)
+                assertEquals(ContentType.Application.Json, body.contentType.withoutParameters())
+                assertEquals(mapOf("event" to event), historyJson.decodeFromString<Map<String, String>>(body.text))
+                bodies += body.text
+                if (bodies.size == 1) throw IOException("Response lost after commit")
+                assertEquals(2, bodies.size)
+                respond("", HttpStatusCode.NoContent)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val prepared = client.prepareDiaryClarification(day, entryId.uppercase(), clarificationId.uppercase(), event)
+                val command = assertIs<DiaryClarificationPreparationResult.Ready>(prepared).command
+                assertTrue(bodies.isEmpty())
+                assertEquals(DiaryClarificationResult.Unconfirmed, client.sendDiaryClarification(command))
+                assertEquals(1, bodies.size)
+                val otherScopes = listOf(session.copy(accountID = "other-account"), session.copy(origin = "https://example.test"))
+                for (differentSession in otherScopes) {
+                    vault.write(historyJson.encodeToString(differentSession))
+                    assertEquals(DiaryClarificationResult.StaleCommand, client.sendDiaryClarification(command))
+                }
+                vault.remove()
+                assertEquals(DiaryClarificationResult.AuthRequired, client.sendDiaryClarification(command))
+                assertEquals(1, bodies.size)
+                val stored = historyJson.encodeToString(refreshed)
+                vault.write(stored)
+                assertEquals(DiaryClarificationResult.Accepted, client.sendDiaryClarification(command))
+                assertEquals(2, bodies.size)
+                assertEquals(bodies.first(), bodies.last())
+                assertEquals(stored, vault.read())
+                assertFalse(Files.exists(Path.of(path)))
+            }
+        }
+    }
+
+    @Test
+    fun validatesDiaryCommandBeforeAnyRequest() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("Diary preparation must never send a request") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(
+                    DiaryClarificationPreparationResult.AuthRequired,
+                    client.prepareDiaryClarification(day, entryId, clarificationId, event),
+                )
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                val invalid = DiaryClarificationPreparationResult.InvalidRequest
+                assertEquals(invalid, client.prepareDiaryClarification("2023-02-29", entryId, clarificationId, event))
+                assertEquals(invalid, client.prepareDiaryClarification(day, "$entryId/", clarificationId, event))
+                assertEquals(invalid, client.prepareDiaryClarification(day, entryId, "$clarificationId?", event))
+                for (text in listOf("", " \u0085\u00a0\t", "x\u0000", "\uD800", "\uDC00")) {
+                    assertEquals(invalid, client.prepareDiaryClarification(day, entryId, clarificationId, text))
+                }
+                assertIs<DiaryClarificationPreparationResult.Ready>(
+                    client.prepareDiaryClarification(day, entryId, clarificationId, "\u001c"),
+                )
+                for (text in listOf("я".repeat(2042), "\"".repeat(2042))) {
+                    val ready = assertIs<DiaryClarificationPreparationResult.Ready>(
+                        client.prepareDiaryClarification(day, entryId, clarificationId, text),
+                    )
+                    assertEquals(4096, ready.command.body.encodeToByteArray().size)
+                    assertEquals(invalid, client.prepareDiaryClarification(day, entryId, clarificationId, text + "a"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesDiaryAcknowledgmentAndRejections() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val cases = listOf(
+                Triple(HttpStatusCode.Created, "", DiaryClarificationResult.Accepted),
+                Triple(HttpStatusCode.BadRequest, "", DiaryClarificationResult.InvalidRequest),
+                Triple(HttpStatusCode.Unauthorized, "", DiaryClarificationResult.AuthRequired),
+                Triple(HttpStatusCode.NotFound, "", DiaryClarificationResult.Unavailable),
+                Triple(HttpStatusCode.Conflict, """{"code":"clarification_id_reused"}""", DiaryClarificationResult.IdReused),
+                Triple(HttpStatusCode.Conflict, """{"code":"other_conflict"}""", DiaryClarificationResult.Unconfirmed),
+                Triple(HttpStatusCode.Conflict, """{"broken""", DiaryClarificationResult.Unconfirmed),
+                Triple(HttpStatusCode.OK, "", DiaryClarificationResult.Unconfirmed),
+                Triple(HttpStatusCode.ServiceUnavailable, "", DiaryClarificationResult.Unconfirmed),
+            )
+            for ((status, body, expected) in cases) {
+                withHttp(MockEngine { respond(body, status) }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    val ready = assertIs<DiaryClarificationPreparationResult.Ready>(
+                        client.prepareDiaryClarification(day, entryId, clarificationId, event),
+                    )
+                    assertEquals(expected, client.sendDiaryClarification(ready.command))
+                    assertEquals(stored, vault.read())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationWhileSendingDiaryClarification() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            val propagated = CompletableDeferred<Unit>()
+            withHttp(MockEngine {
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val ready = assertIs<DiaryClarificationPreparationResult.Ready>(
+                    client.prepareDiaryClarification(day, entryId, clarificationId, event),
+                )
+                val job = launch {
+                    try {
+                        client.sendDiaryClarification(ready.command)
                     } catch (cancelled: CancellationException) {
                         propagated.complete(Unit)
                         throw cancelled
