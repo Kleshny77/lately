@@ -6,8 +6,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from time import monotonic, sleep
-from xml.etree import ElementTree
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
@@ -15,60 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 from demo import DemoError, MEAL_ID, SNAPSHOT_PATH, demo_request, sign_in, verify_session_revoked
 
 
-PACKAGE = "personal.lately.android.demo"
-HIERARCHY = "/data/local/tmp/lately-android-demo.xml"
+RUNNER = "personal.lately.android.demo.test/androidx.test.runner.AndroidJUnitRunner"
+DEVICE_TESTS = {"app.history.android." + name for name in (
+    "LiveDemoHistoryTest", "DevelopmentNetworkTest", "KeystoreSessionVaultTest",
+)}
 MEALS = {"Демо: йогурт", "Демо: яблоко", "Демо: творог"}
-
-
-class Emulator:
-    def __init__(self, serial):
-        self.serial = serial
-
-    def adb(self, *arguments):
-        try:
-            result = subprocess.run(["adb", "-s", self.serial, *arguments],
-                                    capture_output=True, text=True, timeout=20)
-        except (OSError, subprocess.TimeoutExpired):
-            raise RuntimeError("ADB недоступен или не ответил вовремя.") from None
-        if result.returncode:
-            raise RuntimeError(f"ADB не выполнил команду {arguments[0]}.")
-        return result.stdout
-
-    def wait_for(self, *tags):
-        deadline = monotonic() + 45
-        while monotonic() < deadline:
-            try:
-                self.adb("shell", "rm", "-f", HIERARCHY)
-                self.adb("shell", "uiautomator", "dump", HIERARCHY)
-                xml = self.adb("exec-out", "cat", HIERARCHY)
-                nodes = {
-                    node.get("resource-id", "").split("/")[-1]: node
-                    for node in ElementTree.fromstring(xml).iter("node")
-                    if node.get("resource-id")
-                }
-                if all(tag in nodes for tag in tags):
-                    return nodes
-            except (RuntimeError, ElementTree.ParseError):
-                # The accessibility tree briefly disappears during transitions.
-                pass
-            sleep(.4)
-        raise RuntimeError("Интерфейс не показал ожидаемое состояние: " + ", ".join(tags))
-
-    def tap(self, node):
-        match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
-        if match is None:
-            raise RuntimeError("Не удалось определить границы элемента интерфейса.")
-        left, top, right, bottom = map(int, match.groups())
-        self.adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
-
-    def enter(self, node, value, previous_length=0):
-        self.tap(node)
-        if previous_length:
-            self.adb("shell", "input", "keyevent", "123", *(["67"] * previous_length))
-        self.adb("shell", "input", "text", value)
-
-    def start(self):
-        self.adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/app.history.android.MainActivity")
 
 
 def demo_rows(port, credential):
@@ -91,48 +40,33 @@ def demo_rows(port, credential):
     return {f"meal_{row['id']}_v{row['revision']}" for row in rows}, f"{yogurt['id']}_v{yogurt['revision']}"
 
 
-def smoke(emulator, port, credential):
-    if emulator.adb("shell", "getprop", "ro.kernel.qemu").strip() != "1":
+def adb(serial, *arguments, timeout=20):
+    try:
+        return subprocess.run(["adb", "-s", serial, *arguments], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("ADB недоступен или не ответил вовремя.") from None
+
+
+def smoke(serial, port, credential):
+    emulator = adb(serial, "shell", "getprop", "ro.kernel.qemu")
+    if emulator.returncode or emulator.stdout.strip() != "1":
         raise RuntimeError("Нужен отдельный эмулятор Android.")
     rows, yogurt = demo_rows(port, credential)
-    try:
-        emulator.start()
-        form = emulator.wait_for("server_address", "credential")
-        address = f"http://10.0.2.2:{port}"
-        previous = form["server_address"].get("text", "")
-        if previous != address:
-            emulator.enter(form["server_address"], address, len(previous))
-
-        def submit(key):
-            emulator.enter(emulator.wait_for("credential")["credential"], key)
-            emulator.adb("shell", "input", "keyevent", "4")
-            emulator.tap(emulator.wait_for("sign_in")["sign_in"])
-
-        submit("invalid-test-credential")
-        denied = emulator.wait_for("sign_in_message")["sign_in_message"].get("text", "")
-        if "ключ" not in denied.lower():
-            raise RuntimeError("Приложение не подтвердило отказ для неверного ключа.")
-        submit(credential)
-
-        def open_yogurt():
-            nodes = emulator.wait_for(*sorted(rows))
-            if {tag for tag in nodes if tag.startswith("meal_")} != rows:
-                raise RuntimeError("Дневник Android должен показывать три записи демостенда.")
-            emulator.tap(nodes[f"meal_{yogurt}"])
-            portion = emulator.wait_for(f"detail_{yogurt}", "meal_portion")["meal_portion"].get("text", "")
-            if " ".join(portion.split()) != "125 г":
-                raise RuntimeError("В карточке Android ожидалась масса 125 г.")
-
-        open_yogurt()
-        emulator.adb("shell", "am", "force-stop", PACKAGE)
-        emulator.start()
-        open_yogurt()
-        emulator.adb("shell", "input", "keyevent", "4")
-        emulator.tap(emulator.wait_for("sign_out")["sign_out"])
-        emulator.wait_for("server_address", "credential")
-    finally:
-        emulator.adb("shell", "rm", "-f", HIERARCHY)
-    print("Android UI verified: 3 meals, 125 g, revision 2, session restored after restart.")
+    result = adb(serial, "shell", "am", "instrument", "-w", "-r",
+                 "-e", "demo_origin", f"http://10.0.2.2:{port}",
+                 "-e", "demo_credential", credential,
+                 "-e", "demo_meals", ",".join(sorted(rows)),
+                 "-e", "demo_yogurt", yogurt, RUNNER, timeout=180)
+    output = result.stdout.replace(credential, "[temporary demo key]")
+    errors = result.stderr.replace(credential, "[temporary demo key]")
+    parts = re.split(r"(?m)^INSTRUMENTATION_STATUS_CODE: (-?[0-9]+)$", output)
+    passed = {name for block, status in zip(parts[::2], parts[1::2]) if status == "0"
+              for name in re.findall(r"(?m)^INSTRUMENTATION_STATUS: class=(.+)$", block)}
+    if result.returncode or not DEVICE_TESTS <= passed or not re.search(r"(?m)^OK \([0-9]+ tests?\)$", output):
+        print(output, file=sys.stderr)
+        print(errors, file=sys.stderr)
+        raise RuntimeError("Compose-тест истории или проверка Android-хранилища не прошли.")
+    print("Android UI verified: 3 meals, 125 g, revision 2. Device tests passed.")
 
 
 def main():
@@ -151,7 +85,7 @@ def main():
         credential = path.read_text(encoding="ascii").strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{43}", credential):
             raise RuntimeError("Нужен сгенерированный ключ демостенда.")
-        smoke(Emulator(args.serial), int(match[1]), credential)
+        smoke(args.serial, int(match[1]), credential)
     except (DemoError, OSError, RuntimeError, UnicodeError) as error:
         print(error, file=sys.stderr)
         return 1

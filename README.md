@@ -81,9 +81,11 @@ adb install mobile/androidApp/build/outputs/apk/debug/androidApp-debug.apk
 
 Откройте Lately на эмуляторе и введите временный ключ из выведенного файла. В Debug с ID `personal.lately.android.demo` адрес `http://10.0.2.2:18740` ведёт на локальный Go-сервер. HTTP ограничен локальными адресами в Debug. Release подключается по HTTPS.
 
-Для автоматической проверки на чистом эмуляторе укажите путь из вывода демостенда в `demo_key_file`.
+Для автоматической проверки на чистом эмуляторе установите также APK с тестами и укажите путь из вывода демостенда в `demo_key_file`.
 
 ```sh
+./mobile/gradlew -p mobile :androidApp:assembleDebugAndroidTest
+adb install mobile/androidApp/build/outputs/apk/androidTest/debug/androidApp-debug-androidTest.apk
 python3 mobile/androidApp/test/smoke_history.py --api http://127.0.0.1:18740 --key-file "$demo_key_file"
 ```
 
