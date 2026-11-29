@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 
+	"lately/internal/diary"
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
 )
@@ -32,6 +33,11 @@ type protectedResourceMetadata struct {
 
 // NewOAuthMCPHandler exposes discovery and checks the current grant on every MCP request.
 func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver) (http.Handler, error) {
+	return NewOAuthMCPHandlerWithDiary(store, nil, resource, issuer, verifier, grants)
+}
+
+// NewOAuthMCPHandlerWithDiary adds diary reading if the store and grant resolver are configured.
+func NewOAuthMCPHandlerWithDiary(store *nutrition.Store, diaryStore *diary.Store, resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver) (http.Handler, error) {
 	endpoint, err := mcpauth.ParseResourceURL(resource)
 	if err != nil {
 		return nil, err
@@ -47,14 +53,31 @@ func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifie
 		AuthorizationServers: []string{issuer},
 		ScopesSupported:      []string{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite},
 	}
+	diaryEnabled := diaryStore != nil && grants != nil
+	if diaryEnabled {
+		metadata.ScopesSupported = append(metadata.ScopesSupported, mcpauth.ScopeDiaryRead, mcpauth.ScopeDiaryTranscriptRead)
+	}
 
 	authorizedAccount := func(ctx context.Context) string {
 		account, _ := ctx.Value(mcpOAuthAccountKey{}).(string)
 		return account
 	}
-	var transports [8]http.Handler
+	const (
+		withoutDiary = iota
+		withDiaryEvents
+		withDiaryTranscript
+	)
+	var transports [8][withDiaryTranscript + 1]http.Handler
 	for mask := range transports {
-		transports[mask] = newMealMCPTransport(store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0)
+		transports[mask][withoutDiary] = newMealMCPTransport(store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0)
+		if diaryEnabled {
+			for _, disclosure := range []int{withDiaryEvents, withDiaryTranscript} {
+				server := newMealMCPServer()
+				registerMealMCPTools(server, store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0)
+				registerDiaryDayTool(server, diaryStore, authorizedAccount, disclosure == withDiaryTranscript)
+				transports[mask][disclosure] = streamableMealMCP(server)
+			}
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+MCPOAuthMetadataPath, func(w http.ResponseWriter, _ *http.Request) {
@@ -83,13 +106,23 @@ func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifie
 		grant, err := grants.Resolve(r.Context(), resource, principal)
 		switch {
 		case err == nil && grant.AccountID != "":
+			hasScope := func(scope string) bool {
+				return slices.Contains(grant.Scopes, scope) && slices.Contains(principal.Scopes, scope)
+			}
 			mask := 0
 			for bit, scope := range []string{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite} {
-				if slices.Contains(grant.Scopes, scope) && slices.Contains(principal.Scopes, scope) {
+				if hasScope(scope) {
 					mask |= 1 << bit
 				}
 			}
-			transport := transports[mask]
+			disclosure := withoutDiary
+			if diaryEnabled && hasScope(mcpauth.ScopeDiaryRead) {
+				disclosure = withDiaryEvents
+				if hasScope(mcpauth.ScopeDiaryTranscriptRead) {
+					disclosure = withDiaryTranscript
+				}
+			}
+			transport := transports[mask][disclosure]
 			r = r.WithContext(context.WithValue(r.Context(), mcpOAuthAccountKey{}, grant.AccountID))
 			// The public Host has passed our check. Present the real listener
 			// address to the SDK, which rejects public Hosts on loopback.
