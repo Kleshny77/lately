@@ -128,7 +128,7 @@ class Demo:
             sleep(0.1)
         raise DemoError(f"{label} не запустился\n{log_tail(log)}")
 
-    def run(self, web_node, check=False, *, check_meal_import=False):
+    def start_backend(self, *, wal_segment_size_mb=None):
         postgres_env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
         build_env = {name: os.environ[name] for name in ("PATH", "HOME", "GOCACHE", "GOMODCACHE")
                      if name in os.environ}
@@ -138,20 +138,23 @@ class Demo:
                       self.directory / "build.log", "Сборка API", 180)
 
         self.socket_dir.mkdir(mode=0o700)
-        self.run_tool(["initdb", "-D", self.data, "--username=" + POSTGRES_USER, "--encoding=UTF8",
-                       "--locale=C", "--auth-local=trust", "--auth-host=reject"],
-                      postgres_env, self.directory / "initdb.log", "initdb", 30)
-        postgres_log = self.directory / "postgres.log"
-        self.start_postgres(postgres_env, postgres_log)
+        initdb = ["initdb", "-D", self.data, "--username=" + POSTGRES_USER, "--encoding=UTF8",
+                  "--locale=C", "--auth-local=trust", "--auth-host=reject"]
+        if wal_segment_size_mb is not None:
+            initdb.append(f"--wal-segsize={wal_segment_size_mb}")
+        self.run_tool(initdb, postgres_env, self.directory / "initdb.log", "initdb", 30)
+        self.start_postgres(postgres_env, self.directory / "postgres.log")
 
         credential = secrets.token_urlsafe(32)
-        token_file = self.directory / "token"
-        with os.fdopen(os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+        with os.fdopen(os.open(self.directory / "token", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
                        "w", encoding="ascii") as output:
             os.fchmod(output.fileno(), 0o600)
             output.write(credential + "\n")
-        server_log = self.directory / "server.log"
-        port = self.start_api(binary, credential, server_log)
+        port = self.start_api(binary, credential, self.directory / "server.log")
+        return port, binary, credential, postgres_env
+
+    def run(self, web_node, check=False, *, check_meal_import=False):
+        port, binary, credential, postgres_env = self.start_backend()
         if check_meal_import:
             def restart():
                 restarted_port = self.restart_backend(binary, credential, postgres_env)
@@ -169,7 +172,7 @@ class Demo:
                 verify_web_page(WEB_PORT)
                 web_request = self.request_for(WEB_PORT)
             return verify_demo(self.request_for(port), credential, today, yesterday, web_request=web_request)
-        addresses = [f"API: http://{LOCAL_HOST}:{port}", f"Ключ для входа: {token_file}"]
+        addresses = [f"API: http://{LOCAL_HOST}:{port}", f"Ключ для входа: {self.directory / 'token'}"]
         if web_node is not None:
             addresses.append(f"Веб: http://{LOCAL_HOST}:{WEB_PORT}")
         self.check_stop()
@@ -179,9 +182,9 @@ class Demo:
             if self.web is not None and self.web.poll() is not None:
                 raise DemoError(f"Веб Lately завершился\n{log_tail(web_log)}")
             if self.server.poll() is not None:
-                raise DemoError(f"API Lately завершился\n{log_tail(server_log)}")
+                raise DemoError(f"API Lately завершился\n{log_tail(self.directory / 'server.log')}")
             if self.postgres.poll() is not None:
-                raise DemoError(f"PostgreSQL завершился\n{log_tail(postgres_log)}")
+                raise DemoError(f"PostgreSQL завершился\n{log_tail(self.directory / 'postgres.log')}")
             sleep(0.2)
 
     def start_postgres(self, env, log):
@@ -211,7 +214,7 @@ class Demo:
     def restart_backend(self, binary, credential, postgres_env):
         self.check_stop()
         if self.server is None or self.postgres is None or not self.stop_backend(graceful=True):
-            raise DemoError("Не удалось штатно остановить API и PostgreSQL перед повтором импорта")
+            raise DemoError("Не удалось штатно остановить API и PostgreSQL перед перезапуском")
         self.start_postgres(postgres_env, self.directory / "postgres-restart.log")
         return self.start_api(binary, credential, self.directory / "server-restart.log")
 
