@@ -3,7 +3,7 @@ info:
   title: Lately API
   version: '1.0.0'
   description: |
-    Интерфейс аккаунта, питания, календаря привычек, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
+    Интерфейс аккаунта, питания, календаря привычек, дневника, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
 servers:
   - url: http://127.0.0.1:8080
     description: Адрес локальной разработки по умолчанию
@@ -1757,6 +1757,53 @@ paths:
           $ref: '#/components/responses/MealNotFound'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/diary/days/{date}:
+    get:
+      operationId: getDiaryDay
+      summary: Прочитать записи дневника за выбранный день
+      description: |
+        Возвращает записи владельца действующей сессии за указанную календарную дату.
+        Страницы идут по возрастанию UUID. Для следующей страницы передайте `next_after`
+        из предыдущего ответа. Последняя страница имеет курсор `null`.
+      parameters:
+        - name: date
+          in: path
+          required: true
+          description: Календарная дата, выбранная клиентом.
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - name: after
+          in: query
+          description: UUID, после которого начинается страница.
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          description: Максимальное число записей на странице.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Записи выбранного дня и курсор продолжения.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiaryDay'
+        '400':
+          description: Некорректная дата, неверный или повторённый параметр after либо limit или повреждённая строка запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/habits:
     get:
       operationId: listHabits
@@ -2422,6 +2469,33 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    DiaryDay:
+      type: object
+      required: [date, entries, next_after]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        entries:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [id, transcript, events]
+            additionalProperties: false
+            properties:
+              id: {type: string, format: uuid}
+              transcript:
+                type: string
+                description: Исходный текст расшифровки.
+              events:
+                type: array
+                items: {type: string}
+                description: Подтверждённые события в сохранённом порядке, включая повторы.
+        next_after:
+          type: [string, 'null']
+          format: uuid
+          description: UUID последней выданной записи при наличии продолжения. В конце null.
     HabitListPage:
       type: object
       required: [habits, next_after]
