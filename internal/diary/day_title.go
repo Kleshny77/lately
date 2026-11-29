@@ -135,12 +135,3 @@ func ensureDayTitle(ctx context.Context, tx pgx.Tx, account string, day pgtype.D
 	}
 	return err
 }
-
-func bumpDayTitleRevision(ctx context.Context, tx pgx.Tx, account string, day pgtype.Date) error {
-	_, err := tx.Exec(ctx, `
-		INSERT INTO diary_day_titles (account_id, entry_date, revision)
-		VALUES ($1, $2, 1)
-		ON CONFLICT (account_id, entry_date)
-		DO UPDATE SET revision = diary_day_titles.revision + 1`, account, day)
-	return err
-}
