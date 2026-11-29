@@ -33,6 +33,11 @@ func TestPostgresBackupRestore(t *testing.T) {
 	if os.Getenv(backupTestOptIn) != "1" {
 		t.Skip("set " + backupTestOptIn + "=1 to run the isolated PostgreSQL backup and restore")
 	}
+	runPostgresBackupRestore(t, nil)
+}
+
+func runPostgresBackupRestore(t *testing.T, original *backupTestOriginal) {
+	t.Helper()
 	binary := buildBackupTestAPI(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
@@ -41,7 +46,15 @@ func TestPostgresBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := sourceCluster.pool(t, ctx, backupTestSourceDB)
-	fixture := seedBackupTestData(t, ctx, source)
+	imageDigest := strings.Repeat("ab", 32)
+	if original != nil {
+		imageDigest = original.imageDigest
+	}
+	fixture := seedBackupTestData(t, ctx, source, imageDigest)
+	originalExport := ""
+	if original != nil {
+		originalExport = writeBackupOriginalExport(t, sourceCluster.dir, fixture.current.ID, *original)
+	}
 	before := snapshotRecoveryRehearsal(t, source)
 	archive := filepath.Join(sourceCluster.dir, "backup.dump")
 	dumpArgs := append(sourceCluster.databaseArgs(backupTestSourceDB), "--format=custom", "--file", archive)
@@ -60,9 +73,14 @@ func TestPostgresBackupRestore(t *testing.T) {
 	restoreDuration := time.Since(started)
 	// Open the restored schema directly so a migration cannot hide missing objects.
 	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, restored))
-	verifyRestoredBackup(t, ctx, NewStore(restored), fixture)
+	meal, reading := verifyRestoredBackup(t, ctx, NewStore(restored), fixture, imageDigest)
 	verifyRestoredBackupAPI(t, ctx, binary, targetCluster, fixture)
 	verifiedDuration := time.Since(started)
+	if original != nil {
+		sqliteMS := verifyRestoredBackupOriginal(t, ctx, targetCluster.dir, originalExport, *original, meal.ID, reading.Panels[0].ImageSHA256)
+		t.Logf("SQLite restore and verification took %.3f ms for %d original bytes; successful PostgreSQL restore through verified HTTP and SQLite took %s",
+			sqliteMS, len(original.data), time.Since(started).Round(time.Millisecond))
+	}
 
 	info, err := os.Stat(archive)
 	if err != nil {
@@ -331,7 +349,7 @@ type backupTestFixture struct {
 	count    StockCount
 }
 
-func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool) backupTestFixture {
+func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool, imageDigest string) backupTestFixture {
 	t.Helper()
 	store := NewStore(pool)
 	if err := store.Migrate(ctx); err != nil {
@@ -346,7 +364,9 @@ func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool) b
 	if err != nil {
 		t.Fatal(err)
 	}
-	reading, err := store.RecordPackageReading(ctx, backupTestAccount, "backup-reading", product.ID, testPackageReading())
+	readingInput := testPackageReading()
+	readingInput.Panels[0].ImageSHA256 = imageDigest
+	reading, err := store.RecordPackageReading(ctx, backupTestAccount, "backup-reading", product.ID, readingInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +413,7 @@ func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool) b
 	return backupTestFixture{product: product, reading: reading, receipt: receipt, lot: lot, original: original, current: current, count: count}
 }
 
-func verifyRestoredBackup(t *testing.T, ctx context.Context, store *Store, fixture backupTestFixture) {
+func verifyRestoredBackup(t *testing.T, ctx context.Context, store *Store, fixture backupTestFixture, imageDigest string) (Meal, PackageReading) {
 	t.Helper()
 	meal, err := store.Meal(ctx, backupTestAccount, fixture.current.ID)
 	if err != nil || !reflect.DeepEqual(meal, fixture.current) || meal.Revision != 2 || meal.Grams != 100 {
@@ -431,7 +451,8 @@ func verifyRestoredBackup(t *testing.T, ctx context.Context, store *Store, fixtu
 	}
 	reading, err := store.PackageReading(ctx, backupTestAccount, fixture.product.ID, fixture.reading.ID)
 	if err != nil || !reflect.DeepEqual(reading, fixture.reading) || len(reading.Panels) == 0 ||
-		reading.Panels[0].ImageSHA256 != strings.Repeat("ab", 32) {
+		reading.Panels[0].ImageSHA256 != imageDigest {
 		t.Fatalf("restored package reading: %+v, err=%v", reading, err)
 	}
+	return meal, reading
 }
