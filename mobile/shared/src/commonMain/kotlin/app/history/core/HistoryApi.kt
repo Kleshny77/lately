@@ -125,7 +125,7 @@ internal class HistoryApi(private val http: HttpClient) {
             HttpStatusCode.BadRequest -> return HabitDayPartsResult.InvalidRequest
             HttpStatusCode.NotFound -> return HabitDayPartsResult.Unavailable
             HttpStatusCode.Conflict -> {
-                if (response.habitPartsErrorCode() == "habit_has_no_parts") return HabitDayPartsResult.NoParts
+                if (response.habitErrorCode() == "habit_has_no_parts") return HabitDayPartsResult.NoParts
             }
         }
         response.requireStatus(HttpStatusCode.OK)
@@ -142,11 +142,41 @@ internal class HistoryApi(private val http: HttpClient) {
             HttpStatusCode.BadRequest -> return HabitPartMarkResult.InvalidRequest
             HttpStatusCode.NotFound -> return HabitPartMarkResult.Unavailable
             HttpStatusCode.Conflict -> {
-                if (response.habitPartsErrorCode() == "habit_not_started") return HabitPartMarkResult.NotStarted
+                if (response.habitErrorCode() == "habit_not_started") return HabitPartMarkResult.NotStarted
             }
         }
         response.requireStatus(HttpStatusCode.NoContent)
         return HabitPartMarkResult.Accepted
+    }
+
+    suspend fun createCompoundHabit(
+        session: StoredSession,
+        habitId: String,
+        command: CompoundHabitCreationCommand,
+    ): CompoundHabitCreationResult {
+        val request = CreateCompoundHabitRequest(command.name, command.startDate, command.parts.toList())
+        val response = http.put("${session.origin}/v1/habits/$habitId/compound") {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(request))
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return CompoundHabitCreationResult.InvalidRequest
+            HttpStatusCode.Conflict -> {
+                if (response.habitErrorCode() == "habit_id_reused") return CompoundHabitCreationResult.IdReused
+            }
+        }
+        if (response.status != HttpStatusCode.OK) response.requireStatus(HttpStatusCode.Created)
+        val habit = historyJson.decodeFromString<CompoundHabit>(response.bodyAsText())
+        check(habit.id == habitId && habit.startDate == request.startDate && habit.parts.size == request.parts.size)
+        check(habit.name == request.name.trim { it.isGoWhitespace() } && habit.parts.size >= 2)
+        val partIds = mutableSetOf<String>()
+        check(habit.parts.indices.all { index ->
+            val part = habit.parts[index]
+            canonicalUuid(part.id) == part.id && partIds.add(part.id) &&
+                part.name == request.parts[index].trim { it.isGoWhitespace() }
+        })
+        return CompoundHabitCreationResult.Accepted(habit)
     }
 
     suspend fun createMealFromVoice(session: StoredSession, command: VoiceMealCommand): MealEntry {
@@ -227,11 +257,11 @@ internal class HistoryApi(private val http: HttpClient) {
 
 private val goalTotalFormat = Regex("0|[1-9][0-9]*")
 
-private suspend fun HttpResponse.habitPartsErrorCode(): String =
-    historyJson.decodeFromString<HabitPartsError>(bodyAsText()).code
+private suspend fun HttpResponse.habitErrorCode(): String =
+    historyJson.decodeFromString<HabitError>(bodyAsText()).code
 
 @Serializable
-private data class HabitPartsError(val code: String)
+private data class HabitError(val code: String)
 
 private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
     if (status == HttpStatusCode.Unauthorized) throw AuthenticationRequired()
@@ -246,6 +276,13 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 
 @Serializable
 private data class LoginRequest(val credential: String)
+
+@Serializable
+private data class CreateCompoundHabitRequest(
+    val name: String,
+    @SerialName("start_date") val startDate: String,
+    val parts: List<String>,
+)
 
 internal fun encodeVoiceMealRequest(command: VoiceMealCommand): String =
     historyJson.encodeToString(VoiceMealRequest(command.name, command.date, command.grams, command.transcript))

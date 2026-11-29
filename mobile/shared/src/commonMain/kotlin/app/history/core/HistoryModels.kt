@@ -93,6 +93,32 @@ sealed class HabitPartMarkResult {
     data object Unconfirmed : HabitPartMarkResult()
 }
 
+data class CompoundHabitCreationCommand(
+    val habitId: String,
+    val name: String,
+    val startDate: String,
+    val parts: List<String>,
+)
+
+@Serializable
+data class CompoundHabit(
+    val id: String,
+    val name: String,
+    @SerialName("start_date") val startDate: String,
+    val parts: List<CompoundHabitPart>,
+)
+
+@Serializable
+data class CompoundHabitPart(val id: String, val name: String)
+
+sealed class CompoundHabitCreationResult {
+    data class Accepted(val habit: CompoundHabit) : CompoundHabitCreationResult()
+    data object InvalidRequest : CompoundHabitCreationResult()
+    data object AuthRequired : CompoundHabitCreationResult()
+    data object IdReused : CompoundHabitCreationResult()
+    data object Unconfirmed : CompoundHabitCreationResult()
+}
+
 @Serializable
 data class VoiceMealCommand(
     val name: String,
