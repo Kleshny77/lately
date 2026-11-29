@@ -113,6 +113,29 @@ internal class HistoryApi(private val http: HttpClient) {
         return DiaryDayResult.Loaded(page)
     }
 
+    suspend fun sendDiaryClarification(
+        session: StoredSession,
+        command: DiaryClarificationCommand,
+    ): DiaryClarificationResult {
+        val response = http.put(session.origin + command.path) {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(command.body)
+        }
+        return when (response.status) {
+            HttpStatusCode.Created, HttpStatusCode.NoContent -> DiaryClarificationResult.Accepted
+            HttpStatusCode.BadRequest -> DiaryClarificationResult.InvalidRequest
+            HttpStatusCode.Unauthorized -> DiaryClarificationResult.AuthRequired
+            HttpStatusCode.NotFound -> DiaryClarificationResult.Unavailable
+            HttpStatusCode.Conflict -> if (response.errorCode() == "clarification_id_reused") {
+                DiaryClarificationResult.IdReused
+            } else {
+                DiaryClarificationResult.Unconfirmed
+            }
+            else -> DiaryClarificationResult.Unconfirmed
+        }
+    }
+
     suspend fun habitList(session: StoredSession, after: String?, limit: Int): HabitListResult {
         val response = http.get("${session.origin}/v1/habits") {
             bearerAuth(session.token)
@@ -168,7 +191,7 @@ internal class HistoryApi(private val http: HttpClient) {
             HttpStatusCode.BadRequest -> return HabitDayPartsResult.InvalidRequest
             HttpStatusCode.NotFound -> return HabitDayPartsResult.Unavailable
             HttpStatusCode.Conflict -> {
-                if (response.habitErrorCode() == "habit_has_no_parts") return HabitDayPartsResult.NoParts
+                if (response.errorCode() == "habit_has_no_parts") return HabitDayPartsResult.NoParts
             }
         }
         response.requireStatus(HttpStatusCode.OK)
@@ -192,7 +215,7 @@ internal class HistoryApi(private val http: HttpClient) {
             HttpStatusCode.BadRequest -> return HabitCompletionMarkResult.InvalidRequest
             HttpStatusCode.NotFound -> return HabitCompletionMarkResult.Unavailable
             HttpStatusCode.Conflict -> {
-                when (response.habitErrorCode()) {
+                when (response.errorCode()) {
                     "completion_id_reused" -> return HabitCompletionMarkResult.CompletionIdReused
                     "habit_uses_parts" -> return HabitCompletionMarkResult.UsesParts
                 }
@@ -210,7 +233,7 @@ internal class HistoryApi(private val http: HttpClient) {
             HttpStatusCode.BadRequest -> return HabitPartMarkResult.InvalidRequest
             HttpStatusCode.NotFound -> return HabitPartMarkResult.Unavailable
             HttpStatusCode.Conflict -> {
-                if (response.habitErrorCode() == "habit_not_started") return HabitPartMarkResult.NotStarted
+                if (response.errorCode() == "habit_not_started") return HabitPartMarkResult.NotStarted
             }
         }
         response.requireStatus(HttpStatusCode.NoContent)
@@ -226,7 +249,7 @@ internal class HistoryApi(private val http: HttpClient) {
         when (response.status) {
             HttpStatusCode.BadRequest -> return SimpleHabitCreationResult.InvalidRequest
             HttpStatusCode.Conflict -> {
-                if (response.habitErrorCode() == "habit_id_reused") return SimpleHabitCreationResult.IdReused
+                if (response.errorCode() == "habit_id_reused") return SimpleHabitCreationResult.IdReused
             }
         }
         if (response.status != HttpStatusCode.OK) response.requireStatus(HttpStatusCode.Created)
@@ -249,7 +272,7 @@ internal class HistoryApi(private val http: HttpClient) {
         when (response.status) {
             HttpStatusCode.BadRequest -> return CompoundHabitCreationResult.InvalidRequest
             HttpStatusCode.Conflict -> {
-                if (response.habitErrorCode() == "habit_id_reused") return CompoundHabitCreationResult.IdReused
+                if (response.errorCode() == "habit_id_reused") return CompoundHabitCreationResult.IdReused
             }
         }
         if (response.status != HttpStatusCode.OK) response.requireStatus(HttpStatusCode.Created)
@@ -343,11 +366,11 @@ internal class HistoryApi(private val http: HttpClient) {
 
 private val goalTotalFormat = Regex("0|[1-9][0-9]*")
 
-private suspend fun HttpResponse.habitErrorCode(): String =
-    historyJson.decodeFromString<HabitError>(bodyAsText()).code
+private suspend fun HttpResponse.errorCode(): String =
+    historyJson.decodeFromString<HistoryApiError>(bodyAsText()).code
 
 @Serializable
-private data class HabitError(val code: String)
+private data class HistoryApiError(val code: String)
 
 private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
     if (status == HttpStatusCode.Unauthorized) throw AuthenticationRequired()
@@ -362,6 +385,12 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 
 @Serializable
 private data class LoginRequest(val credential: String)
+
+internal fun encodeDiaryClarificationRequest(event: String): String =
+    historyJson.encodeToString(DiaryClarificationRequest(event))
+
+@Serializable
+private data class DiaryClarificationRequest(val event: String)
 
 @Serializable
 private data class HabitCompletionRequest(val date: String)

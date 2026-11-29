@@ -46,6 +46,37 @@ class HistoryClient internal constructor(
             }
         }
 
+    /** Prepares the confirmed event for the current account and server without sending it. */
+    suspend fun prepareDiaryClarification(
+        date: String,
+        entryId: String,
+        clarificationId: String,
+        event: String,
+    ): DiaryClarificationPreparationResult = serialized(onFailure = { DiaryClarificationPreparationResult.Error }) {
+        val session = readSession() ?: return@serialized DiaryClarificationPreparationResult.AuthRequired
+        val entry = canonicalUuid(entryId)
+        val clarification = canonicalUuid(clarificationId)
+        if (parseCalendarDate(date) == null || entry == null || clarification == null ||
+            event.length > DIARY_CLARIFICATION_BODY_LIMIT_BYTES || !event.isValidConfirmedText()
+        ) {
+            return@serialized DiaryClarificationPreparationResult.InvalidRequest
+        }
+        val body = encodeDiaryClarificationRequest(event)
+        if (body.encodeToByteArray().size > DIARY_CLARIFICATION_BODY_LIMIT_BYTES) {
+            return@serialized DiaryClarificationPreparationResult.InvalidRequest
+        }
+        val path = "/v1/diary/days/$date/entries/$entry/clarifications/$clarification"
+        DiaryClarificationPreparationResult.Ready(DiaryClarificationCommand(session.scope(), path, body))
+    }
+
+    /** Sends the prepared command once. Retry an unconfirmed result with the same command. */
+    suspend fun sendDiaryClarification(command: DiaryClarificationCommand): DiaryClarificationResult =
+        serialized(onFailure = { DiaryClarificationResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized DiaryClarificationResult.AuthRequired
+            if (session.scope() != command.scope) return@serialized DiaryClarificationResult.StaleCommand
+            api.sendDiaryClarification(session, command)
+        }
+
     /** Reads one page of the active account's habits. Pass the returned cursor to continue. */
     suspend fun habitList(after: String? = null, limit: Int = 50): HabitListResult =
         serialized(onFailure = { HabitListResult.Error }) {
@@ -553,6 +584,7 @@ private const val MAX_PORTION_GRAMS = 100_000
 private const val MAX_VOICE_TRANSCRIPT_CODE_POINTS = 2_000
 private const val MAX_MEAL_NAME_CODE_POINTS = 160
 private const val MEAL_BODY_LIMIT_BYTES = 32 * 1024
+private const val DIARY_CLARIFICATION_BODY_LIMIT_BYTES = 4096
 
 private val mealDateFormat = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -562,7 +594,7 @@ private fun VoiceMealCommand.isValidVoiceMealDraft(): Boolean {
     }
     // Each UTF-16 code unit occupies at least one byte in the JSON representation.
     if (name.length > MEAL_BODY_LIMIT_BYTES ||
-        !name.trim { it.isGoWhitespace() }.isValidMealText(MAX_MEAL_NAME_CODE_POINTS) ||
+        !name.trim { it.isGoWhitespace() }.isValidConfirmedText(MAX_MEAL_NAME_CODE_POINTS) ||
         !transcript.isValidVoiceTranscript()
     ) {
         return false
@@ -585,9 +617,9 @@ private fun String.isValidMealDate(): Boolean {
     return day in 1..daysInMonth
 }
 
-private fun String.isValidVoiceTranscript(): Boolean = isValidMealText(MAX_VOICE_TRANSCRIPT_CODE_POINTS)
+private fun String.isValidVoiceTranscript(): Boolean = isValidConfirmedText(MAX_VOICE_TRANSCRIPT_CODE_POINTS)
 
-private fun String.isValidMealText(maxCodePoints: Int): Boolean {
+private fun String.isValidConfirmedText(maxCodePoints: Int = Int.MAX_VALUE): Boolean {
     var index = 0
     var codePoints = 0
     var hasText = false

@@ -44,6 +44,30 @@ sealed class DiaryDayResult {
     data object Error : DiaryDayResult()
 }
 
+/** A confirmed clarification retained by the caller for an explicit retry. */
+class DiaryClarificationCommand internal constructor(
+    internal val scope: CacheScope,
+    internal val path: String,
+    internal val body: String,
+)
+
+sealed class DiaryClarificationPreparationResult {
+    data class Ready(val command: DiaryClarificationCommand) : DiaryClarificationPreparationResult()
+    data object AuthRequired : DiaryClarificationPreparationResult()
+    data object InvalidRequest : DiaryClarificationPreparationResult()
+    data object Error : DiaryClarificationPreparationResult()
+}
+
+sealed class DiaryClarificationResult {
+    data object Accepted : DiaryClarificationResult()
+    data object InvalidRequest : DiaryClarificationResult()
+    data object AuthRequired : DiaryClarificationResult()
+    data object Unavailable : DiaryClarificationResult()
+    data object IdReused : DiaryClarificationResult()
+    data object StaleCommand : DiaryClarificationResult()
+    data object Unconfirmed : DiaryClarificationResult()
+}
+
 @Serializable
 enum class HabitKind {
     @SerialName("simple") SIMPLE,
