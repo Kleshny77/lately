@@ -26,7 +26,7 @@ func (s *Store) DayEntries(ctx context.Context, account, date string, after *str
 		return DayEntriesPage{}, err
 	}
 	const selectDayEntries = `
-		SELECT ` + entryFields + ` FROM diary_entries AS entry
+		SELECT ` + entryReadFields + ` FROM diary_entries AS entry
 		WHERE entry.account_id = $1 AND entry.entry_date = $2`
 	query := selectDayEntries + ` ORDER BY entry.id LIMIT $3`
 	args := []any{account, day, limit + 1}

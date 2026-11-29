@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"lately/internal/accounts"
 	"lately/internal/diary"
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
@@ -181,7 +182,26 @@ func TestOAuthMCPDiaryDay(t *testing.T) {
 	checkUnavailable("meal")
 	checkUnavailable("transcript-only")
 	checkUnavailable("sibling")
-	firstPage := mcpDiaryDay{Date: day, Entries: []mcpDiaryDayEntry{{ID: first.ID, Events: first.Events}}, NextAfter: new(first.ID)}
+
+	const credential = "synthetic-diary-mcp-fixture"
+	const clarification = "  Подтверждённое уточнение.\n "
+	sessionVerifier, err := accounts.NewDevVerifier(credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := accounts.NewService(pool, sessionVerifier, owner)
+	session, err := sessions.Login(ctx, credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest := NewHandlerWithDiary(nutritionStore, sessions, nil, store)
+	path := diaryClarificationPath(day, first.ID, firstClarificationID)
+	body := clarificationBody(t, clarification)
+	expectUnauthorized(t, requestWithToken(rest, "both", http.MethodPut, path, "", body))
+	expectDiaryClarificationAccepted(t, requestWithToken(rest, session.AccessToken, http.MethodPut, path, "", body), http.StatusCreated)
+
+	eventsWithClarification := append(slices.Clone(first.Events), clarification)
+	firstPage := mcpDiaryDay{Date: day, Entries: []mcpDiaryDayEntry{{ID: first.ID, Events: eventsWithClarification}}, NextAfter: new(first.ID)}
 	expectMCPDiaryPage(t, callDay("both", map[string]any{"date": day, "limit": 1}), firstPage)
 	secondPage := mcpDiaryDay{Date: day, Entries: []mcpDiaryDayEntry{{ID: second.ID, Events: []string{}}}}
 	expectMCPDiaryPage(t, callDay("both", map[string]any{"date": day, "limit": 1, "after": first.ID}), secondPage)
@@ -192,7 +212,7 @@ func TestOAuthMCPDiaryDay(t *testing.T) {
 
 	setLevel(mcpauth.DiaryAccessTranscript)
 	expectMCPDiaryPage(t, callDay("both", args), mcpDiaryDay{Date: day, Entries: []mcpDiaryDayEntry{
-		{ID: first.ID, Events: first.Events, Transcript: new(first.Transcript)},
+		{ID: first.ID, Events: eventsWithClarification, Transcript: new(raw)},
 		{ID: second.ID, Events: []string{}, Transcript: new(second.Transcript)},
 	}})
 	unredacted := mcpDiaryDay{Date: day, Entries: []mcpDiaryDayEntry{{ID: foreign.ID, Events: foreign.Events, Transcript: new(foreign.Transcript)}}}

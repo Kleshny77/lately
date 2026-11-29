@@ -1910,6 +1910,7 @@ paths:
         Возвращает записи владельца действующей сессии за указанную календарную дату.
         Страницы идут по возрастанию UUID. Для следующей страницы передайте `next_after`
         из предыдущего ответа. Последняя страница имеет курсор `null`.
+        В каждой записи уточнения следуют за исходными событиями в порядке добавления.
       parameters:
         - name: date
           in: path
@@ -1947,6 +1948,83 @@ paths:
               example: {code: invalid_request, field: date}
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/diary/days/{date}/entries/{entry_id}/clarifications/{clarification_id}:
+    put:
+      operationId: recordDiaryClarification
+      summary: Добавить подтверждённое событие к записи дневника
+      description: |
+        Добавляет событие к выбранной записи владельца обычной сессии Lately.
+        Исходная запись сохраняет своё содержимое. Для повтора используйте тот же UUID
+        уточнения, дату, UUID записи и текст события.
+      parameters:
+        - name: date
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - name: entry_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: clarification_id
+          in: path
+          required: true
+          description: UUID команды уточнения, уникальный в аккаунте.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        description: JSON в UTF-8 размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event]
+              additionalProperties: false
+              properties:
+                event:
+                  type: string
+                  minLength: 1
+                  description: Подтверждённый текст события. Содержит непробельные символы и сохраняется дословно. Символ NUL запрещён.
+      responses:
+        '201':
+          description: Уточнение сохранено. Тело ответа пустое.
+        '204':
+          description: Точный повтор ранее сохранённого уточнения.
+        '400':
+          description: Некорректная дата, UUID, текст события или тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: event}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Запись недоступна владельцу сессии на выбранную дату.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: diary_entry_not_found}
+        '409':
+          description: UUID уточнения уже использован в аккаунте для другого события или записи.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: clarification_id_reused}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/habits:

@@ -9,3 +9,14 @@ CREATE TABLE IF NOT EXISTS diary_entries (
 
 CREATE INDEX IF NOT EXISTS diary_entries_by_account_date_id
     ON diary_entries (account_id, entry_date, id);
+
+CREATE TABLE IF NOT EXISTS diary_entry_clarifications (
+    account_id text NOT NULL,
+    clarification_id uuid NOT NULL,
+    entry_id uuid NOT NULL,
+    event text NOT NULL,
+    position bigint GENERATED ALWAYS AS IDENTITY,
+    PRIMARY KEY (account_id, clarification_id),
+    UNIQUE (account_id, entry_id, position),
+    FOREIGN KEY (account_id, entry_id) REFERENCES diary_entries(account_id, id)
+);
