@@ -25,7 +25,7 @@ data class HabitCalendarWindow(
 object HabitCalendar {
     /** Uses a selected cell's calendar date to compute an inclusive request range. */
     fun window(scale: HabitCalendarScale, anchor: String): HabitCalendarWindow? {
-        val date = parseHabitCalendarDate(anchor) ?: return null
+        val date = parseCalendarDate(anchor) ?: return null
 
         val (first, last) = when (scale) {
             HabitCalendarScale.YEAR -> LocalDate(date.year, 1, 1) to LocalDate(date.year, 12, 31)
@@ -45,7 +45,7 @@ object HabitCalendar {
     fun currentWeek(today: String): HabitCalendarWindow? = window(HabitCalendarScale.WEEK, today)
 }
 
-internal fun parseHabitCalendarDate(input: String): LocalDate? {
+internal fun parseCalendarDate(input: String): LocalDate? {
     if (input.length != 10) return null
     return LocalDate.parseOrNull(input)?.takeIf { it.year in 1..9999 && it.toString() == input }
 }

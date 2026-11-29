@@ -29,6 +29,23 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    /** Reads one page of the chosen diary day. Pass its nextAfter to request the next page. */
+    suspend fun diaryDay(date: String, after: String? = null, limit: Int = 20): DiaryDayResult =
+        serialized(onFailure = { DiaryDayResult.Error }) {
+            val session = readSession() ?: return@serialized DiaryDayResult.AuthRequired
+            if (parseCalendarDate(date) == null || limit !in 1..100) {
+                return@serialized DiaryDayResult.InvalidRequest
+            }
+            val cursor = after?.let { canonicalUuid(it) ?: return@serialized DiaryDayResult.InvalidRequest }
+            try {
+                api.diaryDay(session, date, cursor, limit)
+            } catch (_: AuthenticationRequired) {
+                DiaryDayResult.AuthRequired
+            } catch (_: IOException) {
+                DiaryDayResult.Offline
+            }
+        }
+
     /** Reads one page of the active account's habits. Pass the returned cursor to continue. */
     suspend fun habitList(after: String? = null, limit: Int = 50): HabitListResult =
         serialized(onFailure = { HabitListResult.Error }) {
@@ -67,7 +84,7 @@ class HistoryClient internal constructor(
         serialized(onFailure = { HabitDayPartsResult.Error }) {
             val session = readSession() ?: return@serialized HabitDayPartsResult.AuthRequired
             val id = canonicalUuid(habitId) ?: return@serialized HabitDayPartsResult.Unavailable
-            if (parseHabitCalendarDate(date) == null) return@serialized HabitDayPartsResult.InvalidRequest
+            if (parseCalendarDate(date) == null) return@serialized HabitDayPartsResult.InvalidRequest
             try {
                 api.habitDayParts(session, id, date)
             } catch (_: AuthenticationRequired) {
@@ -86,7 +103,7 @@ class HistoryClient internal constructor(
             val session = readSession() ?: return@serialized HabitCompletionMarkResult.AuthRequired
             val habit = canonicalUuid(habitId) ?: return@serialized HabitCompletionMarkResult.Unavailable
             val completion = canonicalUuid(completionId) ?: return@serialized HabitCompletionMarkResult.InvalidRequest
-            if (parseHabitCalendarDate(date) == null) return@serialized HabitCompletionMarkResult.InvalidRequest
+            if (parseCalendarDate(date) == null) return@serialized HabitCompletionMarkResult.InvalidRequest
             try {
                 api.markHabitCompletion(session, habit, completion, date)
             } catch (_: AuthenticationRequired) {
@@ -103,7 +120,7 @@ class HistoryClient internal constructor(
             val session = readSession() ?: return@serialized HabitPartMarkResult.AuthRequired
             val habit = canonicalUuid(habitId) ?: return@serialized HabitPartMarkResult.Unavailable
             val part = canonicalUuid(partId) ?: return@serialized HabitPartMarkResult.Unavailable
-            if (parseHabitCalendarDate(date) == null) return@serialized HabitPartMarkResult.InvalidRequest
+            if (parseCalendarDate(date) == null) return@serialized HabitPartMarkResult.InvalidRequest
             try {
                 api.markHabitPart(session, habit, part, date)
             } catch (_: AuthenticationRequired) {
@@ -134,7 +151,7 @@ class HistoryClient internal constructor(
         serialized(onFailure = { CompoundHabitCreationResult.Unconfirmed }) {
             val session = readSession() ?: return@serialized CompoundHabitCreationResult.AuthRequired
             val id = canonicalUuid(command.habitId) ?: return@serialized CompoundHabitCreationResult.InvalidRequest
-            if (parseHabitCalendarDate(command.startDate) == null) {
+            if (parseCalendarDate(command.startDate) == null) {
                 return@serialized CompoundHabitCreationResult.InvalidRequest
             }
             try {
