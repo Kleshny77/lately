@@ -80,6 +80,24 @@ class HistoryClient internal constructor(
         }
 
     /**
+     * Creates a compound habit with the caller's UUID. Retry an
+     * [CompoundHabitCreationResult.Unconfirmed] result with the same command.
+     */
+    suspend fun createCompoundHabit(command: CompoundHabitCreationCommand): CompoundHabitCreationResult =
+        serialized(onFailure = { CompoundHabitCreationResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized CompoundHabitCreationResult.AuthRequired
+            val id = canonicalUuid(command.habitId) ?: return@serialized CompoundHabitCreationResult.InvalidRequest
+            if (parseHabitCalendarDate(command.startDate) == null) {
+                return@serialized CompoundHabitCreationResult.InvalidRequest
+            }
+            try {
+                api.createCompoundHabit(session, id, command)
+            } catch (_: AuthenticationRequired) {
+                CompoundHabitCreationResult.AuthRequired
+            }
+        }
+
+    /**
      * Saves confirmed fields and the original transcript. A caller receiving
      * [MealCreationResult.Unconfirmed] can submit the same command again.
      */
@@ -525,7 +543,7 @@ private fun String.isValidMealText(maxCodePoints: Int): Boolean {
 }
 
 // Go's strings.TrimSpace follows Unicode White_Space, which differs from Char.isWhitespace.
-private fun Char.isGoWhitespace(): Boolean = when (this) {
+internal fun Char.isGoWhitespace(): Boolean = when (this) {
     in '\t'..'\r', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A',
     '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
     else -> false
