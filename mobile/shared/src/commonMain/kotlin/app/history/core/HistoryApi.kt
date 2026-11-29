@@ -113,6 +113,28 @@ internal class HistoryApi(private val http: HttpClient) {
         return DiaryDayResult.Loaded(page)
     }
 
+    suspend fun sendDiaryDayTitle(session: StoredSession, command: DiaryDayTitleCommand): DiaryDayTitleWriteResult {
+        val response = http.put(session.origin + command.path) {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(command.body)
+        }
+        return when (response.status) {
+            HttpStatusCode.OK -> {
+                val title = historyJson.decodeFromString<DiaryDayTitlePayload>(response.bodyAsText()).title
+                if (command.matches(title)) DiaryDayTitleWriteResult.Accepted(title) else DiaryDayTitleWriteResult.Unconfirmed
+            }
+            HttpStatusCode.BadRequest -> DiaryDayTitleWriteResult.InvalidRequest
+            HttpStatusCode.Unauthorized -> DiaryDayTitleWriteResult.AuthRequired
+            HttpStatusCode.NotFound -> if (response.errorCode() == "diary_day_not_found") {
+                DiaryDayTitleWriteResult.Unavailable
+            } else {
+                DiaryDayTitleWriteResult.Unconfirmed
+            }
+            else -> DiaryDayTitleWriteResult.Unconfirmed
+        }
+    }
+
     suspend fun sendDiaryEntry(session: StoredSession, command: DiaryEntryCommand): DiaryEntryWriteResult {
         val response = http.put(session.origin + command.path) {
             bearerAuth(session.token)
@@ -407,6 +429,11 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 
 @Serializable
 private data class LoginRequest(val credential: String)
+
+internal fun encodeDiaryDayTitleRequest(title: String): String = historyJson.encodeToString(DiaryDayTitlePayload(title))
+
+@Serializable
+private data class DiaryDayTitlePayload(val title: String)
 
 internal fun encodeDiaryEntryRequest(transcript: String, events: List<String>): String =
     historyJson.encodeToString(DiaryEntryRequest(transcript, events))
