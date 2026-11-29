@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "MobileCore"
 include(":shared")
+include(":androidApp")

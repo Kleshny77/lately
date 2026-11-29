@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- An explicit localhost rule also disables Android 17's implicit loopback exception. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain>localhost</domain>
+    </domain-config>
+</network-security-config>

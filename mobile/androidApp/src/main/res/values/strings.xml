@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Lately</string>
+    <string name="history_title">История питания</string>
+    <string name="meal_title">Приём пищи</string>
+    <string name="sign_in_title">Вход</string>
+    <string name="server_address">Адрес сервера</string>
+    <string name="credential">Ключ входа</string>
+    <string name="development_credential">Тестовый ключ</string>
+    <string name="sign_in">Войти</string>
+    <string name="sign_out">Выйти</string>
+    <string name="back">Назад</string>
+    <string name="refresh">Обновить</string>
+    <string name="no_history">Пока нет записей</string>
+    <string name="offline_history">Нет связи с сервером. Открыта сохранённая история.</string>
+    <string name="offline_empty">Нет связи с сервером. Сохранённых записей пока нет.</string>
+    <string name="session_invalid">Сессия закончилась. Войдите снова, чтобы обновить историю.</string>
+    <string name="history_error">Не удалось загрузить историю.</string>
+    <string name="credential_invalid">Сервер отклонил ключ входа.</string>
+    <string name="sign_in_offline">Не удалось подключиться к серверу.</string>
+    <string name="sign_in_error">Не удалось войти. Проверьте адрес сервера.</string>
+    <string name="portion_label">Порция</string>
+    <string name="protein_label">Белок</string>
+    <string name="grams_value">%1$s г</string>
+    <string name="portion_unknown">Масса не указана</string>
+    <string name="protein_unknown">Нет данных</string>
+</resources>
