@@ -30,7 +30,7 @@ func (a api) recordDiaryClarification(w http.ResponseWriter, r *http.Request, ac
 		invalid(w, "clarification_id")
 		return
 	}
-	event, ok := readDiaryClarificationEvent(w, r)
+	event, ok := readDiarySingleTextField(w, r, "event", diaryClarificationBodyLimitBytes)
 	if !ok {
 		return
 	}
@@ -52,13 +52,13 @@ func (a api) recordDiaryClarification(w http.ResponseWriter, r *http.Request, ac
 	}
 }
 
-func readDiaryClarificationEvent(w http.ResponseWriter, r *http.Request) (string, bool) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, diaryClarificationBodyLimitBytes))
+func readDiarySingleTextField(w http.ResponseWriter, r *http.Request, field string, limit int64) (string, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil || !utf8.Valid(body) {
 		invalid(w, "body")
 		return "", false
 	}
-	// Read the only allowed field directly so duplicate keys cannot change the confirmed event.
+	// Read the only allowed field directly to reject duplicates and case aliases.
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	open, err := decoder.Token()
 	if err != nil || open != json.Delim('{') {
@@ -66,14 +66,14 @@ func readDiaryClarificationEvent(w http.ResponseWriter, r *http.Request) (string
 		return "", false
 	}
 	key, err := decoder.Token()
-	if err != nil || key != "event" {
+	if err != nil || key != field {
 		invalid(w, "body")
 		return "", false
 	}
 	var raw json.RawMessage
-	var event string
-	if decoder.Decode(&raw) != nil || json.Unmarshal(raw, &event) != nil || !validDiaryJSONSurrogates(raw) {
-		invalid(w, "event")
+	var value string
+	if decoder.Decode(&raw) != nil || json.Unmarshal(raw, &value) != nil || !validDiaryJSONSurrogates(raw) {
+		invalid(w, field)
 		return "", false
 	}
 	closeToken, err := decoder.Token()
@@ -81,7 +81,7 @@ func readDiaryClarificationEvent(w http.ResponseWriter, r *http.Request) (string
 		invalid(w, "body")
 		return "", false
 	}
-	return event, true
+	return value, true
 }
 
 // The JSON decoder validates escape syntax but replaces lone surrogates with U+FFFD.

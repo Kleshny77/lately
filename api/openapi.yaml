@@ -1952,6 +1952,68 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/diary/days/{date}/title:
+    put:
+      operationId: saveDiaryDayTitle
+      summary: Сохранить ручной заголовок дня дневника
+      description: |
+        Сохраняет заголовок для существующего дня владельца действующей сессии Lately.
+        Сохранение текста автозаголовка переводит его в ручной режим.
+        Точный повтор текущего ручного текста оставляет состояние прежним.
+        Разные тексты заменяют друг друга в порядке применения. Повтор старого текста
+        после сохранения другого названия снова заменит текущее название.
+      parameters:
+        - name: date
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+      requestBody:
+        required: true
+        description: JSON в UTF-8 размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              additionalProperties: false
+              properties:
+                title:
+                  type: string
+                  minLength: 1
+                  description: Название сохраняется дословно. Требуется хотя бы один непробельный символ. NUL и непарные суррогаты запрещены.
+      responses:
+        '200':
+          description: Точный сохранённый заголовок дня.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [title]
+                additionalProperties: false
+                properties:
+                  title: {type: string}
+        '400':
+          description: Некорректная дата, заголовок или тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: title}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: На выбранную дату у владельца сессии нет записей.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: diary_day_not_found}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/diary/days/{date}/entries/{entry_id}:
     put:
       operationId: recordDiaryEntry
