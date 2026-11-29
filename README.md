@@ -64,6 +64,31 @@ env -u TEST_RUNNER_LATELY_IOS_DEMO_URL -u TEST_RUNNER_LATELY_IOS_DEMO_KEY \
 
 Второй этап запускает приложение заново и проверяет статус «Офлайн · показана сохранённая история», три записи, 125 г и ревизию 2 того же йогурта. Приложение восстанавливает сессию из Keychain и историю из SQLite. Для второго этапа достаточно ID записи и тестовой области хранения.
 
+## Демоистория на Android
+
+Укажите JDK 25 в `JAVA_HOME` и установите Android SDK 36 и 37, Build Tools 36.0.0 и `platform-tools`. Запустите демостенд в отдельном терминале.
+
+```sh
+python3 scripts/demo.py --api-port 18740
+```
+
+Запустите отдельный эмулятор Android API 35, затем соберите и установите Debug APK из корня репозитория.
+
+```sh
+./mobile/gradlew -p mobile :androidApp:assembleDebug
+adb install mobile/androidApp/build/outputs/apk/debug/androidApp-debug.apk
+```
+
+Откройте Lately на эмуляторе и введите временный ключ из выведенного файла. В Debug с ID `personal.lately.android.demo` адрес `http://10.0.2.2:18740` ведёт на локальный Go-сервер. HTTP ограничен локальными адресами в Debug. Release подключается по HTTPS.
+
+Для автоматической проверки на чистом эмуляторе укажите путь из вывода демостенда в `demo_key_file`.
+
+```sh
+python3 mobile/androidApp/test/smoke_history.py --api http://127.0.0.1:18740 --key-file "$demo_key_file"
+```
+
+Если эмуляторов несколько, добавьте `--serial emulator-5554` с нужным serial. Сценарий сверяет три вымышленных приёма и открывает йогурт 125 г на второй ревизии. В GitHub Actions выберите `android_demo` при ручном запуске `Kotlin shared CI` для проверки на эмуляторе.
+
 ## Веб-история питания
 
 Для локальной проверки нужен Node.js 24 LTS. Запустите Go-сервер командой `./scripts/dev.sh` в первом терминале. Во втором терминале выполните эти команды из корня репозитория.
