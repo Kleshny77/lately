@@ -1986,9 +1986,14 @@ class DiaryDayClientTest {
             val cache = HistoryCache(path)
             cache.replace(scope, null, Snapshot("25", listOf(original)))
             val requests = mutableListOf<String?>()
-            val firstPage = DiaryDayPage(day, listOf(first), first.id)
-            val lastPage = DiaryDayPage(day, listOf(last), null)
+            val title = "  Музей 📚\r\nПрогулка\t "
+            val wireTitle = """  Музей 📚\r\nПрогулка\t """
+            val firstPage = DiaryDayPage(day, listOf(first), first.id, title)
+            val lastPage = DiaryDayPage(day, listOf(last), null, title)
+            val endOfDay = DiaryDayPage(day, emptyList(), null, title)
             val emptyDay = DiaryDayPage(nextDay, emptyList(), null)
+            val legacyDay = "2024-03-02"
+            val legacyEntry = DiaryDayEntry("c1000000-1234-4abc-8def-1234567890ab", "Без заголовка", emptyList())
             withHttp(MockEngine { request ->
                 assertEquals(HttpMethod.Get, request.method)
                 assertEquals("127.0.0.1", request.url.host)
@@ -2001,23 +2006,38 @@ class DiaryDayClientTest {
                     request.url.parameters.names(),
                 )
                 requests += after
-                val page = when (request.url.encodedPath) {
+                val body = when (request.url.encodedPath) {
                     "/v1/diary/days/$day" -> {
                         assertEquals("1", request.url.parameters.getAll("limit")?.single())
                         when (after) {
-                            null -> firstPage
-                            first.id -> lastPage
+                            null -> """
+                                {"date":"$day","entries":[
+                                  {"id":"${first.id}","transcript":"  Утро ☕\nЗапись\t ","events":["  позже  ","раньше\n","  позже  "]}
+                                ],"next_after":"${first.id}","title":"$wireTitle"}
+                            """.trimIndent()
+                            first.id -> """
+                                {"date":"$day","entries":[{"id":"${last.id}","transcript":"","events":[]}],
+                                 "next_after":null,"title":"$wireTitle"}
+                            """.trimIndent()
+                            last.id -> """{"date":"$day","entries":[],"next_after":null,"title":"$wireTitle"}"""
                             else -> throw AssertionError("Unexpected diary continuation")
                         }
                     }
                     "/v1/diary/days/$nextDay" -> {
                         assertNull(after)
                         assertEquals("20", request.url.parameters.getAll("limit")?.single())
-                        emptyDay
+                        """{"date":"$nextDay","entries":[],"next_after":null}"""
+                    }
+                    "/v1/diary/days/$legacyDay" -> {
+                        assertNull(after)
+                        """
+                            {"date":"$legacyDay","entries":[{"id":"${legacyEntry.id}","transcript":"Без заголовка","events":[]}],
+                             "next_after":null}
+                        """.trimIndent()
                     }
                     else -> throw AssertionError("Unexpected diary route")
                 }
-                respond(historyJson.encodeToString(page))
+                respond(body)
             }) { http ->
                 val client = historyClient(http, path, vault, allowLocalHttp = true)
                 val firstResult = assertIs<DiaryDayResult.Loaded>(client.diaryDay(day, limit = 1)).page
@@ -2025,8 +2045,10 @@ class DiaryDayClientTest {
                 assertEquals(listOf<String?>(null), requests)
                 val after = assertNotNull(firstResult.nextAfter).uppercase()
                 assertEquals(DiaryDayResult.Loaded(lastPage), client.diaryDay(day, after, 1))
+                assertEquals(DiaryDayResult.Loaded(endOfDay), client.diaryDay(day, after = last.id, limit = 1))
                 assertEquals(DiaryDayResult.Loaded(emptyDay), client.diaryDay(nextDay))
-                assertEquals(listOf(null, first.id, null), requests)
+                assertEquals(DiaryDayResult.Loaded(DiaryDayPage(legacyDay, listOf(legacyEntry), null)), client.diaryDay(legacyDay))
+                assertEquals(listOf(null, first.id, last.id, null, null), requests)
                 assertEquals(HistoryState(true, listOf(original), HistoryStatus.CACHED), client.cached())
                 assertEquals("25", cache.cursor(scope))
                 assertEquals(stored, vault.read())
