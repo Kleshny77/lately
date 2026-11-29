@@ -3,14 +3,22 @@ import XCTest
 final class DemoHistoryTests: XCTestCase {
     @MainActor
     func testOpensDemoHistoryAndCorrectedPortion() throws {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG
         continueAfterFailure = false
         let demo = try DemoConfiguration()
+        #if targetEnvironment(simulator)
         let app = XCUIApplication()
-        app.launchEnvironment = [
+        #else
+        let app = XCUIApplication(bundleIdentifier: "personal.lately.ios.demo")
+        #endif
+        var launchEnvironment = [
             "LATELY_IOS_DEMO_URL": demo.address,
             "LATELY_IOS_DEMO_NAMESPACE": demo.namespace
         ]
+        if let anchor = demo.anchor {
+            launchEnvironment["LATELY_IOS_DEVICE_DEMO_CERT"] = anchor
+        }
+        app.launchEnvironment = launchEnvironment
         app.launch()
 
         let endpoint = app.textFields["login.endpoint"]
@@ -20,14 +28,41 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertTrue(credential.exists)
         credential.tap()
         credential.typeText(demo.credential)
-        app.buttons["login.submit"].tap()
+        let submit = app.buttons["login.submit"]
+        submit.tap()
 
         let history = app.descendants(matching: .any).matching(identifier: "history.list").firstMatch
+        #if targetEnvironment(simulator)
         XCTAssertTrue(history.waitForExistence(timeout: 15))
+        #else
+        if allowDeviceDemoNetworkIfRequested(in: app), submit.exists, submit.isEnabled {
+            // The first request may have already failed while iOS was asking for permission.
+            submit.tap()
+        }
+        guard history.waitForExistence(timeout: 15) else {
+            XCTFail("История после входа не открылась. \(loginFailure(in: app))")
+            return
+        }
+        #endif
         dismissSavePasswordPrompt(in: app)
         assertDemoHistory(in: app, mealID: demo.mealID)
+        #if !targetEnvironment(simulator)
+        let back = app.navigationBars.buttons.firstMatch
+        XCTAssertTrue(back.exists)
+        back.tap()
+        XCTAssertTrue(history.waitForExistence(timeout: 10))
+        let actions = app.buttons["Действия"]
+        XCTAssertTrue(actions.exists)
+        actions.tap()
+        let signOut = app.buttons["Выйти"]
+        XCTAssertTrue(signOut.waitForExistence(timeout: 5))
+        signOut.tap()
+        XCTAssertTrue(endpoint.waitForExistence(timeout: 15))
+        XCTAssertTrue(credential.exists)
+        XCTAssertFalse(history.exists)
+        #endif
         #else
-        throw XCTSkip("Демостенду нужен Debug на iOS Simulator")
+        throw XCTSkip("Демостенду нужна сборка Debug")
         #endif
     }
 
@@ -59,6 +94,43 @@ final class DemoHistoryTests: XCTestCase {
         throw XCTSkip("Демостенду нужен Debug на iOS Simulator")
         #endif
     }
+
+    #if DEBUG && !targetEnvironment(simulator)
+    @MainActor
+    private func allowDeviceDemoNetworkIfRequested(in app: XCUIApplication) -> Bool {
+        let usage = "Lately подключается к демонстрационному серверу на Mac, чтобы показать тестовую историю питания."
+        let hasDemoPurpose = NSPredicate(format: "label == %@", usage)
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let systemAlert = springboard.alerts.containing(hasDemoPurpose).firstMatch
+        let appAlert = app.alerts.containing(hasDemoPurpose).firstMatch
+        let alert: XCUIElement
+        if systemAlert.waitForExistence(timeout: 5) {
+            alert = systemAlert
+        } else if appAlert.exists {
+            alert = appAlert
+        } else {
+            return false
+        }
+
+        let allow = alert.buttons.matching(NSPredicate(format: "label IN %@", ["Разрешить", "Allow"])).firstMatch
+        XCTAssertTrue(allow.exists, "В системном окне Lately нет кнопки разрешения локальной сети")
+        allow.tap()
+        return true
+    }
+
+    @MainActor
+    private func loginFailure(in app: XCUIApplication) -> String {
+        let messages = [
+            "Не удалось открыть локальное хранилище.",
+            "Проверьте адрес сервера. Подключение по HTTP доступно только к локальному демостенду на симуляторе.",
+            "Не удалось выполнить запрос. Попробуйте ещё раз.",
+            "Сервер недоступен.",
+            "Проверьте ключ входа.",
+            "Не удалось выполнить запрос. Проверьте адрес сервера и попробуйте ещё раз."
+        ]
+        return messages.first(where: { app.staticTexts[$0].exists }) ?? "Сообщение об ошибке входа не видно."
+    }
+    #endif
 
     @MainActor
     private func dismissSavePasswordPrompt(in app: XCUIApplication) {
@@ -98,6 +170,7 @@ private struct DemoConfiguration {
     let credential: String
     let mealID: String
     let namespace: String
+    let anchor: String?
 
     init() throws {
         let env = ProcessInfo.processInfo.environment
@@ -105,18 +178,32 @@ private struct DemoConfiguration {
         let address = env["LATELY_IOS_DEMO_URL"]
         let credential = env["LATELY_IOS_DEMO_KEY"]
         let mealID = env["LATELY_IOS_DEMO_MEAL_ID"]
-        if address == nil, credential == nil, mealID == nil {
+        #if targetEnvironment(simulator)
+        let anchor: String? = nil
+        #else
+        let anchor = env["LATELY_IOS_DEVICE_DEMO_CERT"]
+        #endif
+        if address == nil, credential == nil, mealID == nil, anchor == nil {
             throw XCTSkip("Задайте LATELY_IOS_DEMO_URL, LATELY_IOS_DEMO_KEY и LATELY_IOS_DEMO_MEAL_ID")
         }
         guard let address, let url = URLComponents(string: address), let port = url.port,
-              (1...65535).contains(port), address == "http://127.0.0.1:\(port)",
+              (1...65535).contains(port),
               let credential, credential.range(of: #"\A[A-Za-z0-9_-]{24,128}\z"#, options: .regularExpression) != nil else {
             throw ConfigurationError.invalidOnline
         }
+        #if targetEnvironment(simulator)
+        guard address == "http://127.0.0.1:\(port)" else { throw ConfigurationError.invalidOnline }
+        #else
+        guard let host = url.host, address == "https://\(host):\(port)",
+              let anchor, anchor.utf8.count <= 16_384, let der = Data(base64Encoded: anchor), !der.isEmpty else {
+            throw ConfigurationError.invalidOnline
+        }
+        #endif
         self.address = address
         self.credential = credential
         self.mealID = try Self.readMealID(in: env)
         self.namespace = namespace ?? UUID().uuidString
+        self.anchor = anchor
     }
 
     static func readNamespace(in env: [String: String]) throws -> String? {

@@ -338,6 +338,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = MealHistory/DevelopmentInfo.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Lately;
+				"INFOPLIST_KEY_NSLocalNetworkUsageDescription[sdk=iphoneos*]" = "Lately подключается к демонстрационному серверу на Mac, чтобы показать тестовую историю питания.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
@@ -347,7 +348,9 @@
 					"-framework",
 					HistoryCore,
 				);
+				LATELY_IOS_BUNDLE_IDENTIFIER = personal.lately.ios;
 				PRODUCT_BUNDLE_IDENTIFIER = personal.lately.ios;
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = "$(LATELY_IOS_BUNDLE_IDENTIFIER)";
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
 				SWIFT_VERSION = 5.0;
