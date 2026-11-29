@@ -2305,6 +2305,170 @@ class HabitPartsClientTest {
     """.trimIndent()
 }
 
+class CompoundHabitCreationTest {
+    private val command = CompoundHabitCreationCommand(
+        historyHabitId.uppercase(), " Зубы ", historyDay, listOf(" Утро", "Вечер "),
+    )
+    private val accepted = CompoundHabitCreationResult.Accepted(
+        CompoundHabit(historyHabitId, "Зубы", historyDay, listOf(
+            CompoundHabitPart(morningPartId, "Утро"),
+            CompoundHabitPart(eveningPartId, "Вечер"),
+        )),
+    )
+
+    @Test
+    fun acceptsCreationAndReplaysTheExactPutAfterAResponseIsLost() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            val expectedBody = """{"name":" Зубы ","start_date":"2024-02-29","parts":[" Утро","Вечер "]}"""
+            val expectedUrl = "$origin/v1/habits/$historyHabitId/compound"
+            for (loseFirstResponse in listOf(false, true)) {
+                val requests = mutableListOf<Pair<String, String>>()
+                withHttp(MockEngine { request ->
+                    assertEquals(HttpMethod.Put, request.method)
+                    assertEquals(expectedUrl, request.url.toString())
+                    assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                    assertNull(request.headers["Idempotency-Key"])
+                    val body = assertIs<TextContent>(request.body)
+                    assertEquals(ContentType.Application.Json, body.contentType)
+                    requests += request.url.toString() to body.text
+                    if (loseFirstResponse && requests.size == 1) throw IOException("response lost after creation")
+                    respond(habitReceiptJson(), if (loseFirstResponse) HttpStatusCode.OK else HttpStatusCode.Created)
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    if (loseFirstResponse) {
+                        assertEquals(CompoundHabitCreationResult.Unconfirmed, client.createCompoundHabit(command))
+                    }
+                    assertEquals(accepted, client.createCompoundHabit(command))
+                    assertEquals(HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction)), client.cached())
+                    assertEquals("25", cache.cursor(scope))
+                    assertEquals(stored, vault.read())
+                }
+                assertEquals(List(if (loseFirstResponse) 2 else 1) { expectedUrl to expectedBody }, requests)
+            }
+        }
+    }
+
+    @Test
+    fun requiresSessionUuidAndCalendarDateBeforeSending() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("A missing session or invalid key or date must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(CompoundHabitCreationResult.AuthRequired, client.createCompoundHabit(command))
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                for (invalid in listOf(
+                    command.copy(habitId = "$historyHabitId/../another"),
+                    command.copy(habitId = "$historyHabitId%2Fanother"),
+                    command.copy(startDate = "2024-02-30"),
+                    command.copy(startDate = "2024-2-29"),
+                    command.copy(startDate = "0000-01-01"),
+                )) {
+                    assertEquals(CompoundHabitCreationResult.InvalidRequest, client.createCompoundHabit(invalid))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesKnownRejectionsAndValidatesSuccessfulReceipts() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            data class Case(
+                val status: HttpStatusCode,
+                val result: CompoundHabitCreationResult,
+                val body: String = "",
+                val input: CompoundHabitCreationCommand? = null,
+            )
+            val unconfirmed = CompoundHabitCreationResult.Unconfirmed
+            val cases = listOf(
+                Case(
+                    HttpStatusCode.BadRequest,
+                    CompoundHabitCreationResult.InvalidRequest,
+                    input = command.copy(name = "", parts = listOf("Утро")),
+                ),
+                Case(HttpStatusCode.Unauthorized, CompoundHabitCreationResult.AuthRequired),
+                Case(HttpStatusCode.Conflict, CompoundHabitCreationResult.IdReused, """{"code":"habit_id_reused"}"""),
+                Case(HttpStatusCode.Conflict, unconfirmed, """{"code":"other"}"""),
+                Case(HttpStatusCode.Conflict, unconfirmed, "{"),
+                Case(HttpStatusCode.ServiceUnavailable, unconfirmed),
+                Case(HttpStatusCode.Accepted, unconfirmed, habitReceiptJson()),
+                Case(HttpStatusCode.Created, unconfirmed, "{"),
+                Case(HttpStatusCode.OK, unconfirmed, habitReceiptJson(id = morningPartId)),
+                Case(HttpStatusCode.Created, unconfirmed, habitReceiptJson(date = "2024-03-01")),
+                Case(HttpStatusCode.Created, unconfirmed, habitReceiptJson(name = "Другая привычка")),
+                Case(HttpStatusCode.OK, unconfirmed, habitReceiptJson(parts = """[{"id":"$morningPartId","name":"Утро"}]""")),
+                Case(
+                    HttpStatusCode.OK,
+                    unconfirmed,
+                    habitReceiptJson(parts = """[{"id":"$eveningPartId","name":"Вечер"},{"id":"$morningPartId","name":"Утро"}]"""),
+                ),
+                Case(HttpStatusCode.Created, unconfirmed, habitReceiptJson(eveningId = morningPartId)),
+                Case(HttpStatusCode.OK, unconfirmed, habitReceiptJson(eveningId = eveningPartId.uppercase())),
+                Case(HttpStatusCode.Created, unconfirmed, habitReceiptJson(eveningId = "invalid-id")),
+            )
+            for (case in cases) {
+                var requests = 0
+                withHttp(MockEngine {
+                    requests++
+                    respond(case.body, case.status)
+                }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    assertEquals(
+                        case.result,
+                        client.createCompoundHabit(case.input ?: command),
+                        "unexpected result for ${case.status} ${case.body}",
+                    )
+                }
+                assertEquals(1, requests)
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationWhileAwaitingCreationReceipt() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            val propagated = CompletableDeferred<Unit>()
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Put, request.method)
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val job = launch {
+                    try {
+                        client.createCompoundHabit(command)
+                    } catch (cancelled: CancellationException) {
+                        propagated.complete(Unit)
+                        throw cancelled
+                    }
+                }
+                started.await()
+                job.cancelAndJoin()
+                assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+
+    private fun habitReceiptJson(
+        id: String = historyHabitId,
+        date: String = historyDay,
+        name: String = "Зубы",
+        eveningId: String = eveningPartId,
+        parts: String = """[{"id":"$morningPartId","name":"Утро"},{"id":"$eveningId","name":"Вечер"}]""",
+    ) = """{"id":"$id","name":"$name","start_date":"$date","parts":$parts}"""
+}
+
 private const val historyHabitId = "b91c0817-b2e0-43b6-bbb9-88ccb5c0cd83"
 private const val habitHistoryPath = "/v1/habits/$historyHabitId/history"
 private const val historyDay = "2024-02-29"
