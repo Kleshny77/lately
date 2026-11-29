@@ -1757,6 +1757,62 @@ paths:
           $ref: '#/components/responses/MealNotFound'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/habits/{id}:
+    put:
+      operationId: createSimpleHabit
+      summary: Создать простую привычку с UUID клиента
+      description: |
+        UUID закрепляется за привычкой в аккаунте текущей сессии. Повтор с тем же
+        UUID и именем возвращает ту же простую привычку. Сервер обрезает пробелы вокруг
+        имени перед сохранением и сравнением. У новой привычки нет дневной цели.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: UUID для новой привычки, созданный клиентом.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4 КиБ.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name:
+                  type: string
+                  description: От 1 до 160 символов после обрезки пробелов.
+            example: {name: Крем для рук}
+      responses:
+        '200':
+          description: Ранее созданная простая привычка с тем же именем.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleHabit'
+        '201':
+          description: Созданная простая привычка.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleHabit'
+        '400':
+          description: Некорректный UUID, тело запроса или имя.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: name}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/HabitIDReused'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/habits/{id}/compound:
     put:
       operationId: createCompoundHabit
@@ -1819,16 +1875,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          description: UUID принадлежит простой привычке или сохранённая составная привычка отличается именем, датой начала или частями.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [code]
-                additionalProperties: false
-                properties:
-                  code: {type: string, const: habit_id_reused}
-              example: {code: habit_id_reused}
+          $ref: '#/components/responses/HabitIDReused'
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/habits/{id}/history:
@@ -2285,6 +2332,17 @@ components:
             properties:
               code: {type: string, const: habit_not_found}
           example: {code: habit_not_found}
+    HabitIDReused:
+      description: UUID в этом аккаунте принадлежит привычке другого типа или сохранённое содержимое отличается.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: habit_id_reused}
+          example: {code: habit_id_reused}
     MealStockDebitState:
       description: Запрос не сделан, списание отложено с причиной или завершено.
       content:
@@ -2323,6 +2381,13 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    SimpleHabit:
+      type: object
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, minLength: 1, maxLength: 160}
     CompoundHabit:
       type: object
       required: [id, name, start_date, parts]
