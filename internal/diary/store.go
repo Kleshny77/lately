@@ -86,6 +86,9 @@ func (s *Store) RecordEntry(ctx context.Context, account string, input Entry) (E
 			RETURNING `+entryFields, account, id, day, input.Transcript, input.Events))
 		if !errors.Is(err, pgx.ErrNoRows) {
 			created = err == nil
+			if created && len(saved.Events) > 0 {
+				return bumpDayTitleRevision(ctx, tx, account, day)
+			}
 			return err
 		}
 		// Read a fresh snapshot after the INSERT has waited for a concurrent writer.
