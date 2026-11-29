@@ -213,12 +213,16 @@ class VerifyWebDemoTests(unittest.TestCase):
 
 
 class DemoCheckLifecycleTests(unittest.TestCase):
-    def run_check(self, stand, *, web=False):
+    def run_check(self, stand, *, web=False, api_port=None):
         stdout, stderr = StringIO(), StringIO()
-        with patch.object(demo, "Demo", return_value=stand), patch.object(demo.shutil, "which", return_value="tool"), \
+        args = ["--check", "--web"] if web else ["--check"]
+        if api_port is not None:
+            args.extend(("--api-port", api_port))
+        with patch.object(demo, "Demo", return_value=stand) as make_stand, patch.object(demo.shutil, "which", return_value="tool"), \
                 patch.object(demo, "find_web_node", return_value="node") as find_node, \
                 patch.object(demo.signal, "signal"), redirect_stdout(stdout), redirect_stderr(stderr):
-            status = demo.main(["--check", "--web"] if web else ["--check"])
+            status = demo.main(args)
+        self.assertEqual(make_stand.call_args.kwargs, {"api_port": int(api_port) if api_port is not None else 0})
         self.assertEqual(find_node.call_count, int(web))
         stand.run.assert_called_once_with("node" if web else None, check=True)
         stand.close.assert_called_once_with()
@@ -266,10 +270,29 @@ class DemoCheckLifecycleTests(unittest.TestCase):
             else:
                 self.assertEqual((status, stdout), (1, ""))
 
+    def test_passes_explicit_port_with_existing_check_modes(self):
+        for raw_port, web in (("1", False), ("65535", False), ("018740", True)):
+            stand = Mock()
+            stand.run.return_value = WEB_REPORT if web else REPORT
+            stand.close.return_value = True
+            with self.subTest(port=raw_port, web=web):
+                status, stdout, stderr = self.run_check(stand, web=web, api_port=raw_port)
+                self.assertEqual((status, json.loads(stdout), stderr), (0, stand.run.return_value, ""))
+
+    def test_rejects_invalid_port_before_creating_demo(self):
+        for raw_port in ("", "0", "000", "-1", "65536", "12.5", "1_8740", "порт", "１２"):
+            with self.subTest(port=raw_port):
+                stderr = StringIO()
+                with patch.object(demo, "Demo") as make_stand, redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                    demo.main(["--api-port", raw_port])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("от 1 до 65535", stderr.getvalue())
+                make_stand.assert_not_called()
+
 
 class DemoRestartTests(unittest.TestCase):
-    def make_stand(self):
-        stand = demo.Demo(SimpleNamespace(requested=False))
+    def make_stand(self, *, api_port=0):
+        stand = demo.Demo(SimpleNamespace(requested=False), api_port=api_port)
         self.addCleanup(demo.shutil.rmtree, stand.directory, ignore_errors=True)
         stand.data.mkdir()
         stand.server = Mock()
@@ -279,8 +302,25 @@ class DemoRestartTests(unittest.TestCase):
             process.wait.return_value = 0
         return stand
 
-    def test_restart_stops_api_then_database_and_waits_for_new_processes(self):
-        stand = self.make_stand()
+    def test_start_api_binds_loopback_and_checks_the_reported_port(self):
+        for requested, reported in ((0, 9123), (18740, 18740), (18740, 9123)):
+            with self.subTest(requested=requested, reported=reported):
+                stand = self.make_stand(api_port=requested)
+                process = Mock()
+                binary = stand.directory / "server"
+                with patch.object(stand, "start_process", return_value=process) as startup, \
+                        patch.object(stand, "wait_for_log", return_value=("", str(reported))):
+                    if requested and requested != reported:
+                        with self.assertRaisesRegex(demo.DemoError, "9123 вместо заданного 18740"):
+                            stand.start_api(binary, "fixture-key", stand.directory / "server.log")
+                    else:
+                        self.assertEqual(stand.start_api(binary, "fixture-key", stand.directory / "server.log"), reported)
+                startup.assert_called_once()
+                self.assertEqual(startup.call_args.args[1]["DAILY_HTTP_ADDR"], f"127.0.0.1:{requested}")
+                self.assertIs(stand.server, process)
+
+    def test_restart_reuses_fixed_port_after_stopping_api_and_database(self):
+        stand = self.make_stand(api_port=18740)
         old_api, old_postgres = stand.server, stand.postgres
         binary, environment = stand.directory / "server", {"PATH": "fixture"}
         new_postgres, new_api = Mock(), Mock()
@@ -298,8 +338,8 @@ class DemoRestartTests(unittest.TestCase):
         startup = Mock(side_effect=[new_postgres, new_api])
         sequence.attach_mock(startup, "start_process")
         with patch.object(stand, "start_process", startup), \
-                patch.object(stand, "wait_for_log", side_effect=[None, ("", "9123")]) as readiness:
-            self.assertEqual(stand.restart_backend(binary, "fixture-key", environment), 9123)
+                patch.object(stand, "wait_for_log", side_effect=[None, ("", "18740")]) as readiness:
+            self.assertEqual(stand.restart_backend(binary, "fixture-key", environment), 18740)
         self.assertEqual([entry[0] for entry in sequence.mock_calls],
                          ["stop_api", "stop_postgres", "start_process", "start_process"])
         old_api.send_signal.assert_called_once_with(demo.signal.SIGTERM)
@@ -310,7 +350,7 @@ class DemoRestartTests(unittest.TestCase):
         api_args, api_env, api_log = startup.call_args_list[1].args
         self.assertEqual((api_args, api_env["DAILY_DEV_TOKEN"], api_log.name),
                          ([binary], "fixture-key", "server-restart.log"))
-        self.assertEqual(api_env["DAILY_HTTP_ADDR"], "127.0.0.1:0")
+        self.assertEqual(api_env["DAILY_HTTP_ADDR"], "127.0.0.1:18740")
         self.assertEqual([entry.args[0] for entry in readiness.call_args_list], [new_postgres, new_api])
         self.assertIs(stand.postgres, new_postgres)
         self.assertIs(stand.server, new_api)
