@@ -17,7 +17,12 @@ final class DiaryDemo {
     private(set) var loaded = false
     private(set) var loading = false
     private(set) var message: String?
-    var path: [String] = []
+    private(set) var detailGeneration = 0
+    var path: [String] = [] {
+        didSet {
+            if oldValue != path { detailGeneration += 1 }
+        }
+    }
 
     init(client: HistoryClient?) {
         self.client = client
@@ -44,6 +49,12 @@ final class DiaryDemo {
 
     func isCurrent(_ requestGeneration: Int) -> Bool {
         generation == requestGeneration && isPresented && !needsSignIn && !Task.isCancelled
+    }
+
+    func updateTitle(_ title: String?, for date: String) {
+        if let index = days.firstIndex(where: { $0.date == date }) {
+            days[index] = DiaryDayListItem(date: date, title: title)
+        }
     }
 
     func loadDays() async {
@@ -166,21 +177,74 @@ struct DiaryDemoScreen: View {
 }
 
 private struct DiaryDayScreen: View {
+    private enum Request: Equatable {
+        case entries
+        case saveTitle(String)
+        case readTitle
+    }
+
+    private struct PendingRequest {
+        let action: Request
+        let generation: Int
+        let detailGeneration: Int
+
+        @MainActor
+        init(_ action: Request, diary: DiaryDemo) {
+            self.action = action
+            generation = diary.generation
+            detailGeneration = diary.detailGeneration
+        }
+    }
+
+    private enum TitleNotice {
+        case saved
+        case unconfirmed
+        case invalid
+        case unavailable
+        case preparationFailed
+    }
+
     let diary: DiaryDemo
     let date: String
     let signOut: () -> Void
     @State private var entries: [DiaryDayEntry] = []
     @State private var title: String?
     @State private var nextAfter: String?
-    @State private var pageRequest = 0
-    @State private var loading = true
-    @State private var message: String?
+    @State private var loadedEntries = false
+    @State private var entriesMessage: String?
+    @State private var requestID = 0
+    @State private var pendingRequest: PendingRequest?
+    @State private var activeRequest: Request?
+    @State private var editing = false
+    @State private var draft = ""
+    @State private var titleNotice: TitleNotice?
+    @State private var titleObserved: Bool?
+    @FocusState private var titleFocused: Bool
+
+    @MainActor
+    init(diary: DiaryDemo, date: String, signOut: @escaping () -> Void) {
+        self.diary = diary
+        self.date = date
+        self.signOut = signOut
+        _pendingRequest = State(initialValue: PendingRequest(.entries, diary: diary))
+    }
+
+    private var request: Request? { activeRequest ?? pendingRequest?.action }
+    private var isSaving: Bool {
+        if case .saveTitle? = request { return true }
+        return false
+    }
 
     var body: some View {
         List {
             if let title {
                 Text(verbatim: title)
+                    .accessibilityIdentifier("diary.title.current")
             }
+            if editing {
+                titleEditor
+            }
+            titleFeedback
             ForEach(entries, id: \.id) { entry in
                 Section {
                     Text(verbatim: entry.transcript)
@@ -194,19 +258,23 @@ private struct DiaryDayScreen: View {
                     }
                 }
             }
-            if loading {
+            if request == .entries {
                 ProgressView("Загрузка записей…")
-            } else if let message {
-                Text(message)
-                Button("Повторить", action: requestNextPage)
+            } else if let entriesMessage {
+                Text(entriesMessage)
+                Button("Повторить") { enqueue(.entries) }
+                    .disabled(request != nil)
             } else if nextAfter != nil {
-                Button(action: requestNextPage) {
+                Button {
+                    enqueue(.entries)
+                } label: {
                     Text("Ещё записи")
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                 }
+                .disabled(request != nil)
                 .accessibilityIdentifier("diary.entries.more")
-            } else if entries.isEmpty {
+            } else if loadedEntries && entries.isEmpty {
                 Text("За этот день нет записей.")
             }
         }
@@ -218,41 +286,173 @@ private struct DiaryDayScreen: View {
                 Button("Выйти", role: .destructive, action: signOut)
                     .accessibilityIdentifier("diary.signOut")
             }
-        }
-        .task(id: pageRequest) { await loadEntries() }
-    }
-
-    private func requestNextPage() {
-        guard !loading else { return }
-        loading = true
-        message = nil
-        pageRequest += 1
-    }
-
-    private func loadEntries() async {
-        let requestGeneration = diary.generation
-        guard let client = diary.client, diary.isCurrent(requestGeneration) else { return }
-        defer {
-            if diary.isCurrent(requestGeneration) { loading = false }
-        }
-
-        do {
-            let result = try await client.diaryDay(date: date, after: nextAfter, limit: diaryPageSize)
-            guard diary.isCurrent(requestGeneration) else { return }
-            switch result {
-            case let loadedPage as DiaryDayResult.Loaded:
-                entries.append(contentsOf: loadedPage.page.entries)
-                title = loadedPage.page.title
-                nextAfter = loadedPage.page.nextAfter
-            case is DiaryDayResult.AuthRequired:
-                diary.requireSignIn()
-            case is DiaryDayResult.Offline:
-                message = "Записи недоступны без связи с сервером."
-            default:
-                message = "Не удалось загрузить записи."
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Изменить заголовок", systemImage: "pencil") {
+                    draft = title ?? ""
+                    titleNotice = nil
+                    titleObserved = nil
+                    editing = true
+                }
+                .disabled(!loadedEntries || request != nil || editing)
+                .accessibilityIdentifier("diary.title.edit")
             }
-        } catch {
-            if diary.isCurrent(requestGeneration) { message = "Не удалось загрузить записи." }
+        }
+        .task(id: requestID) { [requestID] in await performRequest(requestID) }
+    }
+
+    private var titleEditor: some View {
+        Section("Заголовок") {
+            TextField("Заголовок", text: $draft, axis: .vertical)
+                .lineLimit(1...3)
+                .focused($titleFocused)
+                .disabled(request != nil)
+                .accessibilityIdentifier("diary.title.field")
+            Button {
+                titleFocused = false
+                enqueue(.saveTitle(draft))
+            } label: {
+                Text("Сохранить")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .disabled(request != nil || draft.unicodeScalars.allSatisfy { $0.properties.isWhitespace })
+            .accessibilityIdentifier("diary.title.save")
+        }
+    }
+
+    @ViewBuilder
+    private var titleFeedback: some View {
+        if isSaving {
+            ProgressView("Сохранение заголовка…")
+                .accessibilityIdentifier("diary.title.saving")
+        } else {
+            switch titleNotice {
+            case .saved:
+                Text("Заголовок сохранён.")
+                    .accessibilityIdentifier("diary.title.saved")
+            case .unconfirmed:
+                Text("Сохранение не подтверждено.")
+                    .accessibilityIdentifier("diary.title.unconfirmed")
+                Button {
+                    titleFocused = false
+                    enqueue(.readTitle)
+                } label: {
+                    Text("Прочитать текущий заголовок")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .disabled(request != nil)
+                .accessibilityIdentifier("diary.title.reload")
+                if request == .readTitle {
+                    ProgressView("Чтение заголовка…")
+                } else if let titleObserved {
+                    if titleObserved {
+                        Text("Текущий заголовок прочитан с сервера.")
+                            .accessibilityIdentifier("diary.title.observed")
+                    } else {
+                        Text("Не удалось прочитать текущий заголовок.")
+                    }
+                }
+            case .invalid:
+                Text("Проверьте заголовок.")
+            case .unavailable:
+                Text("День недоступен.")
+            case .preparationFailed:
+                Text("Не удалось подготовить заголовок к сохранению.")
+            case nil:
+                EmptyView()
+            }
+        }
+    }
+
+    private func enqueue(_ request: Request) {
+        guard self.request == nil else { return }
+        pendingRequest = PendingRequest(request, diary: diary)
+        requestID += 1
+    }
+
+    private func performRequest(_ id: Int) async {
+        guard let client = diary.client, id == requestID, let pendingRequest else { return }
+        func isCurrent() -> Bool {
+            diary.isCurrent(pendingRequest.generation)
+                && diary.detailGeneration == pendingRequest.detailGeneration && diary.path.last == date
+        }
+        guard isCurrent() else { return }
+        // Consume this action before the first await so a view task cannot replay it.
+        let action = pendingRequest.action
+        activeRequest = action
+        self.pendingRequest = nil
+        defer {
+            if isCurrent() { activeRequest = nil }
+        }
+        switch action {
+        case .entries, .readTitle:
+            await readDay(client: client, titleOnly: action == .readTitle, isCurrent: isCurrent)
+        case let .saveTitle(value):
+            await saveTitle(value, client: client, isCurrent: isCurrent)
+        }
+    }
+
+    private func readDay(client: HistoryClient, titleOnly: Bool, isCurrent: () -> Bool) async {
+        guard isCurrent() else { return }
+        if !titleOnly { entriesMessage = nil }
+        let result = try? await client.diaryDay(date: date, after: titleOnly ? nil : nextAfter, limit: diaryPageSize)
+        guard isCurrent() else { return }
+        switch result {
+        case let loaded as DiaryDayResult.Loaded:
+            title = loaded.page.title
+            diary.updateTitle(title, for: date)
+            if titleOnly {
+                titleObserved = true
+            } else {
+                entries.append(contentsOf: loaded.page.entries)
+                nextAfter = loaded.page.nextAfter
+                loadedEntries = true
+            }
+        case is DiaryDayResult.AuthRequired:
+            diary.requireSignIn()
+        default:
+            if titleOnly {
+                titleObserved = false
+            } else if result is DiaryDayResult.Offline {
+                entriesMessage = "Записи недоступны без связи с сервером."
+            } else {
+                entriesMessage = "Не удалось загрузить записи."
+            }
+        }
+    }
+
+    private func saveTitle(_ value: String, client: HistoryClient, isCurrent: () -> Bool) async {
+        guard isCurrent() else { return }
+        let preparation = try? await client.prepareDiaryDayTitle(date: date, title: value)
+        guard isCurrent() else { return }
+        titleObserved = nil
+        switch preparation {
+        case let ready as DiaryDayTitlePreparationResult.Ready:
+            let result = try? await client.sendDiaryDayTitle(command: ready.command)
+            guard isCurrent() else { return }
+            switch result {
+            case let accepted as DiaryDayTitleWriteResult.Accepted:
+                title = accepted.title
+                diary.updateTitle(accepted.title, for: date)
+                titleNotice = .saved
+                editing = false
+                draft = ""
+            case is DiaryDayTitleWriteResult.AuthRequired, is DiaryDayTitleWriteResult.StaleCommand:
+                diary.requireSignIn()
+            case is DiaryDayTitleWriteResult.InvalidRequest:
+                titleNotice = .invalid
+            case is DiaryDayTitleWriteResult.Unavailable:
+                titleNotice = .unavailable
+            default:
+                titleNotice = .unconfirmed
+            }
+        case is DiaryDayTitlePreparationResult.AuthRequired:
+            diary.requireSignIn()
+        case is DiaryDayTitlePreparationResult.InvalidRequest:
+            titleNotice = .invalid
+        default:
+            titleNotice = .preparationFailed
         }
     }
 }
