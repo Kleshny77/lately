@@ -69,8 +69,9 @@ class StopRequested(Exception):
 
 
 class Demo:
-    def __init__(self, stop):
+    def __init__(self, stop, *, api_port=0):
         self.stop = stop
+        self.api_port = api_port
         # A short path keeps the private socket under the macOS Unix socket limit.
         self.directory = Path(tempfile.mkdtemp(prefix="lately-demo-", dir="/tmp"))
         self.data = self.directory / "db"
@@ -200,16 +201,20 @@ class Demo:
             "host": str(self.socket_dir), "port": POSTGRES_PORT, "user": POSTGRES_USER,
             "sslmode": "disable", "timezone": "UTC", "passfile": str(self.directory / "no-passfile"),
         })
+        address = f"{LOCAL_HOST}:{self.api_port}"
         self.server = self.start_process([binary], {
             "DAILY_DATABASE_URL": f"postgresql:///postgres?{database_options}",
-            "DAILY_HTTP_ADDR": LOCAL_HOST + ":0",
+            "DAILY_HTTP_ADDR": address,
             "DAILY_AUTH_MODE": "development",
             "DAILY_DEV_TOKEN": credential,
         }, log)
-        match = self.wait_for_log(self.server, log, API_ADDRESS_LOG, "API Lately", 20)
+        label = f"API Lately на {address}" if self.api_port else "API Lately"
+        match = self.wait_for_log(self.server, log, API_ADDRESS_LOG, label, 20)
         port = int(match[1])
         if port > 65535:
             raise DemoError("API Lately сообщил неверный порт")
+        if self.api_port and port != self.api_port:
+            raise DemoError(f"API Lately сообщил порт {port} вместо заданного {self.api_port}")
         return port
 
     def restart_backend(self, binary, credential, postgres_env):
@@ -546,8 +551,18 @@ def verify_demo_linked_import(request, credential, restart):
         raise DemoError(str(error)) from None
 
 
+def parse_api_port(value):
+    digits = value.lstrip("0")
+    if re.fullmatch(r"[1-9][0-9]{0,4}", digits):
+        port = int(digits)
+        if port <= 65535:
+            return port
+    raise argparse.ArgumentTypeError("порт API должен быть целым числом от 1 до 65535")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Локальный демостенд Lately")
+    parser.add_argument("--api-port", type=parse_api_port, default=0, metavar="PORT", help="задать порт API на 127.0.0.1")
     parser.add_argument("--web", action="store_true", help="запустить веб на http://127.0.0.1:5174")
     parser.add_argument("--check", action="store_true", help="проверить демостенд и остановить запущенные процессы")
     parser.add_argument("--check-meal-import", action="store_true", help="проверить повтор импорта после перезапуска")
@@ -572,7 +587,7 @@ def main(argv=None):
         for tool in ("go", "initdb", "postgres"):
             if shutil.which(tool) is None:
                 raise DemoError(f"Нужен {tool} в PATH")
-        demo = Demo(stop)
+        demo = Demo(stop, api_port=options.api_port)
         if options.check_linked_import:
             report = demo.run(web_node, check_linked_import=True)
         elif options.check_meal_import:
