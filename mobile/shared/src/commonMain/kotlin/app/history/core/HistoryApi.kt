@@ -134,6 +134,31 @@ internal class HistoryApi(private val http: HttpClient) {
         return HabitDayPartsResult.Loaded(day)
     }
 
+    suspend fun markHabitCompletion(
+        session: StoredSession,
+        habitId: String,
+        completionId: String,
+        date: String,
+    ): HabitCompletionMarkResult {
+        val response = http.put("${session.origin}/v1/habits/$habitId/completions/$completionId") {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(HabitCompletionRequest(date)))
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return HabitCompletionMarkResult.InvalidRequest
+            HttpStatusCode.NotFound -> return HabitCompletionMarkResult.Unavailable
+            HttpStatusCode.Conflict -> {
+                when (response.habitErrorCode()) {
+                    "completion_id_reused" -> return HabitCompletionMarkResult.CompletionIdReused
+                    "habit_uses_parts" -> return HabitCompletionMarkResult.UsesParts
+                }
+            }
+        }
+        response.requireStatus(HttpStatusCode.NoContent)
+        return HabitCompletionMarkResult.Accepted
+    }
+
     suspend fun markHabitPart(session: StoredSession, habitId: String, partId: String, date: String): HabitPartMarkResult {
         val response = http.put("${session.origin}/v1/habits/$habitId/parts/$partId/completions/$date") {
             bearerAuth(session.token)
@@ -294,6 +319,9 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
 
 @Serializable
 private data class LoginRequest(val credential: String)
+
+@Serializable
+private data class HabitCompletionRequest(val date: String)
 
 @Serializable
 private data class CreateSimpleHabitRequest(val name: String)

@@ -2612,6 +2612,133 @@ class SimpleHabitCreationTest {
         """{"id":"$id","name":"$name"}"""
 }
 
+class HabitCompletionMarkTest {
+    private val completionId = "a2345678-1234-4abc-8def-1234567890ab"
+    private val completionUrl = "$origin/v1/habits/$historyHabitId/completions/$completionId"
+
+    @Test
+    fun retriesTheSamePutAfterResponseLossAndLeavesLocalHistoryUntouched() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            val requests = mutableListOf<Pair<String, String>>()
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Put, request.method)
+                assertEquals(completionUrl, request.url.toString())
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                assertNull(request.headers["Idempotency-Key"])
+                val body = assertIs<TextContent>(request.body)
+                assertEquals(ContentType.Application.Json, body.contentType)
+                requests += request.url.toString() to body.text
+                if (requests.size == 1) throw IOException("response lost after marking")
+                respond("", HttpStatusCode.NoContent)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(
+                    HabitCompletionMarkResult.Unconfirmed,
+                    client.markHabitCompletion(historyHabitId.uppercase(), completionId.uppercase(), historyDay),
+                )
+                assertEquals(
+                    HabitCompletionMarkResult.Accepted,
+                    client.markHabitCompletion(historyHabitId, completionId, historyDay),
+                )
+                assertEquals(
+                    HistoryState(true, listOf(mealBeforeCorrection), HistoryStatus.CACHED, listOf(correction)),
+                    client.cached(),
+                )
+                assertEquals("25", cache.cursor(scope))
+                assertEquals(stored, vault.read())
+            }
+            assertEquals(List(2) { completionUrl to """{"date":"$historyDay"}""" }, requests)
+        }
+    }
+
+    @Test
+    fun rejectsMissingSessionAndInvalidIdsOrDatesWithoutSending() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("Missing session or invalid inputs must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HabitCompletionMarkResult.AuthRequired, client.markHabitCompletion(historyHabitId, completionId, historyDay))
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                for (id in listOf("../another", "$historyHabitId%2Fparts", " $completionId")) {
+                    assertEquals(HabitCompletionMarkResult.Unavailable, client.markHabitCompletion(id, completionId, historyDay))
+                    assertEquals(HabitCompletionMarkResult.InvalidRequest, client.markHabitCompletion(historyHabitId, id, historyDay))
+                }
+                for (date in listOf("2024-02-30", "2024-2-29", "0000-01-01", "$historyDay&next=1")) {
+                    assertEquals(HabitCompletionMarkResult.InvalidRequest, client.markHabitCompletion(historyHabitId, completionId, date))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesKnownRejectionsAndRequiresNoContentForSuccess() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            data class Case(val status: HttpStatusCode, val result: HabitCompletionMarkResult, val body: String = "")
+            val unconfirmed = HabitCompletionMarkResult.Unconfirmed
+            val cases = listOf(
+                Case(HttpStatusCode.BadRequest, HabitCompletionMarkResult.InvalidRequest),
+                Case(HttpStatusCode.Unauthorized, HabitCompletionMarkResult.AuthRequired),
+                Case(HttpStatusCode.NotFound, HabitCompletionMarkResult.Unavailable),
+                Case(HttpStatusCode.Conflict, HabitCompletionMarkResult.CompletionIdReused, """{"code":"completion_id_reused"}"""),
+                Case(HttpStatusCode.Conflict, HabitCompletionMarkResult.UsesParts, """{"code":"habit_uses_parts"}"""),
+                Case(HttpStatusCode.Conflict, unconfirmed, """{"code":"habit_not_started"}"""),
+                Case(HttpStatusCode.Conflict, unconfirmed, "{"),
+                Case(HttpStatusCode.ServiceUnavailable, unconfirmed),
+                Case(HttpStatusCode.OK, unconfirmed),
+                Case(HttpStatusCode.Created, unconfirmed),
+            )
+            for (case in cases) {
+                withHttp(MockEngine { respond(case.body, case.status) }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    assertEquals(
+                        case.result,
+                        client.markHabitCompletion(historyHabitId, completionId, historyDay),
+                        "${case.status} ${case.body}",
+                    )
+                    assertEquals(stored, vault.read())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationWhileAwaitingTheMarkResponse() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            val propagated = CompletableDeferred<Unit>()
+            withHttp(MockEngine {
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val job = launch {
+                    try {
+                        client.markHabitCompletion(historyHabitId, completionId, historyDay)
+                    } catch (cancelled: CancellationException) {
+                        propagated.complete(Unit)
+                        throw cancelled
+                    }
+                }
+                started.await()
+                job.cancelAndJoin()
+                assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+}
+
 private const val historyHabitId = "b91c0817-b2e0-43b6-bbb9-88ccb5c0cd83"
 private const val habitHistoryPath = "/v1/habits/$historyHabitId/history"
 private const val historyDay = "2024-02-29"
