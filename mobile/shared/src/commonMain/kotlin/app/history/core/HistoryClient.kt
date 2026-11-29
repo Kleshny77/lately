@@ -47,6 +47,38 @@ class HistoryClient internal constructor(
         }
     }
 
+    /** Reads the ordered part states for a single date from the server. */
+    suspend fun habitDayParts(habitId: String, date: String): HabitDayPartsResult =
+        serialized(onFailure = { HabitDayPartsResult.Error }) {
+            val session = readSession() ?: return@serialized HabitDayPartsResult.AuthRequired
+            val id = canonicalUuid(habitId) ?: return@serialized HabitDayPartsResult.Unavailable
+            if (parseHabitCalendarDate(date) == null) return@serialized HabitDayPartsResult.InvalidRequest
+            try {
+                api.habitDayParts(session, id, date)
+            } catch (_: AuthenticationRequired) {
+                HabitDayPartsResult.AuthRequired
+            } catch (_: IOException) {
+                HabitDayPartsResult.Offline
+            }
+        }
+
+    /**
+     * Marks one part for a civil date. Retry an [HabitPartMarkResult.Unconfirmed] result with
+     * the same habit, part and date. Call [habitDayParts] to fetch updated progress.
+     */
+    suspend fun markHabitPart(habitId: String, partId: String, date: String): HabitPartMarkResult =
+        serialized(onFailure = { HabitPartMarkResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized HabitPartMarkResult.AuthRequired
+            val habit = canonicalUuid(habitId) ?: return@serialized HabitPartMarkResult.Unavailable
+            val part = canonicalUuid(partId) ?: return@serialized HabitPartMarkResult.Unavailable
+            if (parseHabitCalendarDate(date) == null) return@serialized HabitPartMarkResult.InvalidRequest
+            try {
+                api.markHabitPart(session, habit, part, date)
+            } catch (_: AuthenticationRequired) {
+                HabitPartMarkResult.AuthRequired
+            }
+        }
+
     /**
      * Saves confirmed fields and the original transcript. A caller receiving
      * [MealCreationResult.Unconfirmed] can submit the same command again.
