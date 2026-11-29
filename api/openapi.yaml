@@ -188,6 +188,32 @@ paths:
           $ref: '#/components/responses/MCPGrantUnavailable'
   /v1/mcp/grant/diary:
     description: Доступен, когда для OAuth-профиля MCP настроен владелец.
+    get:
+      operationId: getMCPDiaryGrant
+      summary: Прочитать уровень доступа MCP к дневнику
+      description: Возвращает сохранённый уровень действующего разрешения по сессии владельца.
+      responses:
+        '200':
+          description: Сохранённый уровень доступа к дневнику.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPDiaryGrantAccess'
+        '400':
+          description: Запрос содержит параметры или тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: query}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
     put:
       operationId: setMCPDiaryGrant
       summary: Установить уровень доступа MCP к дневнику

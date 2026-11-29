@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -135,11 +136,26 @@ func TestMCPDiaryGrantManagement(t *testing.T) {
 		ClientID: "diary-client", Resource: "https://mcp.example.test/mcp"}
 	grants := mcpauth.NewGrantStore(pool)
 	mux := http.NewServeMux()
-	mux.Handle("/", NewHandler(store, sessions))
+	application := NewHandler(store, sessions)
+	mux.Handle("/", application)
 	mux.Handle(MCPGrantPath, NewMCPGrantManagementHandler(sessions, binding, grants))
 	mux.Handle(MCPDiaryGrantPath, NewMCPDiaryGrantManagementHandler(sessions, binding, grants))
 	owner := decode[accounts.IssuedSession](t, exchange(t, mux, binding.Subject, challengeForTest(t, mux).Nonce), http.StatusCreated)
 	other := decode[accounts.IssuedSession](t, exchange(t, mux, "other-owner", challengeForTest(t, mux).Nonce), http.StatusCreated)
+	read := func(token string) *httptest.ResponseRecorder {
+		t.Helper()
+		response := requestWithToken(mux, token, http.MethodGet, MCPDiaryGrantPath, "", "")
+		if response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("diary grant response cached")
+		}
+		return response
+	}
+	readDenied := func(response *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := decode[apiError](t, response, http.StatusForbidden); got != (apiError{Code: "access_denied"}) {
+			t.Fatalf("unexpected access denial: %+v", got)
+		}
+	}
 	const events = `{"access":"events"}`
 	update := func(token, body string) *httptest.ResponseRecorder {
 		response := requestWithToken(mux, token, http.MethodPut, MCPDiaryGrantPath, "", body)
@@ -157,9 +173,29 @@ func TestMCPDiaryGrantManagement(t *testing.T) {
 	expectUnauthorized(t, update("", "{"))
 	expectUnauthorized(t, update("synthetic-mcp-token", events))
 	denied(owner.AccessToken)
+	expectUnauthorized(t, read(""))
+	expectUnauthorized(t, read("synthetic-mcp-token"))
+	expectStatus(t, requestWithToken(application, owner.AccessToken, http.MethodGet, MCPDiaryGrantPath, "", ""), http.StatusNotFound)
+	readDenied(read(owner.AccessToken))
 
 	expectStatus(t, requestWithToken(mux, owner.AccessToken, http.MethodPut, MCPGrantPath, "", `{"scopes":["meals:read"]}`), http.StatusOK)
 	denied(other.AccessToken)
+	readDenied(read(other.AccessToken))
+	if got := decode[mcpDiaryGrantAccess](t, read(owner.AccessToken), http.StatusOK); got.Access != mcpauth.DiaryAccessOff {
+		t.Fatalf("new grant is not off: %+v", got)
+	}
+	otherResource := binding
+	otherResource.Resource = "https://different-resource.example.test/mcp"
+	readDenied(requestWithToken(NewMCPDiaryGrantManagementHandler(sessions, otherResource, grants), owner.AccessToken, http.MethodGet, MCPDiaryGrantPath, "", ""))
+	for _, test := range []struct{ path, body, field string }{
+		{MCPDiaryGrantPath + "?account_id=other", "", "query"},
+		{MCPDiaryGrantPath, `{"access":"off"}`, "body"},
+	} {
+		response := requestWithToken(mux, owner.AccessToken, http.MethodGet, test.path, "", test.body)
+		if got := decode[apiError](t, response, http.StatusBadRequest); got != (apiError{Code: "invalid_request", Field: test.field}) {
+			t.Fatalf("unexpected GET validation: %+v", got)
+		}
+	}
 	for _, test := range []struct{ field, body string }{
 		{"body", `{}`},
 		{"body", `{"Access":"events"}`},
@@ -182,10 +218,38 @@ func TestMCPDiaryGrantManagement(t *testing.T) {
 		if got := decode[mcpDiaryGrantAccess](t, response, http.StatusOK); got.Access != access || response.Body.String() != body+"\n" {
 			t.Fatalf("unexpected diary grant response: %+v", got)
 		}
+		if got := decode[mcpDiaryGrantAccess](t, read(owner.AccessToken), http.StatusOK); got.Access != access {
+			t.Fatalf("unexpected saved diary access: %+v", got)
+		}
 	}
+
+	grantState := func() (string, string) {
+		t.Helper()
+		var transaction, row string
+		err := pool.QueryRow(t.Context(), `SELECT xmin::text, to_jsonb(g)::text FROM mcp_grants g WHERE account_id=$1`,
+			owner.AccountID).Scan(&transaction, &row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return transaction, row
+	}
+	transaction, row := grantState()
+	expectStatus(t, read(owner.AccessToken), http.StatusOK)
+	if afterTransaction, afterRow := grantState(); afterTransaction != transaction || afterRow != row {
+		t.Fatal("reading the grant changed the stored row")
+	}
+	expired := decode[accounts.IssuedSession](t, exchange(t, mux, binding.Subject, challengeForTest(t, mux).Nonce), http.StatusCreated)
+	tokenHash := sha256.Sum256([]byte(expired.AccessToken))
+	if _, err := pool.Exec(t.Context(), `UPDATE account_sessions SET issued_at=now()-interval '2 minutes',
+		expires_at=now()-interval '1 minute' WHERE token_hash=$1`, tokenHash[:]); err != nil {
+		t.Fatal(err)
+	}
+	expectUnauthorized(t, read(expired.AccessToken))
 
 	expectStatus(t, requestWithToken(mux, owner.AccessToken, http.MethodDelete, MCPGrantPath, "", ""), http.StatusNoContent)
 	denied(owner.AccessToken)
+	readDenied(read(owner.AccessToken))
 	expectStatus(t, requestWithToken(mux, owner.AccessToken, http.MethodDelete, logoutPath, "", ""), http.StatusNoContent)
 	expectUnauthorized(t, update(owner.AccessToken, events))
+	expectUnauthorized(t, read(owner.AccessToken))
 }
