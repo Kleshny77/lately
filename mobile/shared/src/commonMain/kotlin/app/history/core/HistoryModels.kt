@@ -34,6 +34,7 @@ data class DiaryDayPage(
     val date: String,
     val entries: List<DiaryDayEntry>,
     @SerialName("next_after") val nextAfter: String?,
+    val title: String? = null,
 )
 
 sealed class DiaryDayResult {
