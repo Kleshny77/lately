@@ -2159,6 +2159,149 @@ class DiaryDayClientTest {
     }
 }
 
+class DiaryDayTitleWriteClientTest {
+    private val day = "2024-02-29"
+    private val title = "\ufeff  Музей 📚\r\nПрогулка\t "
+    private val receipt = """{"title":"\ufeff  Музей 📚\r\nПрогулка\t "}"""
+
+    @Test
+    fun sendsOneTitleWritePerInvocationAndAllowsExplicitSameScopeRetry() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val session = StoredSession(origin, accountID, token)
+            vault.write(historyJson.encodeToString(session))
+            val renewed = session.copy(token = "b".repeat(43))
+            val bodies = mutableListOf<String>()
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Put, request.method)
+                assertEquals("/v1/diary/days/$day/title", request.url.encodedPath)
+                assertEquals("127.0.0.1", request.url.host)
+                assertEquals(8080, request.url.port)
+                assertTrue(request.url.parameters.names().isEmpty())
+                assertNull(request.headers["Idempotency-Key"])
+                val expectedToken = if (bodies.isEmpty()) token else renewed.token
+                assertEquals("Bearer $expectedToken", request.headers[HttpHeaders.Authorization])
+                val body = assertIs<TextContent>(request.body)
+                assertEquals(ContentType.Application.Json, body.contentType.withoutParameters())
+                assertEquals(mapOf("title" to title), historyJson.decodeFromString<Map<String, String>>(body.text))
+                bodies += body.text
+                if (bodies.size == 1) throw IOException("Response lost")
+                assertEquals(2, bodies.size)
+                respond(receipt, HttpStatusCode.OK)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val ready = assertIs<DiaryDayTitlePreparationResult.Ready>(client.prepareDiaryDayTitle(day, title))
+                assertFalse(ready.command.toString().contains("Музей"))
+                assertTrue(bodies.isEmpty())
+                assertEquals(DiaryDayTitleWriteResult.Unconfirmed, client.sendDiaryDayTitle(ready.command))
+                assertEquals(1, bodies.size)
+
+                val otherScopes = listOf(session.copy(accountID = "other-account"), session.copy(origin = "https://example.test"))
+                for (other in otherScopes) {
+                    vault.write(historyJson.encodeToString(other))
+                    assertEquals(DiaryDayTitleWriteResult.StaleCommand, client.sendDiaryDayTitle(ready.command))
+                }
+                vault.remove()
+                assertEquals(DiaryDayTitleWriteResult.AuthRequired, client.sendDiaryDayTitle(ready.command))
+                assertEquals(1, bodies.size)
+
+                val stored = historyJson.encodeToString(renewed)
+                vault.write(stored)
+                assertEquals(DiaryDayTitleWriteResult.Accepted(title), client.sendDiaryDayTitle(ready.command))
+                assertEquals(2, bodies.size)
+                assertEquals(bodies.first(), bodies.last())
+                assertEquals(stored, vault.read())
+                assertFalse(Files.exists(Path.of(path)))
+            }
+        }
+    }
+
+    @Test
+    fun validatesTitleAndEncodedBodyBeforeAnyRequest() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { throw AssertionError("Title preparation must not send requests") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(DiaryDayTitlePreparationResult.AuthRequired, client.prepareDiaryDayTitle(day, title))
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                val invalid = DiaryDayTitlePreparationResult.InvalidRequest
+                assertEquals(invalid, client.prepareDiaryDayTitle("2023-02-29", title))
+                assertEquals(invalid, client.prepareDiaryDayTitle("$day?date=other", title))
+                for (text in listOf("", " \u0085\u00a0\t", "x\u0000", "\uD800", "\uDC00", "a".repeat(4097))) {
+                    assertEquals(invalid, client.prepareDiaryDayTitle(day, text))
+                }
+                assertIs<DiaryDayTitlePreparationResult.Ready>(client.prepareDiaryDayTitle(day, "\u001c"))
+                for (text in listOf("я".repeat(2042), "\"".repeat(2042))) {
+                    val boundary = assertIs<DiaryDayTitlePreparationResult.Ready>(client.prepareDiaryDayTitle(day, text))
+                    assertEquals(4096, boundary.command.body.encodeToByteArray().size)
+                    assertEquals(invalid, client.prepareDiaryDayTitle(day, text + "a"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesTitleWriteResultsAndRequiresAnExactReceipt() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val unconfirmed = DiaryDayTitleWriteResult.Unconfirmed
+            val cases = listOf(
+                Triple(HttpStatusCode.OK, receipt, DiaryDayTitleWriteResult.Accepted(title)),
+                Triple(HttpStatusCode.OK, """{"title":"Музей"}""", unconfirmed),
+                Triple(HttpStatusCode.OK, """{"title":1}""", unconfirmed),
+                Triple(HttpStatusCode.OK, """{"title":null}""", unconfirmed),
+                Triple(HttpStatusCode.OK, "{}", unconfirmed),
+                Triple(HttpStatusCode.OK, "{", unconfirmed),
+                Triple(HttpStatusCode.Created, receipt, unconfirmed),
+                Triple(HttpStatusCode.BadRequest, "", DiaryDayTitleWriteResult.InvalidRequest),
+                Triple(HttpStatusCode.Unauthorized, "", DiaryDayTitleWriteResult.AuthRequired),
+                Triple(HttpStatusCode.NotFound, """{"code":"diary_day_not_found"}""", DiaryDayTitleWriteResult.Unavailable),
+                Triple(HttpStatusCode.NotFound, """{"code":"not_found"}""", unconfirmed),
+                Triple(HttpStatusCode.NotFound, "404 page not found", unconfirmed),
+                Triple(HttpStatusCode.ServiceUnavailable, "", unconfirmed),
+            )
+            for ((status, body, expected) in cases) {
+                withHttp(MockEngine { respond(body, status) }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    val ready = assertIs<DiaryDayTitlePreparationResult.Ready>(client.prepareDiaryDayTitle(day, title))
+                    assertEquals(expected, client.sendDiaryDayTitle(ready.command))
+                    assertEquals(stored, vault.read())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun propagatesCancellationWhileWritingTitle() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val started = CompletableDeferred<Unit>()
+            val propagated = CompletableDeferred<Unit>()
+            withHttp(MockEngine {
+                started.complete(Unit)
+                awaitCancellation()
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val ready = assertIs<DiaryDayTitlePreparationResult.Ready>(client.prepareDiaryDayTitle(day, title))
+                val job = launch {
+                    try {
+                        client.sendDiaryDayTitle(ready.command)
+                    } catch (cancelled: CancellationException) {
+                        propagated.complete(Unit)
+                        throw cancelled
+                    }
+                }
+                started.await()
+                job.cancelAndJoin()
+                assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+}
+
 class DiaryEntryWriteClientTest {
     private val day = "2024-02-29"
     private val id = "ab000000-1234-4abc-8def-1234567890ab"

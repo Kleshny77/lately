@@ -46,6 +46,35 @@ class HistoryClient internal constructor(
             }
         }
 
+    /** Prepares a manual day title for the current account and server without sending it. */
+    suspend fun prepareDiaryDayTitle(date: String, title: String): DiaryDayTitlePreparationResult =
+        serialized(onFailure = { DiaryDayTitlePreparationResult.Error }) {
+            val session = readSession() ?: return@serialized DiaryDayTitlePreparationResult.AuthRequired
+            if (parseCalendarDate(date) == null || title.length > DIARY_DAY_TITLE_BODY_LIMIT_BYTES ||
+                !title.isValidConfirmedText()
+            ) {
+                return@serialized DiaryDayTitlePreparationResult.InvalidRequest
+            }
+            val body = encodeDiaryDayTitleRequest(title)
+            if (body.encodeToByteArray().size > DIARY_DAY_TITLE_BODY_LIMIT_BYTES) {
+                return@serialized DiaryDayTitlePreparationResult.InvalidRequest
+            }
+            val path = "/v1/diary/days/$date/title"
+            DiaryDayTitlePreparationResult.Ready(DiaryDayTitleCommand(session.scope(), path, body, title))
+        }
+
+    /**
+     * Submits one PUT per call. After an unconfirmed reply, reread the current title with [diaryDay].
+     * Only the write acknowledgment confirms manual mode. Resend the same command explicitly
+     * only while the replacement still reflects the user's intent.
+     */
+    suspend fun sendDiaryDayTitle(command: DiaryDayTitleCommand): DiaryDayTitleWriteResult =
+        serialized(onFailure = { DiaryDayTitleWriteResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized DiaryDayTitleWriteResult.AuthRequired
+            if (session.scope() != command.scope) return@serialized DiaryDayTitleWriteResult.StaleCommand
+            api.sendDiaryDayTitle(session, command)
+        }
+
     /** Prepares an entry for the current account and server without sending it. */
     suspend fun prepareDiaryEntry(
         date: String,
@@ -626,6 +655,7 @@ private const val MAX_PORTION_GRAMS = 100_000
 private const val MAX_VOICE_TRANSCRIPT_CODE_POINTS = 2_000
 private const val MAX_MEAL_NAME_CODE_POINTS = 160
 private const val MEAL_BODY_LIMIT_BYTES = 32 * 1024
+private const val DIARY_DAY_TITLE_BODY_LIMIT_BYTES = 4096
 private const val DIARY_ENTRY_BODY_LIMIT_BYTES = 32 * 1024
 private const val DIARY_CLARIFICATION_BODY_LIMIT_BYTES = 4096
 
