@@ -60,6 +60,40 @@ sealed class HabitHistoryResult {
 }
 
 @Serializable
+data class HabitDayParts(
+    val date: String,
+    @SerialName("completed_count") val completedCount: Long,
+    val goal: Int?,
+    val parts: List<HabitDayPart>,
+)
+
+@Serializable
+data class HabitDayPart(
+    val id: String,
+    val name: String,
+    val completed: Boolean,
+)
+
+sealed class HabitDayPartsResult {
+    data class Loaded(val day: HabitDayParts) : HabitDayPartsResult()
+    data object InvalidRequest : HabitDayPartsResult()
+    data object AuthRequired : HabitDayPartsResult()
+    data object Unavailable : HabitDayPartsResult()
+    data object NoParts : HabitDayPartsResult()
+    data object Offline : HabitDayPartsResult()
+    data object Error : HabitDayPartsResult()
+}
+
+sealed class HabitPartMarkResult {
+    data object Accepted : HabitPartMarkResult()
+    data object InvalidRequest : HabitPartMarkResult()
+    data object AuthRequired : HabitPartMarkResult()
+    data object Unavailable : HabitPartMarkResult()
+    data object NotStarted : HabitPartMarkResult()
+    data object Unconfirmed : HabitPartMarkResult()
+}
+
+@Serializable
 data class VoiceMealCommand(
     val name: String,
     val date: String,
