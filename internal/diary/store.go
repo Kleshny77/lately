@@ -19,6 +19,11 @@ var schema string
 
 const schemaLockID int64 = 7351201906883143
 const entryFields = "id::text, entry_date, transcript, events"
+const entryReadFields = `entry.id::text, entry.entry_date, entry.transcript, entry.events || ARRAY(
+	SELECT clarification.event FROM diary_entry_clarifications AS clarification
+	WHERE clarification.account_id = entry.account_id AND clarification.entry_id = entry.id
+	ORDER BY clarification.position
+)`
 
 var (
 	ErrNotFound      = errors.New("diary entry not found")
@@ -107,8 +112,8 @@ func (s *Store) Entry(ctx context.Context, account, date, rawID string) (Entry, 
 		return Entry{}, err
 	}
 	entry, err := readEntry(s.db.QueryRow(ctx, `
-		SELECT `+entryFields+` FROM diary_entries
-		WHERE account_id = $1 AND id = $2 AND entry_date = $3`, account, id, day))
+		SELECT `+entryReadFields+` FROM diary_entries AS entry
+		WHERE entry.account_id = $1 AND entry.id = $2 AND entry.entry_date = $3`, account, id, day))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Entry{}, ErrNotFound
 	}
