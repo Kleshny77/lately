@@ -95,6 +95,185 @@ final class DemoHistoryTests: XCTestCase {
         #endif
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testOpensDiaryPagesAndClearsOnAccountSwitch() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_DIARY_EMPTY_URL"] != nil || env["LATELY_IOS_DIARY_EMPTY_KEY"] != nil else {
+            throw XCTSkip("Задайте LATELY_IOS_DIARY_EMPTY_URL и LATELY_IOS_DIARY_EMPTY_KEY для проверки дневника")
+        }
+        let populated = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let empty = try diaryEndpoint(env, url: "LATELY_IOS_DIARY_EMPTY_URL", key: "LATELY_IOS_DIARY_EMPTY_KEY")
+        XCTAssertNotEqual(populated.address, empty.address, "Для проверки нужны два отдельных демостенда")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": populated.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace
+        ]
+        app.launch()
+
+        signInAndOpenDiary(in: app, endpoint: populated)
+        let elements = app.descendants(matching: .any)
+        let named = elements.matching(identifier: "diary.day.2024-03-04").firstMatch
+        let untitled = elements.matching(identifier: "diary.day.2024-03-02").firstMatch
+        let older = elements.matching(identifier: "diary.day.2024-02-29").firstMatch
+        XCTAssertTrue(named.waitForExistence(timeout: 10))
+        XCTAssertTrue(named.label.contains("День в музее"))
+        XCTAssertTrue(untitled.exists)
+        XCTAssertEqual(untitled.label, "2024-03-02")
+        XCTAssertFalse(older.exists)
+        saveDiaryScreenshot(app, name: "Дневник – список дней")
+
+        tapDiaryElement(named, in: app)
+        let detail = elements.matching(identifier: "diary.detail.2024-03-04").firstMatch
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+        let museumID = "30000000-0000-4000-8000-000000000001"
+        let walkID = "30000000-0000-4000-8000-000000000002"
+        let museum = app.staticTexts["diary.transcript.\(museumID)"]
+        XCTAssertTrue(museum.waitForExistence(timeout: 10))
+        XCTAssertEqual(museum.label, "Вымышленная запись о музее")
+        XCTAssertEqual(app.staticTexts["diary.transcript.\(walkID)"].label, "Вторая запись о прогулке")
+        XCTAssertEqual(app.staticTexts["diary.event.\(museumID).0"].label, "Поездка в музей")
+        XCTAssertEqual(app.staticTexts["diary.event.\(museumID).1"].label, "Поездка в музей")
+        XCTAssertEqual(app.staticTexts["diary.event.\(walkID).0"].label, "Прогулка у реки")
+        saveDiaryScreenshot(app, name: "Дневник – подробности дня")
+
+        let eveningID = "30000000-0000-4000-8000-000000000005"
+        let evening = app.staticTexts["diary.transcript.\(eveningID)"]
+        XCTAssertFalse(evening.exists)
+        let moreEntries = app.buttons["diary.entries.more"]
+        XCTAssertTrue(moreEntries.waitForExistence(timeout: 5))
+        tapDiaryElement(moreEntries, in: app)
+        XCTAssertTrue(evening.waitForExistence(timeout: 10))
+        XCTAssertEqual(evening.label, "Вечерняя запись о встрече")
+        XCTAssertEqual(app.staticTexts["diary.event.\(eveningID).0"].label, "Встретился с командой")
+        XCTAssertFalse(moreEntries.exists)
+
+        let back = app.navigationBars["2024-03-04"].buttons.firstMatch
+        tapDiaryElement(back, in: app)
+        XCTAssertTrue(detail.waitForNonExistence(timeout: 5))
+        let more = app.buttons["diary.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        tapDiaryElement(more, in: app)
+        XCTAssertTrue(older.waitForExistence(timeout: 10))
+        XCTAssertTrue(older.label.contains("Ужин с друзьями"))
+        for date in ["2024-03-04", "2024-03-02", "2024-02-29"] {
+            XCTAssertEqual(elements.matching(identifier: "diary.day.\(date)").count, 1)
+        }
+        XCTAssertFalse(more.exists)
+
+        let close = app.buttons["diary.close"]
+        tapDiaryElement(close, in: app)
+        let open = app.buttons["diary.open"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        tapDiaryElement(open, in: app)
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        XCTAssertTrue(named.exists)
+        XCTAssertFalse(older.exists)
+        tapDiaryElement(more, in: app)
+        let loading = elements.matching(identifier: "diary.loading").firstMatch
+        XCTAssertTrue(loading.waitForExistence(timeout: 3), "Стенд должен задержать второе продолжение")
+        tapDiaryElement(close, in: app)
+        XCTAssertTrue(named.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        tapDiaryElement(open, in: app)
+        XCTAssertTrue(more.waitForExistence(timeout: 15))
+        XCTAssertTrue(named.exists)
+        XCTAssertTrue(untitled.exists)
+        XCTAssertFalse(older.exists, "Запоздавшая страница появилась после повторного открытия")
+        XCTAssertFalse(loading.exists)
+
+        tapDiaryElement(more, in: app)
+        XCTAssertTrue(loading.waitForExistence(timeout: 3), "Стенд должен задержать третье продолжение")
+        tapDiaryElement(app.buttons["diary.signOut"], in: app)
+        XCTAssertTrue(named.waitForNonExistence(timeout: 3))
+        XCTAssertFalse(detail.exists)
+        XCTAssertFalse(older.exists)
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(named.exists)
+
+        signInAndOpenDiary(in: app, endpoint: empty)
+        XCTAssertTrue(elements.matching(identifier: "diary.empty").firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(named.exists)
+        XCTAssertFalse(untitled.exists)
+        XCTAssertFalse(older.exists)
+        XCTAssertFalse(detail.exists)
+        XCTAssertFalse(more.exists)
+    }
+
+    private struct DiaryEndpoint {
+        let address: String
+        let credential: String
+    }
+
+    private func diaryEndpoint(_ env: [String: String], url: String, key: String) throws -> DiaryEndpoint {
+        guard let address = env[url], let port = URLComponents(string: address)?.port,
+              (1...65535).contains(port), address == "http://127.0.0.1:\(port)",
+              let credential = env[key],
+              credential.range(of: #"\A[A-Za-z0-9_-]{24,128}\z"#, options: .regularExpression) != nil else {
+            throw DiaryConfigurationError()
+        }
+        return DiaryEndpoint(address: address, credential: credential)
+    }
+
+    private struct DiaryConfigurationError: LocalizedError {
+        var errorDescription: String? { "Передайте два локальных адреса и два временных ключа демостенда" }
+    }
+
+    @MainActor
+    private func signInAndOpenDiary(in app: XCUIApplication, endpoint: DiaryEndpoint) {
+        let address = app.textFields["login.endpoint"]
+        XCTAssertTrue(address.waitForExistence(timeout: 10))
+        if let previous = address.value as? String, previous != endpoint.address {
+            address.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+            address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count))
+            address.typeText(endpoint.address)
+        }
+        XCTAssertEqual(address.value as? String, endpoint.address)
+        let credential = app.secureTextFields["login.credential"]
+        credential.tap()
+        credential.typeText(endpoint.credential)
+        app.buttons["login.submit"].tap()
+
+        let open = app.buttons["diary.open"]
+        XCTAssertTrue(open.waitForExistence(timeout: 15))
+        dismissSavePasswordPrompt(in: app)
+        tapDiaryElement(open, in: app)
+    }
+
+    @MainActor
+    private func tapDiaryElement(
+        _ element: XCUIElement, in app: XCUIApplication,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        guard element.exists else {
+            XCTFail("Элемент дневника не найден", file: file, line: line)
+            return
+        }
+        let frame = element.frame
+        let appFrame = app.frame
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        guard !frame.isEmpty, appFrame.contains(center) else {
+            XCTFail("Центр элемента дневника вне видимой области", file: file, line: line)
+            return
+        }
+        // XCUITest can report an invalid hit point for visible SwiftUI elements.
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
+            dx: center.x - appFrame.minX, dy: center.y - appFrame.minY
+        )).tap()
+    }
+
+    @MainActor
+    private func saveDiaryScreenshot(_ app: XCUIApplication, name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+    #endif
+
     #if DEBUG && !targetEnvironment(simulator)
     @MainActor
     private func allowDeviceDemoNetworkIfRequested(in app: XCUIApplication) -> Bool {
