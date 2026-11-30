@@ -10,6 +10,10 @@ import (
 
 var ErrStockLotExpiryConflict = errors.New("stock lot expiry changed")
 
+func (s *Store) inventoryDay(at time.Time) string {
+	return at.In(s.stockLocation).Format(time.DateOnly)
+}
+
 type SetStockLotExpiry struct {
 	ExpiresOn         *string `json:"expires_on"`
 	ExpectedExpiresOn *string `json:"expected_expires_on"`

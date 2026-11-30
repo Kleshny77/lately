@@ -264,6 +264,8 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("availability should distinguish two lots of the same product: %+v", result)
 	}
 	rest := NewHandler(store, testSessions{account: owner})
+	expectCurrentInventory(t, request(rest, http.MethodGet, currentInventoryPath(kefir.Name, "piece"), "", ""),
+		"calculated", new(int64(2000)), new(int64(2000)), new(int64(1000)), nil)
 	lotPath := lotsPath + "/" + expiredLot.ID
 	expectStockError(t, request(rest, http.MethodPut, lotPath+"/expiry", "", `{"expires_on":null}`),
 		http.StatusBadRequest, "invalid_request", "expected_expires_on")

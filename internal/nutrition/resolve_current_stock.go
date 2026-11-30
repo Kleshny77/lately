@@ -90,16 +90,20 @@ func (e stockProductEvidence) matches(search purchasedProductQuery) bool {
 	return search.matches(e.product, e.lotName, productVariant(e.receiptIdentity))
 }
 
-const currentStockLotsQuery = `SELECT COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity,
-	COALESCE(i.name, l.manual_name), i.identity,
-	l.id::text, l.quantity_unit, l.remaining_quantity_milli,
-	COALESCE(r.purchased_at, l.manual_purchased_at), l.received_at, to_char(l.expires_on, 'YYYY-MM-DD')
-FROM inventory_lots l
+const stockLotEvidenceColumns = `COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity,
+	COALESCE(i.name, l.manual_name), i.identity`
+const stockLotPurchaseTime = `COALESCE(r.purchased_at, l.manual_purchased_at)`
+const stockLotEvidenceSources = `FROM inventory_lots l
 LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
 LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
-LEFT JOIN food_products p ON p.account_id = l.account_id AND p.id = COALESCE(i.product_id, l.manual_product_id)
+LEFT JOIN food_products p ON p.account_id = l.account_id AND p.id = COALESCE(i.product_id, l.manual_product_id)`
+
+const currentStockLotsQuery = `SELECT ` + stockLotEvidenceColumns + `,
+	l.id::text, l.quantity_unit, l.remaining_quantity_milli,
+	` + stockLotPurchaseTime + `, l.received_at, to_char(l.expires_on, 'YYYY-MM-DD')
+` + stockLotEvidenceSources + `
 WHERE l.account_id = $1 AND l.remaining_quantity_milli > 0
-	AND COALESCE(r.purchased_at, l.manual_purchased_at) <= transaction_timestamp()
+	AND ` + stockLotPurchaseTime + ` <= transaction_timestamp()
 	AND l.received_at <= transaction_timestamp()
 ORDER BY p.name, p.id, l.id`
 
@@ -118,7 +122,7 @@ func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, 
 	}
 	result := CurrentStockResolution{
 		Candidates: []CurrentStockProduct{}, CountObservations: []CurrentStockCount{},
-		ExpiryAsOf: at.In(s.stockLocation).Format(time.DateOnly),
+		ExpiryAsOf: s.inventoryDay(at),
 	}
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		counts, err := currentStockCountEvidence(ctx, tx, account, search)
