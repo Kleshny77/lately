@@ -5,6 +5,14 @@ import SwiftUI
 
 private let diaryPageSize: Int32 = 2
 
+fileprivate struct DiaryEntryDraft {
+    var text = ""
+    var command: DiaryEntryCommand?
+    var message: String?
+
+    var hasText: Bool { text.unicodeScalars.contains { !$0.properties.isWhitespace } }
+}
+
 @MainActor
 @Observable
 final class DiaryDemo {
@@ -18,9 +26,13 @@ final class DiaryDemo {
     private(set) var loading = false
     private(set) var message: String?
     private(set) var detailGeneration = 0
+    fileprivate var entryDraft: DiaryEntryDraft?
     var path: [String] = [] {
         didSet {
-            if oldValue != path { detailGeneration += 1 }
+            if oldValue != path {
+                detailGeneration += 1
+                entryDraft = nil
+            }
         }
     }
 
@@ -88,6 +100,7 @@ final class DiaryDemo {
 
     private func clear() {
         generation += 1
+        entryDraft = nil
         path = []
         days = []
         nextBefore = nil
@@ -179,6 +192,7 @@ struct DiaryDemoScreen: View {
 private struct DiaryDayScreen: View {
     private enum Request: Equatable {
         case entries
+        case sendEntry
         case saveTitle(String)
         case readTitle
     }
@@ -208,6 +222,9 @@ private struct DiaryDayScreen: View {
     let date: String
     let signOut: () -> Void
     @State private var entries: [DiaryDayEntry] = []
+    @State private var acceptedEntries: [DiaryDayEntry] = []
+    @State private var entriesNeedRefresh = false
+    @State private var entrySaved = false
     @State private var title: String?
     @State private var nextAfter: String?
     @State private var loadedEntries = false
@@ -220,6 +237,7 @@ private struct DiaryDayScreen: View {
     @State private var titleNotice: TitleNotice?
     @State private var titleObserved: Bool?
     @FocusState private var titleFocused: Bool
+    @FocusState private var entryFocused: Bool
 
     @MainActor
     init(diary: DiaryDemo, date: String, signOut: @escaping () -> Void) {
@@ -235,6 +253,12 @@ private struct DiaryDayScreen: View {
         return false
     }
 
+    private var visibleEntries: [DiaryDayEntry] {
+        guard !acceptedEntries.isEmpty else { return entries }
+        let loadedIDs = Set(entries.map(\.id))
+        return acceptedEntries.filter { !loadedIDs.contains($0.id) } + entries
+    }
+
     var body: some View {
         List {
             if let title {
@@ -245,7 +269,14 @@ private struct DiaryDayScreen: View {
                 titleEditor
             }
             titleFeedback
-            ForEach(entries, id: \.id) { entry in
+            if let draft = diary.entryDraft {
+                entryEditor(draft)
+            }
+            if entrySaved && request == nil {
+                Text("Запись сохранена.")
+                    .accessibilityIdentifier("diary.entry.saved")
+            }
+            ForEach(visibleEntries, id: \.id) { entry in
                 Section {
                     Text(verbatim: entry.transcript)
                         .accessibilityIdentifier("diary.transcript.\(entry.id)")
@@ -274,7 +305,7 @@ private struct DiaryDayScreen: View {
                 }
                 .disabled(request != nil)
                 .accessibilityIdentifier("diary.entries.more")
-            } else if loadedEntries && entries.isEmpty {
+            } else if loadedEntries && visibleEntries.isEmpty {
                 Text("За этот день нет записей.")
             }
         }
@@ -293,11 +324,70 @@ private struct DiaryDayScreen: View {
                     titleObserved = nil
                     editing = true
                 }
-                .disabled(!loadedEntries || request != nil || editing)
+                .disabled(!loadedEntries || request != nil || editing || diary.entryDraft != nil)
                 .accessibilityIdentifier("diary.title.edit")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Добавить запись", systemImage: "plus") {
+                    entrySaved = false
+                    diary.entryDraft = DiaryEntryDraft()
+                }
+                .labelStyle(.iconOnly)
+                .disabled(!loadedEntries || request != nil || editing || diary.entryDraft != nil)
+                .accessibilityIdentifier("diary.entry.add")
             }
         }
         .task(id: requestID) { [requestID] in await performRequest(requestID) }
+    }
+
+    private func entryEditor(_ draft: DiaryEntryDraft) -> some View {
+        Section("Новая запись") {
+            TextField("Текст записи", text: Binding(
+                get: { diary.entryDraft?.text ?? "" },
+                set: { value in
+                    guard request == nil, var current = diary.entryDraft, current.command == nil else { return }
+                    current.text = value
+                    current.message = nil
+                    diary.entryDraft = current
+                }
+            ), axis: .vertical)
+            .lineLimit(2...4)
+            .focused($entryFocused)
+            .disabled(request != nil || draft.command != nil)
+            .accessibilityIdentifier("diary.entry.field")
+
+            if request == .sendEntry {
+                ProgressView("Сохранение записи…")
+                    .accessibilityIdentifier("diary.entry.saving")
+            } else if draft.command != nil {
+                Text("Сохранение записи не подтверждено.")
+                    .accessibilityIdentifier("diary.entry.unconfirmed")
+                Button(action: submitEntry) {
+                    Text("Повторить сохранение записи")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .disabled(request != nil)
+                .accessibilityIdentifier("diary.entry.retry")
+            } else {
+                if let message = draft.message { Text(message) }
+                Button(action: submitEntry) {
+                    Text("Сохранить запись")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .disabled(request != nil || !draft.hasText)
+                .accessibilityIdentifier("diary.entry.save")
+                Button("Отмена", role: .cancel) { diary.entryDraft = nil }
+                    .disabled(request != nil)
+            }
+        }
+    }
+
+    private func submitEntry() {
+        guard let draft = diary.entryDraft, draft.hasText else { return }
+        entryFocused = false
+        enqueue(.sendEntry)
     }
 
     private var titleEditor: some View {
@@ -388,6 +478,8 @@ private struct DiaryDayScreen: View {
         switch action {
         case .entries, .readTitle:
             await readDay(client: client, titleOnly: action == .readTitle, isCurrent: isCurrent)
+        case .sendEntry:
+            await sendEntry(client: client, isCurrent: isCurrent)
         case let .saveTitle(value):
             await saveTitle(value, client: client, isCurrent: isCurrent)
         }
@@ -396,7 +488,8 @@ private struct DiaryDayScreen: View {
     private func readDay(client: HistoryClient, titleOnly: Bool, isCurrent: () -> Bool) async {
         guard isCurrent() else { return }
         if !titleOnly { entriesMessage = nil }
-        let result = try? await client.diaryDay(date: date, after: titleOnly ? nil : nextAfter, limit: diaryPageSize)
+        let after = titleOnly || entriesNeedRefresh ? nil : nextAfter
+        let result = try? await client.diaryDay(date: date, after: after, limit: diaryPageSize)
         guard isCurrent() else { return }
         switch result {
         case let loaded as DiaryDayResult.Loaded:
@@ -405,7 +498,12 @@ private struct DiaryDayScreen: View {
             if titleOnly {
                 titleObserved = true
             } else {
-                entries.append(contentsOf: loaded.page.entries)
+                if entriesNeedRefresh {
+                    entries = loaded.page.entries
+                    entriesNeedRefresh = false
+                } else {
+                    entries.append(contentsOf: loaded.page.entries)
+                }
                 nextAfter = loaded.page.nextAfter
                 loadedEntries = true
             }
@@ -419,6 +517,49 @@ private struct DiaryDayScreen: View {
             } else {
                 entriesMessage = "Не удалось загрузить записи."
             }
+        }
+    }
+
+    private func sendEntry(client: HistoryClient, isCurrent: () -> Bool) async {
+        guard isCurrent(), var draft = diary.entryDraft else { return }
+        let command: DiaryEntryCommand
+        if let prepared = draft.command {
+            command = prepared
+        } else {
+            let preparation = try? await client.prepareDiaryEntry(
+                date: date, entryId: UUID().uuidString.lowercased(), transcript: draft.text, events: []
+            )
+            guard isCurrent() else { return }
+            switch preparation {
+            case let ready as DiaryEntryPreparationResult.Ready:
+                command = ready.command
+            case is DiaryEntryPreparationResult.AuthRequired:
+                diary.requireSignIn()
+                return
+            default:
+                draft.message = "Не удалось подготовить запись. Проверьте текст."
+                diary.entryDraft = draft
+                return
+            }
+        }
+        let result = try? await client.sendDiaryEntry(command: command)
+        guard isCurrent() else { return }
+        switch result {
+        case let accepted as DiaryEntryWriteResult.Accepted:
+            diary.entryDraft = nil
+            entrySaved = true
+            acceptedEntries.insert(accepted.entry, at: 0)
+            entriesNeedRefresh = true
+            await readDay(client: client, titleOnly: false, isCurrent: isCurrent)
+        case is DiaryEntryWriteResult.AuthRequired, is DiaryEntryWriteResult.StaleCommand:
+            diary.requireSignIn()
+        case is DiaryEntryWriteResult.InvalidRequest, is DiaryEntryWriteResult.IdReused:
+            draft.command = nil
+            draft.message = "Сервер отклонил запись. Проверьте текст и сохраните снова."
+            diary.entryDraft = draft
+        default:
+            draft.command = command
+            diary.entryDraft = draft
         }
     }
 
