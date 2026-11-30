@@ -64,6 +64,9 @@ class LiveDemoDiaryClarificationTest {
         await("A lost successful reply should leave an unconfirmed draft") { hasTag("diary_clarification_unconfirmed") }
         show("diary_clarification_field").assertTextContains("Android clarification after lost reply").assertIsNotEnabled()
         node("diary_event_${targetID}_2").assertDoesNotExist()
+        withRelay(origin, "allow_retry", "POST") { connection ->
+            check(connection.responseCode == 204) { "Could not restore the test connection before retry" }
+        }
         show("diary_clarification_retry").performClick()
         verifyEvent(2, "Android clarification after lost reply")
 

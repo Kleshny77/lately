@@ -99,8 +99,13 @@ def smoke_diary(serial, port, credential):
     print("Android diary rename verified: three stored titles, incomplete reply, reread and sign-out.")
 
     with diary_relay(port, scenario="clarification") as (relay_port, relay):
-        run_diary_test(serial, relay_port, relay, credential, DIARY_CLARIFICATION_TEST, "diary_clarification")
-        verify_clarification_writes(relay)
+        try:
+            run_diary_test(serial, relay_port, relay, credential, DIARY_CLARIFICATION_TEST, "diary_clarification")
+            verify_clarification_writes(relay)
+        finally:
+            print("Clarification relay: PUT statuses", [code for _, _, code, _ in relay.clarification_writes],
+                  "dropped replies", relay.clarification_replies_dropped,
+                  "GET statuses", [code for _, code in relay.clarification_reads])
     verify_saved_entries(request, credential, {}, CLARIFICATION_TEXTS)
     print("Android diary clarification verified: exact replay, read-only recovery, back and sign-out.")
 
@@ -114,11 +119,13 @@ def smoke_diary(serial, port, credential):
 def verify_clarification_writes(relay):
     writes = relay.clarification_writes
     first, retry, back, logout = CLARIFICATION_TEXTS
-    if [(code, event) for _, _, code, event in writes] != [
-        (201, first), (201, retry), (204, retry), (201, back), (201, logout),
-    ] or not relay.clarification_reply_dropped:
+    dropped = relay.clarification_replies_dropped
+    expected = [(201, first), (201, retry)] + [(204, retry)] * dropped + [(201, back), (201, logout)]
+    if not dropped or not relay.clarification_retry_allowed.is_set() or [
+        (code, event) for _, _, code, event in writes
+    ] != expected:
         raise RuntimeError("Ожидались четыре уточнения и один точный повтор после потери ответа.")
-    if writes[1][:2] != writes[2][:2]:
+    if any(write[:2] != writes[1][:2] for write in writes[2:-2]):
         raise RuntimeError("Повтор уточнения изменил путь или тело запроса.")
     command_ids = set()
     for path, body, _, event in writes:

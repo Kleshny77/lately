@@ -63,7 +63,8 @@ class DiaryRelay:
         self.clarification_writes = []
         self.clarification_reads = []
         self.clarification_read_fails = False
-        self.clarification_reply_dropped = False
+        self.clarification_replies_dropped = 0
+        self.clarification_retry_allowed = Event()
         self.clarification_replies_released = 0
 
     def handle(self, handler):
@@ -82,6 +83,13 @@ class DiaryRelay:
             self.released_by_test.set()
             self.release.set()
             handler.respond(204)
+            return
+        if self.scenario == "clarification" and handler.command == "POST" and url.path == "/__diary_smoke/allow_retry":
+            if self.clarification_replies_dropped == 0 or self.clarification_retry_allowed.is_set():
+                handler.respond(409)
+            else:
+                self.clarification_retry_allowed.set()
+                handler.respond(204)
             return
 
         size = int(handler.headers.get("Content-Length", "0"))
@@ -123,10 +131,14 @@ class DiaryRelay:
                 if handler.command == "PUT" and url.path.startswith(f"{TITLE_DAY}/entries/"):
                     event = json.loads(payload or b"{}").get("event")
                     self.clarification_writes.append((url.path, payload, code, event))
+                    # Keep automatic transport retries under the same simulated outage.
+                    if code in (201, 204) and event == CLARIFICATION_TEXTS[1]:
+                        drop = not self.clarification_retry_allowed.is_set()
+                        if drop:
+                            self.clarification_replies_dropped += 1
                     if code == 201:
                         if event == CLARIFICATION_TEXTS[0]:
                             self.clarification_read_fails = True
-                        drop = event == CLARIFICATION_TEXTS[1]
                         hold = event in CLARIFICATION_TEXTS[2:]
                 if handler.command == "GET" and url.path == TITLE_DAY:
                     if self.clarification_read_fails:
@@ -139,7 +151,6 @@ class DiaryRelay:
                 hold = self.older_pages == 2
         if drop:
             # An empty successful response is recognized from its status alone.
-            self.clarification_reply_dropped = True
             handler.close_connection = True
             return
         if hold:
