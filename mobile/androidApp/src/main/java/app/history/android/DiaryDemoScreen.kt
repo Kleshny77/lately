@@ -40,12 +40,17 @@ private fun DiaryDays(
     LazyColumn(modifier.testTag("diary_list")) {
         items(page.items, key = { it.date }) { day ->
             val title = day.title
+            val supportingContent: (@Composable () -> Unit)? = if (title == null) {
+                null
+            } else {
+                { Text(title) }
+            }
             ListItem(
                 modifier = Modifier
                     .testTag("diary_day_${day.date}")
                     .clickable(enabled = !page.loading) { onOpen(day.date) },
                 headlineContent = { Text(day.date) },
-                supportingContent = if (title == null) null else @Composable { Text(title) },
+                supportingContent = supportingContent,
             )
             HorizontalDivider()
         }
