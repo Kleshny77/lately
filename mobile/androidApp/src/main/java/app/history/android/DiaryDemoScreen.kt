@@ -69,6 +69,7 @@ private fun DiaryDays(
 
 @Composable
 private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, presenter: HistoryViewModel) {
+    val visibleEntries = detail.visibleEntries
     LazyColumn(modifier.testTag("diary_detail")) {
         item {
             Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -84,7 +85,7 @@ private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, presenter
                 if (detail.titleEditor.draft == null) {
                     TextButton(
                         onClick = presenter::editDiaryTitle,
-                        enabled = detail.entries.loaded && !detail.entries.loading && detail.titleEditor.operation == null,
+                        enabled = detail.canStartEditor,
                         modifier = Modifier.testTag("diary_title_edit"),
                     ) {
                         Text(stringResource(R.string.diary_title_edit))
@@ -95,7 +96,25 @@ private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, presenter
         if (detail.titleEditor.draft != null || detail.titleEditor.feedback != null) {
             item { DiaryTitleEdit(detail, presenter) }
         }
-        items(detail.entries.items, key = { it.id }) { entry ->
+        if (detail.entryEditor.draft != null) {
+            item { DiaryEntryEdit(detail, presenter) }
+        } else {
+            item {
+                Column(Modifier.padding(horizontal = 16.dp)) {
+                    TextButton(
+                        onClick = presenter::addDiaryEntry,
+                        enabled = detail.canStartEditor,
+                        modifier = Modifier.testTag("diary_entry_add"),
+                    ) {
+                        Text(stringResource(R.string.diary_entry_add))
+                    }
+                    if (detail.entryEditor.feedback == DiaryEntryFeedback.SAVED) {
+                        Text(stringResource(R.string.diary_entry_saved), Modifier.testTag("diary_entry_saved"))
+                    }
+                }
+            }
+        }
+        items(visibleEntries, key = { it.id }) { entry ->
             Column(Modifier.padding(16.dp)) {
                 Text(entry.transcript, Modifier.testTag("diary_transcript_${entry.id}"))
                 if (entry.events.isNotEmpty()) {
@@ -115,10 +134,64 @@ private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, presenter
         }
         item {
             DiaryPagination(
-                detail.entries, R.string.diary_more_entries, R.string.diary_no_entries,
+                detail.entries.copy(items = visibleEntries), R.string.diary_more_entries, R.string.diary_no_entries,
                 "diary_more_entries", "diary_entries_loading", "diary_no_entries", presenter::loadDiaryEntries,
-                enabled = detail.titleEditor.operation == null,
+                enabled = !detail.operationInProgress,
             )
+        }
+    }
+}
+
+@Composable
+private fun DiaryEntryEdit(detail: DiaryDetailState, presenter: HistoryViewModel) {
+    val editor = detail.entryEditor
+    val draft = editor.draft ?: return
+    val focus = LocalFocusManager.current
+    val idle = !detail.operationInProgress
+    val save = {
+        focus.clearFocus()
+        presenter.saveDiaryEntry()
+    }
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        OutlinedTextField(
+            value = draft,
+            onValueChange = presenter::changeDiaryEntry,
+            modifier = Modifier.fillMaxWidth().testTag("diary_entry_field"),
+            label = { Text(stringResource(R.string.diary_entry_label)) },
+            enabled = idle && editor.command == null,
+            minLines = 2,
+            maxLines = 4,
+        )
+        when {
+            editor.saving -> LinearProgressIndicator(Modifier.fillMaxWidth().testTag("diary_entry_saving"))
+            editor.command != null -> {
+                Text(stringResource(R.string.diary_entry_unconfirmed), Modifier.testTag("diary_entry_unconfirmed"))
+                TextButton(
+                    onClick = save,
+                    enabled = idle && editor.canSubmit,
+                    modifier = Modifier.testTag("diary_entry_retry"),
+                ) {
+                    Text(stringResource(R.string.diary_entry_retry))
+                }
+            }
+            else -> {
+                editor.feedback?.let { Text(stringResource(it.label)) }
+                Row {
+                    TextButton(
+                        onClick = save,
+                        enabled = idle && editor.canSubmit,
+                        modifier = Modifier.testTag("diary_entry_save"),
+                    ) {
+                        Text(stringResource(R.string.diary_entry_save))
+                    }
+                    TextButton(
+                        onClick = presenter::cancelDiaryEntry,
+                        enabled = idle,
+                    ) {
+                        Text(stringResource(R.string.diary_entry_cancel))
+                    }
+                }
+            }
         }
     }
 }
@@ -127,7 +200,7 @@ private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, presenter
 private fun DiaryTitleEdit(detail: DiaryDetailState, presenter: HistoryViewModel) {
     val editor = detail.titleEditor
     val focus = LocalFocusManager.current
-    val idle = !detail.entries.loading && editor.operation == null
+    val idle = !detail.operationInProgress
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
         editor.draft?.let { draft ->
             OutlinedTextField(
