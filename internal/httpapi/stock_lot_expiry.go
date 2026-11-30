@@ -50,7 +50,7 @@ func (a api) setStockLotExpiry(w http.ResponseWriter, r *http.Request, account s
 
 type setStockLotExpiryInput struct {
 	LotID             string  `json:"lot_id" jsonschema:"ID of the identified stock lot."`
-	ExpiresOn         *string `json:"expires_on" jsonschema:"Confirmed YYYY-MM-DD from that package. Use null to clear a date only when explicitly correcting it."`
+	ExpiresOn         *string `json:"expires_on" jsonschema:"Confirmed use-by or best-before date for that package in YYYY-MM-DD. Use null to clear a date only when explicitly correcting it."`
 	ExpectedExpiresOn *string `json:"expected_expires_on" jsonschema:"Current saved date for this exact lot, or null if its date is unknown."`
 }
 
@@ -62,8 +62,9 @@ type stockLotExpiryResult struct {
 func registerStockLotExpiryTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "set_stock_lot_expiry",
-		Description: "Save or correct the date printed on the exact package linked to this stock lot. " +
+		Description: "Save or correct the use-by or best-before date of the exact package linked to this stock lot. " +
 			"Use a legible photo or a date explicitly confirmed for that package. Use the same date for multiple packages only when all share that marking. " +
+			"A manufacturing date, lot code or duration alone is insufficient. Leave the date unknown if the marking requires an exact time or has an unclear meaning. " +
 			"Don't infer a date from a catalog, purchase date or stock age. A missing date does not block recording a purchase. " +
 			"Use the saved date as expected_expires_on and refresh the lot after a conflict. An identical retry is safe.",
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
