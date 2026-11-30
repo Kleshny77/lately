@@ -484,6 +484,13 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertTrue(open.waitForExistence(timeout: 15))
         dismissSavePasswordPrompt(in: app)
         tapDiaryElement(open, in: app)
+
+        let diary = app.buttons["diary.close"]
+        if !diary.waitForExistence(timeout: 2),
+           dismissSavePasswordPrompt(in: app, installMonitor: false),
+           !diary.exists {
+            tapDiaryElement(open, in: app)
+        }
     }
 
     @MainActor
@@ -556,7 +563,8 @@ final class DemoHistoryTests: XCTestCase {
     #endif
 
     @MainActor
-    private func dismissSavePasswordPrompt(in app: XCUIApplication) {
+    @discardableResult
+    private func dismissSavePasswordPrompt(in app: XCUIApplication, installMonitor: Bool = true) -> Bool {
         let promptTitle = NSPredicate(
             format: "label ==[c] %@ OR label ==[c] %@", "Сохранить пароль?", "Save Password?"
         )
@@ -573,12 +581,14 @@ final class DemoHistoryTests: XCTestCase {
             let decline = surface.buttons.matching(declineLabel).firstMatch
             if decline.waitForExistence(timeout: 3), hasPasswordPrompt(in: surface) {
                 decline.tap()
-                XCTAssertTrue(decline.waitForNonExistence(timeout: 3))
-                return
+                let dismissed = decline.waitForNonExistence(timeout: 3)
+                XCTAssertTrue(dismissed)
+                return dismissed
             }
         }
 
         // A remote system dialog can be reported only as an interruption on the next tap.
+        guard installMonitor else { return false }
         addUIInterruptionMonitor(withDescription: "Подсказка о сохранении тестового ключа") { prompt in
             guard hasPasswordPrompt(in: prompt) else { return false }
             let decline = prompt.buttons.matching(declineLabel).firstMatch
@@ -586,6 +596,7 @@ final class DemoHistoryTests: XCTestCase {
             decline.tap()
             return true
         }
+        return false
     }
 
     @MainActor
