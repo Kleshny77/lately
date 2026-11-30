@@ -983,7 +983,7 @@ paths:
           schema: {type: string, format: uuid}
       responses:
         '200':
-          description: Количество при поступлении и текущий остаток.
+          description: Количество при поступлении, текущий остаток и сохранённый срок партии.
           content:
             application/json:
               schema:
@@ -996,6 +996,68 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StockLotNotFoundError'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/inventory/lots/{id}/expiry:
+    put:
+      operationId: setStockLotExpiry
+      summary: Сохранить срок конкретной партии
+      description: Меняет дату без складского движения. Одинаковый уже сохранённый результат считается успешным повтором.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expires_on, expected_expires_on]
+              additionalProperties: false
+              properties:
+                expires_on:
+                  description: Дата с маркировки партии. Передайте null, чтобы очистить ошибочную дату.
+                  oneOf:
+                    - $ref: '#/components/schemas/CalendarDate'
+                    - type: 'null'
+                expected_expires_on:
+                  description: Ранее сохранённая дата либо null для партии без даты.
+                  oneOf:
+                    - $ref: '#/components/schemas/CalendarDate'
+                    - type: 'null'
+      responses:
+        '200':
+          description: Партия с текущим остатком и сохранённым сроком.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLot'
+        '400':
+          description: Некорректное тело или дата.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Партия недоступна аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockLotNotFoundError'
+        '409':
+          description: Срок партии изменился после чтения.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: stock_lot_expiry_conflict}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/inventory/lots/{id}/adjustments:
@@ -3901,6 +3963,9 @@ components:
         quantity_unit:
           $ref: '#/components/schemas/StockQuantityUnit'
         received_at: {type: string, format: date-time}
+        expires_on:
+          $ref: '#/components/schemas/CalendarDate'
+          description: Заданная дата на маркировке партии. Поле отсутствует при неизвестном сроке.
     ReceiptStockLot:
       $ref: '#/components/schemas/StockLot'
       required: [receipt_id, item_position]

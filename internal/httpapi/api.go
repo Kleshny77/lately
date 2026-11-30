@@ -81,6 +81,7 @@ func NewHandlerWithDiary(store *nutrition.Store, sessions sessions, habitStore *
 	mux.HandleFunc("POST /v1/inventory/lots", api.withSession(api.receiveStockLot))
 	mux.HandleFunc("POST /v1/inventory/lots/manual", api.withSession(api.receiveManualStockLot))
 	mux.HandleFunc("GET /v1/inventory/lots/{id}", api.withSession(api.getStockLot))
+	mux.HandleFunc("PUT /v1/inventory/lots/{id}/expiry", api.withSession(api.setStockLotExpiry))
 	mux.HandleFunc("POST /v1/inventory/lots/{id}/adjustments", api.withSession(api.adjustStockLot))
 	mux.HandleFunc("GET /v1/inventory/current", api.withSession(api.getCurrentInventory))
 	mux.HandleFunc("POST "+stockCountsPath, api.withSession(api.createStockCount))
@@ -172,6 +173,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "manual_product_unresolved"}
 	case errors.Is(err, nutrition.ErrStockLotNotFound):
 		return http.StatusNotFound, apiError{Code: "stock_lot_not_found"}
+	case errors.Is(err, nutrition.ErrStockLotExpiryConflict):
+		return http.StatusConflict, apiError{Code: "stock_lot_expiry_conflict"}
 	case errors.Is(err, nutrition.ErrStockCountNotFound):
 		return http.StatusNotFound, apiError{Code: "stock_count_not_found"}
 	case errors.Is(err, nutrition.ErrPreparedBatchNotFound):

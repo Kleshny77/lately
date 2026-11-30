@@ -33,7 +33,10 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 			"Count observations are the latest dated physical counts for their labels and units, not guaranteed current quantities or lot assignments. " +
 			"Purchase history alone does not establish available stock. Needs_check means the stock remains uncertain. " +
 			"Historical lots are separate evidence for correcting a past meal, never available stock. Do not select among several historical lots without confirmation. " +
-			"Expiration is not evaluated. Quantities are decimal strings in thousandths of the stated unit.",
+			"Expiry status compares the saved package date with expiry_as_of, the local inventory day. " +
+			"Lots whose date is today remain available if otherwise eligible; mention that their date is today. " +
+			"Use expiry_checks as a separate review list, not available stock. Unknown means the lot has no saved date. " +
+			"Quantities are decimal strings in thousandths of the stated unit.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input resolveCurrentStockInput) (*mcp.CallToolResult, nutrition.CurrentStockResolution, error) {
 		account := authorizedAccount(ctx)

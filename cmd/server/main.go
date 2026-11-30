@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata" // Keep inventory time zones available without system zoneinfo.
 	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -37,6 +38,7 @@ const (
 	openFoodFactsUserAgentSetting = "DAILY_OPEN_FOOD_FACTS_USER_AGENT"
 	foodDataCentralAPIKeySetting  = "DAILY_FOOD_DATA_CENTRAL_API_KEY"
 	telegramBotTokenSetting       = "DAILY_TELEGRAM_BOT_TOKEN"
+	inventoryTimezoneSetting      = "DAILY_INVENTORY_TIMEZONE"
 )
 
 func main() {
@@ -57,6 +59,10 @@ func run() error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("DAILY_HTTP_ADDR must be a loopback address with a port")
+	}
+	stockLocation, err := loadInventoryLocation(os.Getenv(inventoryTimezoneSetting))
+	if err != nil {
+		return err
 	}
 	var externalNutrients []nutrition.ExternalNutrientSource
 	if userAgent := os.Getenv(openFoodFactsUserAgentSetting); userAgent != "" {
@@ -125,7 +131,7 @@ func run() error {
 		return errors.New("invalid database configuration")
 	}
 	defer pool.Close()
-	store := nutrition.NewStore(pool)
+	store := nutrition.NewStoreWithStockLocation(pool, stockLocation)
 	processNutrientSearch := store.ProcessNextNutrientSearch
 	if len(externalNutrients) > 0 {
 		processNutrientSearch = func(ctx context.Context) (bool, error) {
@@ -262,6 +268,26 @@ func validateMCPOAuthSettings(authMode, resource, clientID, appClientID, subject
 		return fmt.Errorf("%s must be a valid OAuth subject", mcpOAuthSubjectSetting)
 	}
 	return nil
+}
+
+func loadInventoryLocation(name string) (*time.Location, error) {
+	if name == "" {
+		return time.UTC, nil
+	}
+	invalid := errors.New(inventoryTimezoneSetting + " must be an IANA time zone name")
+	// These entries can be machine-specific or use a different clock than civil time.
+	switch name {
+	case "Local", "localtime", "posixrules", "tzdata.zi":
+		return nil, invalid
+	}
+	if strings.TrimSpace(name) != name || strings.HasPrefix(name, "posix/") || strings.HasPrefix(name, "right/") {
+		return nil, invalid
+	}
+	location, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, invalid
+	}
+	return location, nil
 }
 
 func localMCPTokenHash(authMode, setting, encoded string) (*[sha256.Size]byte, error) {
