@@ -77,6 +77,7 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 	}
 	if canInventoryWrite {
 		registerManualPurchaseTool(server, store, authorizedAccount)
+		registerCurrentStockTool(server, store, authorizedAccount)
 	}
 	if canWrite && canInventoryWrite {
 		registerPreparedMealPortionTool(server, store, authorizedAccount)

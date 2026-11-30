@@ -1,0 +1,275 @@
+package nutrition
+
+import (
+	"context"
+	"strconv"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type CurrentStockResolution struct {
+	Status             string                `json:"status"`
+	Candidates         []CurrentStockProduct `json:"candidates"`
+	CountObservations  []CurrentStockCount   `json:"count_observations"`
+	HasPurchaseHistory bool                  `json:"has_purchase_history"`
+	HasMore            bool                  `json:"has_more"`
+	NeedsCheck         bool                  `json:"needs_check"`
+}
+
+type CurrentStockProduct struct {
+	ProductID string               `json:"product_id"`
+	Name      string               `json:"name"`
+	Variant   *CurrentStockVariant `json:"variant,omitempty"`
+	Lots      []CurrentStockLot    `json:"lots"`
+}
+
+type CurrentStockVariant struct {
+	Brand                string `json:"brand"`
+	Name                 string `json:"name"`
+	PackageQuantityMilli string `json:"package_quantity_milli"`
+	PackageUnit          string `json:"package_unit"`
+}
+
+type CurrentStockLot struct {
+	LotID         string `json:"lot_id"`
+	QuantityMilli string `json:"quantity_milli"`
+	QuantityUnit  string `json:"quantity_unit"`
+}
+
+type CurrentStockCount struct {
+	Name          string    `json:"name"`
+	QuantityMilli string    `json:"quantity_milli"`
+	QuantityUnit  string    `json:"quantity_unit"`
+	CountedAt     time.Time `json:"counted_at"`
+}
+
+const (
+	maxCurrentStockProducts = 5
+	maxCurrentStockLots     = 10
+	maxCurrentStockCounts   = 5
+)
+
+type stockCountEvidence struct {
+	count             StockCount
+	key               string
+	query             purchasedProductQuery
+	compatiblePackage bool
+	shown             bool
+}
+
+type stockProductEvidence struct {
+	product         Product
+	lotName         string
+	receiptIdentity *ProductIdentity
+}
+
+func (e stockProductEvidence) matches(search purchasedProductQuery) bool {
+	return search.matches(e.product, e.lotName, productVariant(e.receiptIdentity))
+}
+
+const currentStockLotsQuery = `SELECT COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity,
+	COALESCE(i.name, l.manual_name), i.identity,
+	l.id::text, l.quantity_unit, l.remaining_quantity_milli,
+	COALESCE(r.purchased_at, l.manual_purchased_at), l.received_at
+FROM inventory_lots l
+LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
+LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
+LEFT JOIN food_products p ON p.account_id = l.account_id AND p.id = COALESCE(i.product_id, l.manual_product_id)
+WHERE l.account_id = $1 AND l.remaining_quantity_milli > 0
+	AND COALESCE(r.purchased_at, l.manual_purchased_at) <= transaction_timestamp()
+	AND l.received_at <= transaction_timestamp()
+ORDER BY p.name, p.id, l.id`
+
+func (s *Store) ResolveCurrentStock(ctx context.Context, account, query string) (CurrentStockResolution, error) {
+	search, err := parsePurchasedProductQuery(query)
+	if err != nil {
+		return CurrentStockResolution{}, err
+	}
+	result := CurrentStockResolution{
+		Candidates: []CurrentStockProduct{}, CountObservations: []CurrentStockCount{},
+	}
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		counts, err := currentStockCountEvidence(ctx, tx, account, search)
+		if err != nil {
+			return err
+		}
+		if err := collectCurrentStockLots(ctx, tx, account, search, counts, &result); err != nil {
+			return err
+		}
+		if !result.HasPurchaseHistory {
+			result.HasPurchaseHistory, err = matchingPurchaseHistory(ctx, tx, account, search)
+			if err != nil {
+				return err
+			}
+		}
+		for _, evidence := range counts {
+			if !evidence.shown {
+				continue
+			}
+			if len(result.CountObservations) == maxCurrentStockCounts {
+				result.HasMore = true
+				break
+			}
+			count := evidence.count
+			result.CountObservations = append(result.CountObservations, CurrentStockCount{
+				Name: count.Name, QuantityMilli: strconv.FormatInt(count.QuantityMilli, 10),
+				QuantityUnit: count.QuantityUnit, CountedAt: count.CountedAt.UTC(),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return CurrentStockResolution{}, err
+	}
+
+	switch {
+	case result.HasMore || len(result.Candidates) > 1:
+		result.Status = "ambiguous"
+	case len(result.Candidates) == 1:
+		result.Status = "matched"
+	case result.NeedsCheck:
+		result.Status = "needs_check"
+	case len(result.CountObservations) > 0:
+		result.Status = "counted_only"
+	case result.HasPurchaseHistory:
+		result.Status = "history_only"
+	default:
+		result.Status = "no_match"
+	}
+	return result, nil
+}
+
+func currentStockCountEvidence(ctx context.Context, tx pgx.Tx, account string, search purchasedProductQuery) ([]stockCountEvidence, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (name_key, quantity_unit)
+		name_key, name, quantity_milli, quantity_unit, counted_at
+		FROM inventory_counts WHERE account_id = $1
+		ORDER BY name_key, quantity_unit, counted_at DESC`, account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var counts []stockCountEvidence
+	for rows.Next() {
+		var evidence stockCountEvidence
+		count := &evidence.count
+		if err := rows.Scan(&evidence.key, &count.Name, &count.QuantityMilli, &count.QuantityUnit, &count.CountedAt); err != nil {
+			return nil, err
+		}
+		evidence.query, _ = parsePurchasedProductQuery(count.Name)
+		evidence.compatiblePackage = search.packageUnit == "" || evidence.query.packageUnit == "" ||
+			search.packageUnit == evidence.query.packageUnit && search.packageQuantityMilli == evidence.query.packageQuantityMilli
+		evidence.shown = evidence.compatiblePackage && containsProductWords(search.terms, count.Name)
+		counts = append(counts, evidence)
+	}
+	return counts, rows.Err()
+}
+
+func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, search purchasedProductQuery, counts []stockCountEvidence, result *CurrentStockResolution) error {
+	rows, err := tx.Query(ctx, currentStockLotsQuery, account)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	positions := make(map[string]int, maxCurrentStockProducts)
+	for rows.Next() {
+		var evidence stockProductEvidence
+		var lot CurrentStockLot
+		var quantity int64
+		var purchasedAt, receivedAt time.Time
+		p := &evidence.product
+		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity,
+			&lot.LotID, &lot.QuantityUnit, &quantity, &purchasedAt, &receivedAt); err != nil {
+			return err
+		}
+		if !evidence.matches(search) {
+			continue
+		}
+		result.HasPurchaseHistory = true
+		if p.Identity == nil {
+			result.NeedsCheck = true
+			continue
+		}
+		exact, possible := stockCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
+		if exact || possible {
+			// A count is scoped to a label and unit. A broader matching label may
+			// cover this variant, but it can never identify the counted lot.
+			result.NeedsCheck = result.NeedsCheck || possible && !exact
+			continue
+		}
+		position, exists := positions[p.ID]
+		if !exists {
+			if len(result.Candidates) == maxCurrentStockProducts {
+				result.HasMore = true
+				continue
+			}
+			position = len(result.Candidates)
+			positions[p.ID] = position
+			candidate := CurrentStockProduct{ProductID: p.ID, Name: p.Name}
+			if v := productVariant(p.Identity); v != nil {
+				candidate.Variant = &CurrentStockVariant{
+					Brand: v.Brand, Name: v.Name, PackageQuantityMilli: strconv.FormatInt(v.PackageQuantityMilli, 10), PackageUnit: v.PackageUnit,
+				}
+			}
+			result.Candidates = append(result.Candidates, candidate)
+		}
+		candidate := &result.Candidates[position]
+		if len(candidate.Lots) == maxCurrentStockLots {
+			result.HasMore = true
+			continue
+		}
+		lot.QuantityMilli = strconv.FormatInt(quantity, 10)
+		candidate.Lots = append(candidate.Lots, lot)
+	}
+	return rows.Err()
+}
+
+func stockCountCoverage(counts []stockCountEvidence, evidence stockProductEvidence, unit string, purchasedAt, receivedAt time.Time) (exact, possible bool) {
+	lotKey := stockCountNameKey(evidence.lotName)
+	for i := range counts {
+		count := &counts[i]
+		if purchasedAt.After(count.count.CountedAt) && receivedAt.After(count.count.CountedAt) {
+			continue
+		}
+		switch {
+		case count.key == lotKey && count.count.QuantityUnit == unit:
+			exact = true
+		case count.key == lotKey, len(count.query.terms) != 0 && evidence.matches(count.query):
+			possible = true
+		default:
+			continue
+		}
+		if count.compatiblePackage {
+			count.shown = true
+		}
+	}
+	return exact, possible
+}
+
+func matchingPurchaseHistory(ctx context.Context, tx pgx.Tx, account string, search purchasedProductQuery) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity, i.name, i.identity
+		FROM food_receipt_items i
+		JOIN food_receipts r ON (r.account_id, r.id) = (i.account_id, i.receipt_id)
+		LEFT JOIN food_products p ON (p.account_id, p.id) = (i.account_id, i.product_id)
+		WHERE i.account_id = $1 AND r.purchased_at <= transaction_timestamp()
+		UNION ALL
+		SELECT p.id::text, p.name, p.identity, l.manual_name, NULL::jsonb
+		FROM inventory_lots l
+		JOIN food_products p ON (p.account_id, p.id) = (l.account_id, l.manual_product_id)
+		WHERE l.account_id = $1 AND l.manual_purchased_at <= transaction_timestamp()`, account)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var evidence stockProductEvidence
+		p := &evidence.product
+		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity); err != nil {
+			return false, err
+		}
+		if evidence.matches(search) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
