@@ -73,7 +73,7 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	stock, meals, other := connect("stock-only"), connect("meal-read-only"), connect(foreign)
 	both := connect(owner)
 	stockTools, err := stock.ListTools(ctx, nil)
-	if err != nil || len(stockTools.Tools) != 2 || !slices.ContainsFunc(stockTools.Tools, func(item *mcp.Tool) bool {
+	if err != nil || len(stockTools.Tools) != 3 || !slices.ContainsFunc(stockTools.Tools, func(item *mcp.Tool) bool {
 		return item.Name == tool && item.Annotations != nil && item.Annotations.ReadOnlyHint
 	}) {
 		t.Fatalf("inventory-only discovery = %+v, %v", stockTools, err)
@@ -172,13 +172,13 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	}
 	candidate := result.Candidates[0]
 	if candidate.Variant == nil || candidate.Variant.PackageQuantityMilli != "180000" ||
-		len(candidate.Lots) != 2 || !slices.Contains(candidate.Lots, nutrition.CurrentStockLot{LotID: first.ID, QuantityMilli: "1000", QuantityUnit: "piece"}) ||
-		!slices.Contains(candidate.Lots, nutrition.CurrentStockLot{LotID: second.ID, QuantityMilli: "1000", QuantityUnit: "piece"}) {
+		len(candidate.Lots) != 2 || !slices.Contains(candidate.Lots, nutrition.CurrentStockLot{LotID: first.ID, QuantityMilli: "1000", QuantityUnit: "piece", ExpiryStatus: "unknown"}) ||
+		!slices.Contains(candidate.Lots, nutrition.CurrentStockLot{LotID: second.ID, QuantityMilli: "1000", QuantityUnit: "piece", ExpiryStatus: "unknown"}) {
 		t.Fatalf("one card should group both source types: %+v", candidate)
 	}
 	result = resolve(other, "йогурт", "matched")
 	if len(result.Candidates) != 1 || result.Candidates[0].ProductID != external.ID ||
-		!reflect.DeepEqual(result.Candidates[0].Lots, []nutrition.CurrentStockLot{{LotID: externalLot.ID, QuantityMilli: "1000", QuantityUnit: "piece"}}) {
+		!reflect.DeepEqual(result.Candidates[0].Lots, []nutrition.CurrentStockLot{{LotID: externalLot.ID, QuantityMilli: "1000", QuantityUnit: "piece", ExpiryStatus: "unknown"}}) {
 		t.Fatalf("wrong account evidence: %+v", result)
 	}
 	resolve(stock, "тестовый хлеб", "history_only")
@@ -206,7 +206,7 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	fresh := manual(owner, "north-fresh", north, "piece", broad.CountedAt.Add(time.Microsecond))
 	result = resolve(stock, "йогурт север 180 г", "matched")
 	if !result.NeedsCheck || len(result.Candidates) != 1 ||
-		!reflect.DeepEqual(result.Candidates[0].Lots, []nutrition.CurrentStockLot{{LotID: fresh.ID, QuantityMilli: "1000", QuantityUnit: "piece"}}) {
+		!reflect.DeepEqual(result.Candidates[0].Lots, []nutrition.CurrentStockLot{{LotID: fresh.ID, QuantityMilli: "1000", QuantityUnit: "piece", ExpiryStatus: "unknown"}}) {
 		t.Fatalf("only the provably fresh lot should be actionable: %+v", result)
 	}
 	count(south.Name, "piece", 0, time.Now())
@@ -236,6 +236,52 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("read-only search changed the original lot: %+v, %v", got, err)
 	}
 
+	const setExpiry = "set_stock_lot_expiry"
+	kefir := product(owner, "Тестовый кефир", "Север", "Кефир", 180_000, "g")
+	expiredLot := manual(owner, "kefir-first", kefir, "piece", purchasedAt)
+	undatedLot := manual(owner, "kefir-second", kefir, "piece", purchasedAt)
+	expiredArgs := map[string]any{"lot_id": expiredLot.ID, "expires_on": "2000-02-29", "expected_expires_on": nil}
+	expectMCPToolUnavailable(t, meals, setExpiry, expiredArgs)
+	expectMCPToolError(t, callMCPTool(t, other, setExpiry, expiredArgs), apiError{Code: "stock_lot_not_found"})
+	reply := callMCPTool(t, stock, setExpiry, expiredArgs)
+	if updated := decodeStockMealTool[stockLotExpiryResult](t, reply); updated.LotID != expiredLot.ID ||
+		updated.ExpiresOn == nil || *updated.ExpiresOn != "2000-02-29" {
+		t.Fatalf("expiry receipt = %+v", updated)
+	}
+	if replay := callMCPTool(t, stock, setExpiry, expiredArgs); !reflect.DeepEqual(replay.StructuredContent, reply.StructuredContent) {
+		t.Fatalf("expiry retry changed its result: %+v", replay)
+	}
+	wrong := copyMCPArguments(expiredArgs)
+	wrong["expires_on"] = "2026-02-29"
+	expectMCPToolError(t, callMCPTool(t, stock, setExpiry, wrong), apiError{Code: "invalid_request", Field: "expires_on"})
+	wrong["expires_on"] = "2099-12-30"
+	expectMCPToolError(t, callMCPTool(t, stock, setExpiry, wrong), apiError{Code: "stock_lot_expiry_conflict"})
+	result = resolve(stock, kefir.Name, "matched")
+	if len(result.Candidates) != 1 || !reflect.DeepEqual(result.Candidates[0].Lots, []nutrition.CurrentStockLot{{
+		LotID: undatedLot.ID, QuantityMilli: "1000", QuantityUnit: "piece", ExpiryStatus: "unknown",
+	}}) || len(result.ExpiryChecks) != 1 || result.ExpiryChecks[0].LotID != expiredLot.ID ||
+		result.ExpiryChecks[0].ExpiryStatus != "expired" || result.ExpiryAsOf == "" {
+		t.Fatalf("availability should distinguish two lots of the same product: %+v", result)
+	}
+	rest := NewHandler(store, testSessions{account: owner})
+	lotPath := lotsPath + "/" + expiredLot.ID
+	expectStockError(t, request(rest, http.MethodPut, lotPath+"/expiry", "", `{"expires_on":null}`),
+		http.StatusBadRequest, "invalid_request", "expected_expires_on")
+	restUpdate := decode[nutrition.StockLot](t, request(rest, http.MethodPut, lotPath+"/expiry", "",
+		`{"expires_on":"2099-12-30","expected_expires_on":"2000-02-29"}`), http.StatusOK)
+	if restUpdate.ExpiresOn == nil || *restUpdate.ExpiresOn != "2099-12-30" || restUpdate.RemainingQuantityMilli != 1000 ||
+		!restUpdate.ReceivedAt.Equal(expiredLot.ReceivedAt) {
+		t.Fatalf("REST corrected expiry and should preserve quantity and time: %+v", restUpdate)
+	}
+	result = resolve(stock, kefir.Name, "matched")
+	if len(result.Candidates) != 1 || len(result.Candidates[0].Lots) != 2 || len(result.ExpiryChecks) != 0 ||
+		!slices.ContainsFunc(result.Candidates[0].Lots, func(lot nutrition.CurrentStockLot) bool {
+			return lot.LotID == expiredLot.ID && lot.ExpiryStatus == "future"
+		}) {
+		t.Fatalf("corrected lot should be available again: %+v", result)
+	}
+	expectMCPToolError(t, callMCPTool(t, stock, setExpiry, expiredArgs), apiError{Code: "stock_lot_expiry_conflict"})
+
 	if _, err := grants.Set(ctx, owner, originalBinding, []string{mcpauth.ScopeRead}); err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +290,7 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("tools after scope withdrawal: %+v, %v", narrowed, err)
 	}
 	expectMCPToolUnavailable(t, both, tool, args)
+	expectMCPToolUnavailable(t, both, setExpiry, expiredArgs)
 	if err := grants.Revoke(ctx, owner, originalBinding); err != nil {
 		t.Fatal(err)
 	}

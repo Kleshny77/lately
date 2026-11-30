@@ -9,14 +9,17 @@ import (
 )
 
 type CurrentStockResolution struct {
-	Status             string                `json:"status"`
-	Candidates         []CurrentStockProduct `json:"candidates"`
-	HistoricalLots     []CurrentStockProduct `json:"historical_lots,omitempty"`
-	HistoricalHasMore  bool                  `json:"historical_has_more,omitempty"`
-	CountObservations  []CurrentStockCount   `json:"count_observations"`
-	HasPurchaseHistory bool                  `json:"has_purchase_history"`
-	HasMore            bool                  `json:"has_more"`
-	NeedsCheck         bool                  `json:"needs_check"`
+	Status               string                    `json:"status"`
+	Candidates           []CurrentStockProduct     `json:"candidates"`
+	ExpiryChecks         []CurrentStockExpiryCheck `json:"expiry_checks,omitempty"`
+	ExpiryChecksHaveMore bool                      `json:"expiry_checks_have_more,omitempty"`
+	ExpiryAsOf           string                    `json:"expiry_as_of"`
+	HistoricalLots       []CurrentStockProduct     `json:"historical_lots,omitempty"`
+	HistoricalHasMore    bool                      `json:"historical_has_more,omitempty"`
+	CountObservations    []CurrentStockCount       `json:"count_observations"`
+	HasPurchaseHistory   bool                      `json:"has_purchase_history"`
+	HasMore              bool                      `json:"has_more"`
+	NeedsCheck           bool                      `json:"needs_check"`
 }
 
 type CurrentStockProduct struct {
@@ -34,9 +37,17 @@ type CurrentStockVariant struct {
 }
 
 type CurrentStockLot struct {
-	LotID         string `json:"lot_id"`
-	QuantityMilli string `json:"quantity_milli"`
-	QuantityUnit  string `json:"quantity_unit"`
+	LotID         string  `json:"lot_id"`
+	QuantityMilli string  `json:"quantity_milli"`
+	QuantityUnit  string  `json:"quantity_unit"`
+	ExpiresOn     *string `json:"expires_on,omitempty"`
+	ExpiryStatus  string  `json:"expiry_status"`
+}
+
+type CurrentStockExpiryCheck struct {
+	CurrentStockLot
+	ProductID string `json:"product_id,omitempty"`
+	Name      string `json:"name"`
 }
 
 type CurrentStockCount struct {
@@ -55,9 +66,10 @@ func StockCountObservation(count StockCount) CurrentStockCount {
 }
 
 const (
-	maxCurrentStockProducts = 5
-	maxCurrentStockLots     = 10
-	maxCurrentStockCounts   = 5
+	maxCurrentStockProducts     = 5
+	maxCurrentStockLots         = 10
+	maxCurrentStockCounts       = 5
+	maxCurrentStockExpiryChecks = 10
 )
 
 type stockCountEvidence struct {
@@ -81,7 +93,7 @@ func (e stockProductEvidence) matches(search purchasedProductQuery) bool {
 const currentStockLotsQuery = `SELECT COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity,
 	COALESCE(i.name, l.manual_name), i.identity,
 	l.id::text, l.quantity_unit, l.remaining_quantity_milli,
-	COALESCE(r.purchased_at, l.manual_purchased_at), l.received_at
+	COALESCE(r.purchased_at, l.manual_purchased_at), l.received_at, to_char(l.expires_on, 'YYYY-MM-DD')
 FROM inventory_lots l
 LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
 LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
@@ -92,20 +104,21 @@ WHERE l.account_id = $1 AND l.remaining_quantity_milli > 0
 ORDER BY p.name, p.id, l.id`
 
 func (s *Store) ResolveCurrentStock(ctx context.Context, account, query string) (CurrentStockResolution, error) {
-	return s.resolveCurrentStock(ctx, account, query, false)
+	return s.resolveCurrentStock(ctx, account, query, false, time.Now())
 }
 
 func (s *Store) ResolveStockForMealCorrection(ctx context.Context, account, query string) (CurrentStockResolution, error) {
-	return s.resolveCurrentStock(ctx, account, query, true)
+	return s.resolveCurrentStock(ctx, account, query, true, time.Now())
 }
 
-func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, includeHistorical bool) (CurrentStockResolution, error) {
+func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, includeHistorical bool, at time.Time) (CurrentStockResolution, error) {
 	search, err := parsePurchasedProductQuery(query)
 	if err != nil {
 		return CurrentStockResolution{}, err
 	}
 	result := CurrentStockResolution{
 		Candidates: []CurrentStockProduct{}, CountObservations: []CurrentStockCount{},
+		ExpiryAsOf: at.In(s.stockLocation).Format(time.DateOnly),
 	}
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		counts, err := currentStockCountEvidence(ctx, tx, account, search)
@@ -142,8 +155,9 @@ func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, 
 		result.Status = "ambiguous"
 	case len(result.Candidates) == 1:
 		result.Status = "matched"
-	case result.NeedsCheck:
+	case result.NeedsCheck || len(result.ExpiryChecks) != 0:
 		result.Status = "needs_check"
+		result.NeedsCheck = true
 	case len(result.CountObservations) > 0:
 		result.Status = "counted_only"
 	case result.HasPurchaseHistory:
@@ -197,18 +211,23 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 		var purchasedAt, receivedAt time.Time
 		p := &evidence.product
 		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity,
-			&lot.LotID, &lot.QuantityUnit, &quantity, &purchasedAt, &receivedAt); err != nil {
+			&lot.LotID, &lot.QuantityUnit, &quantity, &purchasedAt, &receivedAt, &lot.ExpiresOn); err != nil {
 			return err
 		}
 		if !evidence.matches(search) {
 			continue
 		}
 		result.HasPurchaseHistory = true
+		lot.QuantityMilli = strconv.FormatInt(quantity, 10)
+		lot.ExpiryStatus = stockExpiryStatus(lot.ExpiresOn, result.ExpiryAsOf)
+		expired := lot.ExpiryStatus == "expired"
+		if expired {
+			appendStockExpiryCheck(result, evidence, lot)
+		}
 		if p.Identity == nil {
 			result.NeedsCheck = true
 			continue
 		}
-		lot.QuantityMilli = strconv.FormatInt(quantity, 10)
 		exact, possible := stockCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
 		if exact || possible {
 			// A count is scoped to a label and unit. A broader matching label may
@@ -220,10 +239,40 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 			}
 			continue
 		}
+		if expired {
+			continue
+		}
 		added := appendStockSearchLot(&result.Candidates, positions, *p, lot)
 		result.HasMore = result.HasMore || !added
 	}
 	return rows.Err()
+}
+
+func stockExpiryStatus(date *string, day string) string {
+	switch {
+	case date == nil:
+		return "unknown"
+	case *date < day:
+		return "expired"
+	case *date == day:
+		return "today"
+	default:
+		return "future"
+	}
+}
+
+func appendStockExpiryCheck(result *CurrentStockResolution, evidence stockProductEvidence, lot CurrentStockLot) {
+	if len(result.ExpiryChecks) == maxCurrentStockExpiryChecks {
+		result.ExpiryChecksHaveMore = true
+		return
+	}
+	name := evidence.product.Name
+	if name == "" {
+		name = evidence.lotName
+	}
+	result.ExpiryChecks = append(result.ExpiryChecks, CurrentStockExpiryCheck{
+		CurrentStockLot: lot, ProductID: evidence.product.ID, Name: name,
+	})
 }
 
 func appendStockSearchLot(products *[]CurrentStockProduct, positions map[string]int, product Product, lot CurrentStockLot) bool {

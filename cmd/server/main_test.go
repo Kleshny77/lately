@@ -6,9 +6,30 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"lately/internal/mcpauth"
 )
+
+func TestLoadInventoryLocation(t *testing.T) {
+	for _, name := range []string{"", "UTC"} {
+		got, err := loadInventoryLocation(name)
+		if err != nil || got != time.UTC {
+			t.Fatalf("inventory location %q = %v, %v", name, got, err)
+		}
+	}
+	got, err := loadInventoryLocation("America/Los_Angeles")
+	instant := time.Date(2026, 3, 8, 7, 30, 0, 0, time.UTC)
+	if err != nil || instant.In(got).Format(time.DateOnly) != "2026-03-07" {
+		t.Fatalf("inventory location should retain the local calendar day: %v, %v", got, err)
+	}
+	for _, name := range []string{"Local", "localtime", "posixrules", "right/UTC", "+03:00", "Europe/NoSuchCity", " UTC ", "../UTC"} {
+		got, err := loadInventoryLocation(name)
+		if got != nil || err == nil || !strings.Contains(err.Error(), inventoryTimezoneSetting) {
+			t.Fatalf("invalid time zone %q = %v, %v", name, got, err)
+		}
+	}
+}
 
 func TestLocalMCPTokenHash(t *testing.T) {
 	hash := sha256.Sum256([]byte("synthetic-key"))

@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 30
+const latestNutritionTestSchema = 31
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -68,7 +68,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 		manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
-		mcpDiaryGrantSchema,
+		mcpDiaryGrantSchema, stockMealTimingSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -211,12 +211,14 @@ func createReceiptBeforeNutrientSearch(ctx context.Context, store *Store, accoun
 	return receipt, created, err
 }
 
+const historicalReceiptStockLotColumns = stockLotBaseColumns + `, NULL::text, NULL::text, NULL::timestamptz, NULL::date`
+
 func receiveStockLotBeforeNutrientSearch(ctx context.Context, store *Store, account string, input ReceiveStockLot) (StockLot, bool, error) {
 	var lot StockLot
 	var created bool
 	err := pgx.BeginFunc(ctx, store.db, func(tx pgx.Tx) error {
 		var err error
-		lot, created, err = saveStockLot(ctx, tx, account, input)
+		lot, created, err = saveStockLot(ctx, tx, account, input, historicalReceiptStockLotColumns)
 		return err
 	})
 	return lot, created, err
@@ -590,7 +592,7 @@ func TestUpgradeCurrentInventoryFromVersionThirteen(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := snapshotBeforePreparedPortions(t, pool, inventoryOwner)
-	beforeLot, err := readStockLot(pool.QueryRow(ctx, `SELECT `+receiptStockLotColumns+` FROM inventory_lots
+	beforeLot, err := readStockLot(pool.QueryRow(ctx, `SELECT `+historicalReceiptStockLotColumns+` FROM inventory_lots
 		WHERE account_id=$1 AND id=$2`, inventoryOwner, lot.ID))
 	if err != nil || beforeLot.RemainingQuantityMilli != 3500 {
 		t.Fatalf("unexpected v13 balance: %+v: %v", beforeLot, err)
@@ -1457,7 +1459,8 @@ func TestUpgradeStockMealTimingFromVersionTwentyNine(t *testing.T) {
 	f := inventoryFixture{t: t, store: store, pool: pool}
 	const name = "Тестовая упаковка"
 	at := time.Now().Add(-time.Hour)
-	lot := f.receive(inventoryOwner, f.receipt(inventoryOwner, name, "piece", 3000, at), at)
+	receipt := f.receiptBeforeNutrientSearch(inventoryOwner, name, "piece", 3000, at)
+	lot := f.receiveBeforeNutrientSearch(inventoryOwner, receipt, at)
 	count := f.count(name, 3000, at)
 	input := CreateMeal{
 		Name: "Тестовая порция", Date: "2025-02-02", Grams: 135,
