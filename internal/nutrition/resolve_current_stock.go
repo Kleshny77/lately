@@ -11,6 +11,8 @@ import (
 type CurrentStockResolution struct {
 	Status             string                `json:"status"`
 	Candidates         []CurrentStockProduct `json:"candidates"`
+	HistoricalLots     []CurrentStockProduct `json:"historical_lots,omitempty"`
+	HistoricalHasMore  bool                  `json:"historical_has_more,omitempty"`
 	CountObservations  []CurrentStockCount   `json:"count_observations"`
 	HasPurchaseHistory bool                  `json:"has_purchase_history"`
 	HasMore            bool                  `json:"has_more"`
@@ -38,10 +40,18 @@ type CurrentStockLot struct {
 }
 
 type CurrentStockCount struct {
+	CountID       string    `json:"count_id"`
 	Name          string    `json:"name"`
 	QuantityMilli string    `json:"quantity_milli"`
 	QuantityUnit  string    `json:"quantity_unit"`
 	CountedAt     time.Time `json:"counted_at"`
+}
+
+func StockCountObservation(count StockCount) CurrentStockCount {
+	return CurrentStockCount{
+		CountID: count.ID, Name: count.Name, QuantityMilli: strconv.FormatInt(count.QuantityMilli, 10),
+		QuantityUnit: count.QuantityUnit, CountedAt: count.CountedAt.UTC(),
+	}
 }
 
 const (
@@ -82,6 +92,14 @@ WHERE l.account_id = $1 AND l.remaining_quantity_milli > 0
 ORDER BY p.name, p.id, l.id`
 
 func (s *Store) ResolveCurrentStock(ctx context.Context, account, query string) (CurrentStockResolution, error) {
+	return s.resolveCurrentStock(ctx, account, query, false)
+}
+
+func (s *Store) ResolveStockForMealCorrection(ctx context.Context, account, query string) (CurrentStockResolution, error) {
+	return s.resolveCurrentStock(ctx, account, query, true)
+}
+
+func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, includeHistorical bool) (CurrentStockResolution, error) {
 	search, err := parsePurchasedProductQuery(query)
 	if err != nil {
 		return CurrentStockResolution{}, err
@@ -94,7 +112,7 @@ func (s *Store) ResolveCurrentStock(ctx context.Context, account, query string) 
 		if err != nil {
 			return err
 		}
-		if err := collectCurrentStockLots(ctx, tx, account, search, counts, &result); err != nil {
+		if err := collectCurrentStockLots(ctx, tx, account, search, counts, includeHistorical, &result); err != nil {
 			return err
 		}
 		if !result.HasPurchaseHistory {
@@ -111,11 +129,7 @@ func (s *Store) ResolveCurrentStock(ctx context.Context, account, query string) 
 				result.HasMore = true
 				break
 			}
-			count := evidence.count
-			result.CountObservations = append(result.CountObservations, CurrentStockCount{
-				Name: count.Name, QuantityMilli: strconv.FormatInt(count.QuantityMilli, 10),
-				QuantityUnit: count.QuantityUnit, CountedAt: count.CountedAt.UTC(),
-			})
+			result.CountObservations = append(result.CountObservations, StockCountObservation(evidence.count))
 		}
 		return nil
 	})
@@ -142,7 +156,7 @@ func (s *Store) ResolveCurrentStock(ctx context.Context, account, query string) 
 
 func currentStockCountEvidence(ctx context.Context, tx pgx.Tx, account string, search purchasedProductQuery) ([]stockCountEvidence, error) {
 	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (name_key, quantity_unit)
-		name_key, name, quantity_milli, quantity_unit, counted_at
+		name_key, id::text, name, quantity_milli, quantity_unit, counted_at
 		FROM inventory_counts WHERE account_id = $1
 		ORDER BY name_key, quantity_unit, counted_at DESC`, account)
 	if err != nil {
@@ -153,7 +167,7 @@ func currentStockCountEvidence(ctx context.Context, tx pgx.Tx, account string, s
 	for rows.Next() {
 		var evidence stockCountEvidence
 		count := &evidence.count
-		if err := rows.Scan(&evidence.key, &count.Name, &count.QuantityMilli, &count.QuantityUnit, &count.CountedAt); err != nil {
+		if err := rows.Scan(&evidence.key, &count.ID, &count.Name, &count.QuantityMilli, &count.QuantityUnit, &count.CountedAt); err != nil {
 			return nil, err
 		}
 		evidence.query, _ = parsePurchasedProductQuery(count.Name)
@@ -165,13 +179,17 @@ func currentStockCountEvidence(ctx context.Context, tx pgx.Tx, account string, s
 	return counts, rows.Err()
 }
 
-func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, search purchasedProductQuery, counts []stockCountEvidence, result *CurrentStockResolution) error {
+func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, search purchasedProductQuery, counts []stockCountEvidence, includeHistorical bool, result *CurrentStockResolution) error {
 	rows, err := tx.Query(ctx, currentStockLotsQuery, account)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	positions := make(map[string]int, maxCurrentStockProducts)
+	var historicalPositions map[string]int
+	if includeHistorical {
+		historicalPositions = make(map[string]int, maxCurrentStockProducts)
+	}
 	for rows.Next() {
 		var evidence stockProductEvidence
 		var lot CurrentStockLot
@@ -190,38 +208,46 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 			result.NeedsCheck = true
 			continue
 		}
+		lot.QuantityMilli = strconv.FormatInt(quantity, 10)
 		exact, possible := stockCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
 		if exact || possible {
 			// A count is scoped to a label and unit. A broader matching label may
 			// cover this variant, but it can never identify the counted lot.
 			result.NeedsCheck = result.NeedsCheck || possible && !exact
+			if includeHistorical {
+				added := appendStockSearchLot(&result.HistoricalLots, historicalPositions, *p, lot)
+				result.HistoricalHasMore = result.HistoricalHasMore || !added
+			}
 			continue
 		}
-		position, exists := positions[p.ID]
-		if !exists {
-			if len(result.Candidates) == maxCurrentStockProducts {
-				result.HasMore = true
-				continue
-			}
-			position = len(result.Candidates)
-			positions[p.ID] = position
-			candidate := CurrentStockProduct{ProductID: p.ID, Name: p.Name}
-			if v := productVariant(p.Identity); v != nil {
-				candidate.Variant = &CurrentStockVariant{
-					Brand: v.Brand, Name: v.Name, PackageQuantityMilli: strconv.FormatInt(v.PackageQuantityMilli, 10), PackageUnit: v.PackageUnit,
-				}
-			}
-			result.Candidates = append(result.Candidates, candidate)
-		}
-		candidate := &result.Candidates[position]
-		if len(candidate.Lots) == maxCurrentStockLots {
-			result.HasMore = true
-			continue
-		}
-		lot.QuantityMilli = strconv.FormatInt(quantity, 10)
-		candidate.Lots = append(candidate.Lots, lot)
+		added := appendStockSearchLot(&result.Candidates, positions, *p, lot)
+		result.HasMore = result.HasMore || !added
 	}
 	return rows.Err()
+}
+
+func appendStockSearchLot(products *[]CurrentStockProduct, positions map[string]int, product Product, lot CurrentStockLot) bool {
+	position, exists := positions[product.ID]
+	if !exists {
+		if len(*products) == maxCurrentStockProducts {
+			return false
+		}
+		position = len(*products)
+		positions[product.ID] = position
+		candidate := CurrentStockProduct{ProductID: product.ID, Name: product.Name}
+		if v := productVariant(product.Identity); v != nil {
+			candidate.Variant = &CurrentStockVariant{
+				Brand: v.Brand, Name: v.Name, PackageQuantityMilli: strconv.FormatInt(v.PackageQuantityMilli, 10), PackageUnit: v.PackageUnit,
+			}
+		}
+		*products = append(*products, candidate)
+	}
+	candidate := &(*products)[position]
+	if len(candidate.Lots) == maxCurrentStockLots {
+		return false
+	}
+	candidate.Lots = append(candidate.Lots, lot)
+	return true
 }
 
 func stockCountCoverage(counts []stockCountEvidence, evidence stockProductEvidence, unit string, purchasedAt, receivedAt time.Time) (exact, possible bool) {

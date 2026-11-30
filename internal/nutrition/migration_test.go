@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 29
+const latestNutritionTestSchema = 30
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -68,6 +68,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 		manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
+		mcpDiaryGrantSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -175,6 +176,24 @@ func snapshotMigrationData(t *testing.T, pool *pgxpool.Pool) map[string]string {
 	}
 	snapshot["meal_revisions"] = revisions
 	return snapshot
+}
+
+// Existing debits did not record physical timing. Compare their complete legacy
+// projection and verify that the migration left all of the new fields unset.
+func snapshotLegacyDebitsAfterTimingUpgrade(t *testing.T, pool *pgxpool.Pool, snapshot map[string]string) {
+	t.Helper()
+	var debits string
+	var timed int
+	err := pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data), '[]')::text,
+		count(*) FILTER (WHERE has_timing) FROM (
+			SELECT to_jsonb(d) - ARRAY['spent_not_before','spent_not_after','time_count_id','count_position'] AS row_data,
+				spent_not_before IS NOT NULL OR spent_not_after IS NOT NULL OR time_count_id IS NOT NULL OR count_position IS NOT NULL AS has_timing
+			FROM meal_stock_debits d
+		) projected`).Scan(&debits, &timed)
+	if err != nil || timed != 0 {
+		t.Fatalf("legacy debits unexpectedly have timing evidence: count=%d, error=%v", timed, err)
+	}
+	snapshot["meal_stock_debits"] = debits
 }
 
 // Populate historical schemas with the original writes, before the queue hook exists.
@@ -647,6 +666,7 @@ func TestUpgradePreparedBatchesFromVersionFourteen(t *testing.T) {
 		t.Fatalf("upgrade yielded version=%d batches=%d ingredients=%d: %v", version, batches, ingredients, err)
 	}
 	upgraded := snapshotMigrationData(t, pool)
+	snapshotLegacyDebitsAfterTimingUpgrade(t, pool, upgraded)
 	expectRecoverySnapshot(t, before, upgraded, "meals")
 	upgradedMeals, err := store.Snapshot(ctx, inventoryOwner)
 	if err != nil || !reflect.DeepEqual(beforeMeals, upgradedMeals) {
@@ -663,7 +683,9 @@ func TestUpgradePreparedBatchesFromVersionFourteen(t *testing.T) {
 	}
 	expectPreparedLotBalance(t, store, lot, 3500)
 	f.expectInventory(name, "piece", "calculated", 3500, 3750, &count)
-	expectRecoverySnapshot(t, upgraded, snapshotMigrationData(t, pool), "inventory_lots")
+	afterPreparation := snapshotMigrationData(t, pool)
+	snapshotLegacyDebitsAfterTimingUpgrade(t, pool, afterPreparation)
+	expectRecoverySnapshot(t, upgraded, afterPreparation, "inventory_lots")
 }
 
 func TestUpgradePreparedPortionsFromVersionFifteen(t *testing.T) {
@@ -717,7 +739,9 @@ func TestUpgradePreparedPortionsFromVersionFifteen(t *testing.T) {
 		t.Fatalf("v15 snapshot changed from %+v to %+v: %v", before, got, err)
 	}
 	// v16 adds only nullable prepared fields to the original meals.
-	expectRecoverySnapshot(t, tablesBefore, snapshotMigrationData(t, pool), "meals")
+	afterUpgrade := snapshotMigrationData(t, pool)
+	snapshotLegacyDebitsAfterTimingUpgrade(t, pool, afterUpgrade)
+	expectRecoverySnapshot(t, tablesBefore, afterUpgrade, "meals")
 	replay, err := store.Create(ctx, inventoryOwner, "original-weight-meal", input)
 	if err != nil || !reflect.DeepEqual(replay, meal) {
 		t.Fatalf("v15 meal replay changed from %+v to %+v: %v", meal, replay, err)
@@ -1421,4 +1445,65 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 	if err != nil || page.Cursor != 0 || len(page.Changes) != 0 {
 		t.Fatalf("v1 command replay added a sync event: page=%+v error=%v", page, err)
 	}
+}
+
+func TestUpgradeStockMealTimingFromVersionTwentyNine(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 29)
+	store := NewStore(pool)
+	if err := store.EnsureAccount(ctx, inventoryOwner); err != nil {
+		t.Fatal(err)
+	}
+	f := inventoryFixture{t: t, store: store, pool: pool}
+	const name = "Тестовая упаковка"
+	at := time.Now().Add(-time.Hour)
+	lot := f.receive(inventoryOwner, f.receipt(inventoryOwner, name, "piece", 3000, at), at)
+	count := f.count(name, 3000, at)
+	input := CreateMeal{
+		Name: "Тестовая порция", Date: "2025-02-02", Grams: 135,
+		StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 1000, QuantityUnit: "piece"},
+	}
+	meal, err := store.Create(ctx, inventoryOwner, "legacy-debit", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := store.Create(ctx, inventoryOwner, "legacy-pending", CreateMeal{
+		Name: "Тестовая порция", Date: input.Date, Grams: 90, StockDebitPendingReason: new("lot_unknown"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotMigrationData(t, pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != latestNutritionTestSchema {
+		t.Fatalf("stock timing migration version = %d: %v", version, err)
+	}
+	after := snapshotMigrationData(t, pool)
+	snapshotLegacyDebitsAfterTimingUpgrade(t, pool, after)
+	var pendingRows string
+	var unset bool
+	err = pool.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(p) - ARRAY['proposed_lot_id','proposed_quantity_milli','time_count_id']
+		ORDER BY account_id, meal_id)::text,
+		bool_and(proposed_lot_id IS NULL AND proposed_quantity_milli IS NULL AND time_count_id IS NULL)
+		FROM meal_pending_stock_debits p`).Scan(&pendingRows, &unset)
+	if err != nil || !unset {
+		t.Fatalf("legacy pending debit acquired a timing proposal: %v", err)
+	}
+	after["meal_pending_stock_debits"] = pendingRows
+	expectRecoverySnapshot(t, before, after)
+	replay, err := store.Create(ctx, inventoryOwner, "legacy-debit", input)
+	if err != nil || !reflect.DeepEqual(replay, meal) {
+		t.Fatalf("legacy receipt changed: %+v: %v", replay, err)
+	}
+	state, err := store.MealStockDebit(ctx, inventoryOwner, pending.ID)
+	if err != nil || state.Status != "pending" || state.Reason != "lot_unknown" {
+		t.Fatalf("legacy pending state changed: %+v: %v", state, err)
+	}
+	f.expectInventory(name, "piece", "calculated", 2000, 3000, &count)
 }

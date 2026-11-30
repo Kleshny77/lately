@@ -21,7 +21,8 @@ type recordManualPurchaseInput struct {
 }
 
 type resolveCurrentStockInput struct {
-	Query string `json:"query" jsonschema:"Product name and, when known, exact package size with g, ml or piece. Supply product words, not a guessed lot ID."`
+	Query                 string `json:"query" jsonschema:"Product name and, when known, exact package size with g, ml or piece. Supply product words, not a guessed lot ID."`
+	IncludeHistoricalLots bool   `json:"include_historical_lots,omitempty" jsonschema:"Use only to identify a lot for an already recorded meal when a manual count has superseded the old lot balance."`
 }
 
 func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
@@ -31,6 +32,7 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 			"Matched identifies the product, not the lot physically used. If multiple lots remain, ask which lot before recording a debit. " +
 			"Count observations are the latest dated physical counts for their labels and units, not guaranteed current quantities or lot assignments. " +
 			"Purchase history alone does not establish available stock. Needs_check means the stock remains uncertain. " +
+			"Historical lots are separate evidence for correcting a past meal, never available stock. Do not select among several historical lots without confirmation. " +
 			"Expiration is not evaluated. Quantities are decimal strings in thousandths of the stated unit.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input resolveCurrentStockInput) (*mcp.CallToolResult, nutrition.CurrentStockResolution, error) {
@@ -38,7 +40,11 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 		if account == "" {
 			return nil, nutrition.CurrentStockResolution{}, mcpToolError(apiError{Code: "storage_error"})
 		}
-		result, err := store.ResolveCurrentStock(ctx, account, input.Query)
+		findStock := store.ResolveCurrentStock
+		if input.IncludeHistoricalLots {
+			findStock = store.ResolveStockForMealCorrection
+		}
+		result, err := findStock(ctx, account, input.Query)
 		if errors.Is(err, nutrition.ErrInvalidPurchasedProductQuery) {
 			return nil, nutrition.CurrentStockResolution{}, mcpInvalidField("query")
 		}
