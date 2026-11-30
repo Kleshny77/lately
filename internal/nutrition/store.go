@@ -264,6 +264,17 @@ func validateVoiceTranscript(transcript *string) error {
 }
 
 func (s *Store) Create(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
+	return s.createMeal(ctx, account, operation, input, false)
+}
+
+func (s *Store) CreateStockMeal(ctx context.Context, account, operation string, input CreateMeal) (Meal, error) {
+	if input.StockDebit == nil && input.StockDebitPendingReason == nil {
+		return Meal{}, InvalidStockInput{Field: "stock_debit"}
+	}
+	return s.createMeal(ctx, account, operation, input, true)
+}
+
+func (s *Store) createMeal(ctx context.Context, account, operation string, input CreateMeal, checkLotProduct bool) (Meal, error) {
 	if err := validateVoiceTranscript(input.VoiceTranscript); err != nil {
 		return Meal{}, err
 	}
@@ -302,7 +313,7 @@ func (s *Store) Create(ctx context.Context, account, operation string, input Cre
 			}
 		}
 		if input.StockDebit != nil {
-			if err := recordStockDebit(ctx, tx, account, meal.ID, *input.StockDebit); err != nil {
+			if err := recordStockDebit(ctx, tx, account, meal.ID, *input.StockDebit, checkLotProduct); err != nil {
 				return Meal{}, err
 			}
 		}

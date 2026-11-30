@@ -188,6 +188,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "stock_count_conflict"}
 	case errors.Is(err, nutrition.ErrStockUnitMismatch):
 		return http.StatusConflict, apiError{Code: "stock_unit_mismatch"}
+	case errors.Is(err, nutrition.ErrStockProductMismatch):
+		return http.StatusConflict, apiError{Code: "stock_product_mismatch"}
 	case errors.Is(err, nutrition.ErrInsufficientStock):
 		return http.StatusConflict, apiError{Code: "insufficient_stock"}
 	case errors.Is(err, nutrition.ErrStockDebitNotPending):
@@ -280,44 +282,9 @@ func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) 
 	if !ok || !readJSON(w, r, &input, mealBodyLimitBytes) {
 		return
 	}
-	input.Name = strings.TrimSpace(input.Name)
-	switch {
-	case input.Name == "" || utf8.RuneCountInString(input.Name) > 160 || strings.ContainsRune(input.Name, 0):
-		invalid(w, "name")
+	if field := normalizeCreateMeal(&input); field != "" {
+		invalid(w, field)
 		return
-	case !validDate(input.Date):
-		invalid(w, "date")
-		return
-	case !validGrams(input.Grams):
-		invalid(w, "grams")
-		return
-	case input.ProteinMgPer100g != nil && (*input.ProteinMgPer100g < 0 || *input.ProteinMgPer100g > 100000):
-		invalid(w, "protein_mg_per_100g")
-		return
-	}
-	if input.CompositionVersionID != nil {
-		versionID, valid := normalizeUUID(*input.CompositionVersionID)
-		if !valid {
-			invalid(w, "composition_version_id")
-			return
-		}
-		input.CompositionVersionID = &versionID
-	}
-	if input.ProductID != nil {
-		productID, valid := normalizeUUID(*input.ProductID)
-		if !valid {
-			invalid(w, "product_id")
-			return
-		}
-		input.ProductID = &productID
-	}
-	if input.StockDebit != nil {
-		lotID, valid := normalizeUUID(input.StockDebit.LotID)
-		if !valid {
-			invalid(w, "stock_debit.lot_id")
-			return
-		}
-		input.StockDebit.LotID = lotID
 	}
 	meal, err := a.store.Create(r.Context(), account, operation, input)
 	if err != nil {
@@ -326,6 +293,42 @@ func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) 
 	}
 	w.Header().Set("Location", "/v1/meals/"+meal.ID)
 	writeJSON(w, http.StatusCreated, meal)
+}
+
+func normalizeCreateMeal(input *nutrition.CreateMeal) string {
+	input.Name = strings.TrimSpace(input.Name)
+	switch {
+	case input.Name == "" || utf8.RuneCountInString(input.Name) > 160 || strings.ContainsRune(input.Name, 0):
+		return "name"
+	case !validDate(input.Date):
+		return "date"
+	case !validGrams(input.Grams):
+		return "grams"
+	case input.ProteinMgPer100g != nil && (*input.ProteinMgPer100g < 0 || *input.ProteinMgPer100g > 100000):
+		return "protein_mg_per_100g"
+	}
+	if input.CompositionVersionID != nil {
+		versionID, valid := normalizeUUID(*input.CompositionVersionID)
+		if !valid {
+			return "composition_version_id"
+		}
+		input.CompositionVersionID = &versionID
+	}
+	if input.ProductID != nil {
+		productID, valid := normalizeUUID(*input.ProductID)
+		if !valid {
+			return "product_id"
+		}
+		input.ProductID = &productID
+	}
+	if input.StockDebit != nil {
+		lotID, valid := normalizeUUID(input.StockDebit.LotID)
+		if !valid {
+			return "stock_debit.lot_id"
+		}
+		input.StockDebit.LotID = lotID
+	}
+	return ""
 }
 
 func (a api) correctPortion(w http.ResponseWriter, r *http.Request, account string) {

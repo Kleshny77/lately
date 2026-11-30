@@ -9,11 +9,12 @@ import (
 )
 
 var (
-	ErrReceiptItemNotFound = errors.New("receipt item not found")
-	ErrReceiptInFuture     = errors.New("receipt purchase date is in the future")
-	ErrStockLotNotFound    = errors.New("stock lot not found")
-	ErrStockUnitMismatch   = errors.New("stock debit unit differs from lot unit")
-	ErrInsufficientStock   = errors.New("stock lot has insufficient quantity")
+	ErrReceiptItemNotFound  = errors.New("receipt item not found")
+	ErrReceiptInFuture      = errors.New("receipt purchase date is in the future")
+	ErrStockLotNotFound     = errors.New("stock lot not found")
+	ErrStockUnitMismatch    = errors.New("stock debit unit differs from lot unit")
+	ErrStockProductMismatch = errors.New("stock lot is not linked to the known product of the meal")
+	ErrInsufficientStock    = errors.New("stock lot has insufficient quantity")
 )
 
 type InvalidStockInput struct{ Field string }
@@ -144,13 +145,39 @@ func saveStockLot(ctx context.Context, tx pgx.Tx, account string, input ReceiveS
 	return StockLot{}, false, ErrReceiptItemNotFound
 }
 
-func recordStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, debit StockDebit) error {
+func recordStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, debit StockDebit, checkLotProduct bool) error {
+	if checkLotProduct {
+		if err := checkStockMealProduct(ctx, tx, account, mealID, debit.LotID); err != nil {
+			return err
+		}
+	}
 	if _, err := debitStockLot(ctx, tx, account, debit); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO meal_stock_debits (account_id, meal_id, lot_id, quantity_milli)
 		VALUES ($1, $2, $3, $4)`, account, mealID, debit.LotID, debit.QuantityMilli)
 	return err
+}
+
+func checkStockMealProduct(ctx context.Context, tx pgx.Tx, account, mealID, lotID string) error {
+	var mealProduct, lotProduct *string
+	err := tx.QueryRow(ctx, `SELECT COALESCE(m.product_id, v.product_id)::text,
+		COALESCE(l.manual_product_id, i.product_id)::text
+		FROM meals m
+		JOIN inventory_lots l ON l.account_id = m.account_id AND l.id = $3
+		LEFT JOIN food_product_composition_versions v ON (v.account_id, v.id) = (m.account_id, m.composition_version_id)
+		LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
+		WHERE m.account_id = $1 AND m.id = $2`, account, mealID, lotID).Scan(&mealProduct, &lotProduct)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrStockLotNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if mealProduct != nil && (lotProduct == nil || *mealProduct != *lotProduct) {
+		return ErrStockProductMismatch
+	}
+	return nil
 }
 
 func debitStockLot(ctx context.Context, tx pgx.Tx, account string, debit StockDebit) (int64, error) {

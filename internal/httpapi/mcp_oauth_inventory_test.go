@@ -80,7 +80,7 @@ func TestManualPurchaseThroughOAuthMCP(t *testing.T) {
 		if slices.Contains(principal.Scopes, mcpauth.ScopeInventoryWrite) {
 			want = append(want, tool, "resolve_current_stock")
 			if slices.Contains(principal.Scopes, mcpauth.ScopeWrite) {
-				want = append(want, "correct_prepared_meal_portion")
+				want = append(want, "complete_meal_stock_debit", "correct_prepared_meal_portion", "record_stock_meal")
 			}
 		}
 		sort.Strings(names)
