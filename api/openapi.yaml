@@ -1130,6 +1130,9 @@ paths:
         Возвращает остаток по точной подписи и исходной единице. Для сопоставления
         подписи регистр и пробельные различия игнорируются.
         Последний фактический подсчёт хранится отдельно и возвращается в `last_count` при наличии.
+        Положительное количество для рецептов учитывает сроки партий на местный день запасов.
+        Если подсчёт мог включать просроченные партии, само подсчитанное количество
+        не подтверждает доступность для рецепта.
       parameters:
         - name: name
           in: query
@@ -1160,6 +1163,14 @@ paths:
                     last_count: {id: 0e4694f6-7d0a-40f1-95d5-998c720d631d, name: Яйца, quantity_milli: 3000, quantity_unit: piece, counted_at: '2026-11-24T15:30:00Z'}
                 calculated:
                   value: {name: Яйца, quantity_unit: piece, status: calculated, min_quantity_milli: 1000, max_quantity_milli: 2000, recipe_available_milli: 1000}
+                countWithPossibleExpiredLots:
+                  value:
+                    name: Йогурт
+                    quantity_unit: piece
+                    status: confirmed
+                    min_quantity_milli: 3000
+                    max_quantity_milli: 3000
+                    last_count: {id: 0e4694f6-7d0a-40f1-95d5-998c720d631d, name: Йогурт, quantity_milli: 3000, quantity_unit: piece, counted_at: '2026-11-24T15:30:00Z'}
                 unknown:
                   value: {name: Яйца, quantity_unit: piece, status: unknown}
                 empty:
@@ -3848,7 +3859,7 @@ components:
           $ref: '#/components/schemas/StockBalanceMilli'
         recipe_available_milli:
           $ref: '#/components/schemas/StockQuantityMilli'
-          description: Положительная нижняя граница в тысячных долях единицы.
+          description: Положительная нижняя граница для рецептов в тысячных долях единицы, не выше физического минимума. Отсутствие поля означает, что положительное количество для рецептов не установлено.
         last_count:
           $ref: '#/components/schemas/StockCount'
       allOf:
@@ -3882,14 +3893,11 @@ components:
             properties:
               max_quantity_milli: {minimum: 1}
         - if:
+            required: [recipe_available_milli]
+          then:
             required: [min_quantity_milli]
             properties:
               min_quantity_milli: {minimum: 1}
-          then:
-            required: [recipe_available_milli]
-          else:
-            properties:
-              recipe_available_milli: false
     StockBalanceMilli:
       type: integer
       format: int64

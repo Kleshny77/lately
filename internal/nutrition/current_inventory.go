@@ -24,7 +24,7 @@ type CurrentInventory struct {
 // Restoring a debit cancels its consumption while keeping the confirmed physical count baseline.
 const inventoryLotsQuery = `WITH lots AS (
 	SELECT l.id, COALESCE(i.name, l.manual_name) AS name, COALESCE(r.purchased_at, l.manual_purchased_at) AS purchased_at,
-		l.received_at, l.remaining_quantity_milli
+		l.received_at, l.remaining_quantity_milli, l.expires_on
 	FROM inventory_lots l
 	LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
 	LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
@@ -66,6 +66,7 @@ const inventoryLotsQuery = `WITH lots AS (
 	GROUP BY i.lot_id
 )
 SELECT l.name, l.purchased_at, l.received_at, l.remaining_quantity_milli,
+	COALESCE(l.expires_on < $4::text::date, false),
 	COALESCE(d.count_covers_lot, false), COALESCE(d.possible_quantity, 0)::text,
 	(COALESCE(d.exact_quantity, 0) + COALESCE(a.quantity, 0) + COALESCE(p.quantity, 0))::text
 FROM lots l
@@ -74,6 +75,10 @@ LEFT JOIN adjustments a ON a.lot_id = l.id
 LEFT JOIN preparations p ON p.lot_id = l.id`
 
 func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit string) (CurrentInventory, error) {
+	return s.currentInventory(ctx, account, rawName, unit, time.Now())
+}
+
+func (s *Store) currentInventory(ctx context.Context, account, rawName, unit string, at time.Time) (CurrentInventory, error) {
 	name, key, err := stockCountName(rawName)
 	if err != nil {
 		return CurrentInventory{}, err
@@ -83,10 +88,11 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 	}
 
 	result := CurrentInventory{Status: "unknown", Name: name, QuantityUnit: unit}
+	day := s.inventoryDay(at)
 	// Read the count and all movements from the same snapshot, including concurrent restorations.
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var countedAt *time.Time
-		var lower, upper big.Int
+		var lower, upper, expiredAdditions, eligibleAfterCount big.Int
 		count, err := readStockCount(tx.QueryRow(ctx, latestStockCountQuery, account, key, unit))
 		switch {
 		case err == nil:
@@ -97,7 +103,7 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 		case !errors.Is(err, ErrStockCountNotFound):
 			return err
 		}
-		rows, err := tx.Query(ctx, inventoryLotsQuery, account, unit, countedAt)
+		rows, err := tx.Query(ctx, inventoryLotsQuery, account, unit, countedAt, day)
 		if err != nil {
 			return err
 		}
@@ -108,8 +114,8 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 			var lotName, mealSum, exactSum string
 			var purchasedAt, receivedAt time.Time
 			var remaining int64
-			var countCoversLot bool
-			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &countCoversLot, &mealSum, &exactSum); err != nil {
+			var expired, countCoversLot bool
+			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &expired, &countCoversLot, &mealSum, &exactSum); err != nil {
 				return err
 			}
 			if stockCountNameKey(lotName) != key {
@@ -118,11 +124,21 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 			hasLot = true
 			switch {
 			case countedAt == nil:
-				lower.Add(&lower, big.NewInt(remaining))
-				upper.Add(&upper, big.NewInt(remaining))
+				quantity := big.NewInt(remaining)
+				lower.Add(&lower, quantity)
+				upper.Add(&upper, quantity)
+				if expired {
+					expiredAdditions.Add(&expiredAdditions, quantity)
+				}
 			case receivedAt.After(*countedAt) && purchasedAt.After(*countedAt):
-				lower.Add(&lower, big.NewInt(remaining))
-				upper.Add(&upper, big.NewInt(remaining))
+				quantity := big.NewInt(remaining)
+				lower.Add(&lower, quantity)
+				upper.Add(&upper, quantity)
+				if expired {
+					expiredAdditions.Add(&expiredAdditions, quantity)
+				} else {
+					eligibleAfterCount.Add(&eligibleAfterCount, quantity)
+				}
 				adjusted = true
 			default:
 				var mealDebits, exactDebits big.Int
@@ -161,7 +177,23 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 		result.MinQuantityMilli = &minimum
 		result.MaxQuantityMilli = &maximum
 		if minimum > 0 {
-			result.RecipeAvailableMilli = &minimum
+			recipe := new(big.Int).Sub(&lower, &expiredAdditions)
+			if countedAt != nil {
+				mixedExpiry, err := countMayIncludeExpiredLots(ctx, tx, account, key, count, day)
+				if err != nil {
+					return err
+				}
+				if mixedExpiry {
+					// The count cannot identify how much of its baseline is unexpired.
+					recipe = &eligibleAfterCount
+				}
+			}
+			if recipe.Cmp(&lower) > 0 {
+				recipe = &lower
+			}
+			if recipe.Sign() > 0 {
+				result.RecipeAvailableMilli = new(recipe.Int64())
+			}
 		}
 		switch {
 		case maximum == 0:
@@ -177,4 +209,32 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 		return CurrentInventory{}, err
 	}
 	return result, nil
+}
+
+func countMayIncludeExpiredLots(ctx context.Context, tx pgx.Tx, account, key string, count StockCount, day string) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT `+stockLotEvidenceColumns+`,
+		l.quantity_unit, `+stockLotPurchaseTime+`, l.received_at
+	`+stockLotEvidenceSources+`
+	WHERE l.account_id = $1 AND l.expires_on < $2::text::date AND l.remaining_quantity_milli > 0
+		AND (`+stockLotPurchaseTime+` <= $3 OR l.received_at <= $3)`, account, day, count.CountedAt)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	query, _ := parsePurchasedProductQuery(count.Name)
+	counts := []stockCountEvidence{{count: count, key: key, query: query}}
+	for rows.Next() {
+		var evidence stockProductEvidence
+		var unit string
+		var purchasedAt, receivedAt time.Time
+		p := &evidence.product
+		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity,
+			&unit, &purchasedAt, &receivedAt); err != nil {
+			return false, err
+		}
+		if exact, possible := stockCountCoverage(counts, evidence, unit, purchasedAt, receivedAt); exact || possible {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
