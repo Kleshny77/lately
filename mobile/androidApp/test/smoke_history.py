@@ -13,7 +13,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
 from demo import DemoError, MEAL_ID, SNAPSHOT_PATH, demo_request, sign_in, verify_session_revoked
-from diary_fixture import ENTRY_TRANSCRIPTS, FIXTURE_RECORDS, TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary
+from diary_fixture import (
+    CLARIFICATION_ENTRY, CLARIFICATION_TEXTS, ENTRY_TRANSCRIPTS, FIXTURE_RECORDS,
+    TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary,
+)
 
 
 RUNNER = "personal.lately.android.demo.test/androidx.test.runner.AndroidJUnitRunner"
@@ -23,6 +26,7 @@ DEVICE_TESTS = {"app.history.android." + name for name in (
 DIARY_TEST = "app.history.android.LiveDemoDiaryTest"
 DIARY_TITLE_TEST = "app.history.android.LiveDemoDiaryTitleTest"
 DIARY_ENTRY_TEST = "app.history.android.LiveDemoDiaryEntryTest"
+DIARY_CLARIFICATION_TEST = "app.history.android.LiveDemoDiaryClarificationTest"
 MEALS = {"Демо: йогурт", "Демо: яблоко", "Демо: творог"}
 
 
@@ -94,11 +98,45 @@ def smoke_diary(serial, port, credential):
         verify_session_revoked(request, token)
     print("Android diary rename verified: three stored titles, incomplete reply, reread and sign-out.")
 
+    with diary_relay(port, scenario="clarification") as (relay_port, relay):
+        run_diary_test(serial, relay_port, relay, credential, DIARY_CLARIFICATION_TEST, "diary_clarification")
+        verify_clarification_writes(relay)
+    verify_saved_entries(request, credential, {}, CLARIFICATION_TEXTS)
+    print("Android diary clarification verified: exact replay, read-only recovery, back and sign-out.")
+
     with diary_relay(port, scenario="entry") as (relay_port, relay):
         run_diary_test(serial, relay_port, relay, credential, DIARY_ENTRY_TEST, "diary_entry")
         entries = verify_entry_writes(relay)
-    verify_saved_entries(request, credential, entries)
+    verify_saved_entries(request, credential, entries, CLARIFICATION_TEXTS)
     print("Android diary write verified: three stored notes, identical retry and sign-out before the last reply.")
+
+
+def verify_clarification_writes(relay):
+    writes = relay.clarification_writes
+    first, retry, back, logout = CLARIFICATION_TEXTS
+    if [(code, event) for _, _, code, event in writes] != [
+        (201, first), (201, retry), (204, retry), (201, back), (201, logout),
+    ] or not relay.clarification_reply_dropped:
+        raise RuntimeError("Ожидались четыре уточнения и один точный повтор после потери ответа.")
+    if writes[1][:2] != writes[2][:2]:
+        raise RuntimeError("Повтор уточнения изменил путь или тело запроса.")
+    command_ids = set()
+    for path, body, _, event in writes:
+        command_id = path.rsplit("/", 1)[-1]
+        if (path != f"{TITLE_DAY}/entries/{CLARIFICATION_ENTRY}/clarifications/{command_id}"
+                or not MEAL_ID.fullmatch(command_id) or json.loads(body or b"{}") != {"event": event}):
+            raise RuntimeError("Уточнение сохранилось для неожиданного дня или записи.")
+        command_ids.add(command_id)
+    if len(command_ids) != len(CLARIFICATION_TEXTS) or relay.clarification_replies_released != 2:
+        raise RuntimeError("Не подтверждены уникальные уточнения и оба задержанных ответа.")
+    reads = relay.clarification_reads
+    failures = [index for index, (_, status) in enumerate(reads) if status == 500]
+    if len(failures) != 1:
+        raise RuntimeError("Ожидалась одна ошибка чтения после сохранения.")
+    failure = failures[0]
+    expected_cursor = {"limit": ["2"], "after": ["30000000-0000-4000-8000-000000000002"]}
+    if reads[failure:failure + 2] != [(expected_cursor, 500), (expected_cursor, 200)]:
+        raise RuntimeError("Кнопка перечитывания не восстановила нужную страницу.")
 
 
 def verify_entry_writes(relay):
@@ -121,13 +159,14 @@ def verify_entry_writes(relay):
     return entries
 
 
-def verify_saved_entries(request, credential, expected_entries):
+def verify_saved_entries(request, credential, expected_entries, clarifications):
     day = TITLE_DAY.rsplit("/", 1)[-1]
     original_entries = {
         f"30000000-0000-4000-8000-{number:012d}": {"transcript": transcript, "events": events}
         for number, (date, transcript, events) in enumerate(FIXTURE_RECORDS, start=1) if date == day
     }
     original_entries = {entry_id: {**entry, "id": entry_id} for entry_id, entry in original_entries.items()}
+    original_entries[CLARIFICATION_ENTRY]["events"] = original_entries[CLARIFICATION_ENTRY]["events"] + list(clarifications)
     wanted = {**original_entries, **expected_entries}
     token = sign_in(request, credential, expected_account="local-development")
     try:
@@ -136,7 +175,7 @@ def verify_saved_entries(request, credential, expected_entries):
         for _ in range(len(wanted)):
             page = request("GET", f"{TITLE_DAY}?{urlencode(query)}", 200, token=token)
             if page.get("title") != TITLE_WRITES[-1]:
-                raise RuntimeError("Запись изменила заголовок дня.")
+                raise RuntimeError("Запись или уточнение изменили заголовок дня.")
             for record in page["entries"]:
                 if record["id"] in saved:
                     raise RuntimeError("Повторная страница вернула дубликат записи.")
@@ -146,7 +185,7 @@ def verify_saved_entries(request, credential, expected_entries):
                 break
             query["after"] = cursor
         if saved != wanted or cursor is not None:
-            raise RuntimeError("В выбранном дне ожидались прежние записи и три новых уникальных текста.")
+            raise RuntimeError("Записи и события выбранного дня не совпали с ожидаемыми.")
     finally:
         verify_session_revoked(request, token)
 

@@ -55,4 +55,15 @@
     <string name="diary_entry_invalid">Проверьте текст записи.</string>
     <string name="diary_entry_rejected">Сервер отклонил запись. Проверьте текст и сохраните снова.</string>
     <string name="diary_entry_preparation_failed">Не удалось подготовить запись к сохранению.</string>
+    <string name="diary_clarification_add">Добавить уточнение</string>
+    <string name="diary_clarification_label">Подтверждённое событие</string>
+    <string name="diary_clarification_save">Сохранить уточнение</string>
+    <string name="diary_clarification_retry">Повторить сохранение уточнения</string>
+    <string name="diary_clarification_unconfirmed">Сохранение уточнения не подтверждено.</string>
+    <string name="diary_clarification_saved">Уточнение сохранено.</string>
+    <string name="diary_clarification_refresh_failed">Не удалось перечитать события.</string>
+    <string name="diary_clarification_reload">Перечитать события</string>
+    <string name="diary_clarification_unavailable">Эта запись недоступна.</string>
+    <string name="diary_clarification_rejected">Сервер отклонил уточнение. Проверьте текст и сохраните снова.</string>
+    <string name="diary_clarification_preparation_failed">Не удалось подготовить уточнение. Проверьте текст.</string>
 </resources>

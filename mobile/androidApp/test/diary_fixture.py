@@ -14,6 +14,11 @@ DIARY_DAYS = "/v1/diary/days"
 TITLE_DAY = f"{DIARY_DAYS}/2024-03-04"
 TITLE_WRITES = ("Museum day", "River evening", "Private draft")
 ENTRY_TRANSCRIPTS = ("Android saved note", "Android retry note", "Android note before logout")
+CLARIFICATION_ENTRY = "30000000-0000-4000-8000-000000000005"
+CLARIFICATION_TEXTS = (
+    "Android clarification after reread", "Android clarification after lost reply",
+    "Android clarification before back", "Android clarification before logout",
+)
 FIXTURE_RECORDS = (
     ("2024-03-04", "Вымышленная запись о музее", ["Поездка в музей", "Поездка в музей"]),
     ("2024-03-04", "Вторая запись о прогулке", ["Прогулка у реки"]),
@@ -55,12 +60,18 @@ class DiaryRelay:
         self.title_reply_truncated = Event()
         self.entry_writes = []
         self.entry_reply_truncated = Event()
+        self.clarification_writes = []
+        self.clarification_reads = []
+        self.clarification_read_fails = False
+        self.clarification_reply_dropped = False
+        self.clarification_replies_released = 0
 
     def handle(self, handler):
         url = urlsplit(handler.path)
         if handler.command == "GET" and url.path == "/__diary_smoke/status":
             body = json.dumps({
-                "waiting": self.waiting.is_set(), "completed": self.completed.is_set(),
+                "waiting": self.waiting.is_set() and not self.completed.is_set(),
+                "completed": self.completed.is_set(),
             }).encode()
             handler.respond(200, body, "application/json")
             return
@@ -87,6 +98,7 @@ class DiaryRelay:
 
         hold = False
         truncate = False
+        drop = False
         if self.scenario == "title":
             if handler.command == "PUT" and url.path.startswith(DIARY_DAYS + "/") and url.path.endswith("/title"):
                 requested = json.loads(payload or b"{}").get("title")
@@ -106,11 +118,35 @@ class DiaryRelay:
                 if code == 201:
                     truncate = accepted.get("transcript") == ENTRY_TRANSCRIPTS[1]
                     hold = accepted.get("transcript") == ENTRY_TRANSCRIPTS[2]
+        elif self.scenario == "clarification":
+            with self.lock:
+                if handler.command == "PUT" and url.path.startswith(f"{TITLE_DAY}/entries/"):
+                    event = json.loads(payload or b"{}").get("event")
+                    self.clarification_writes.append((url.path, payload, code, event))
+                    if code == 201:
+                        if event == CLARIFICATION_TEXTS[0]:
+                            self.clarification_read_fails = True
+                        drop = event == CLARIFICATION_TEXTS[1]
+                        hold = event in CLARIFICATION_TEXTS[2:]
+                if handler.command == "GET" and url.path == TITLE_DAY:
+                    if self.clarification_read_fails:
+                        self.clarification_read_fails = False
+                        code, body, content_type = 500, b'{"code":"storage_error"}', "application/json"
+                    self.clarification_reads.append((parse_qs(url.query), code))
         elif code == 200 and handler.command == "GET" and url.path == DIARY_DAYS and "before" in parse_qs(url.query):
             with self.lock:
                 self.older_pages += 1
                 hold = self.older_pages == 2
+        if drop:
+            # An empty successful response is recognized from its status alone.
+            self.clarification_reply_dropped = True
+            handler.close_connection = True
+            return
         if hold:
+            self.waiting.clear()
+            self.release.clear()
+            self.completed.clear()
+            self.released_by_test.clear()
             self.waiting.set()
             self.release.wait(timeout=20)
         try:
@@ -125,6 +161,8 @@ class DiaryRelay:
             pass
         finally:
             if hold:
+                if self.scenario == "clarification" and self.released_by_test.is_set():
+                    self.clarification_replies_released += 1
                 self.completed.set()
 
 
