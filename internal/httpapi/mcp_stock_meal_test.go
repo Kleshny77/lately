@@ -2,12 +2,15 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +136,9 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 	bad = copyMCPArguments(args)
 	bad["grams"] = json.Number("180.0000000000000001")
 	expectError(recordTool, bad, "invalid_request", "grams")
+	bad = copyMCPArguments(args)
+	bad["stock_debit"] = map[string]any{"lot_id": northLot.ID, "quantity_milli": "1000", "quantity_unit": "ml"}
+	expectError(recordTool, bad, "stock_unit_mismatch", "")
 	for _, change := range []map[string]any{
 		{"stock_debit": nil}, {"stock_debit_pending_reason": "lot_unknown"}, {"account_id": "other-account"},
 	} {
@@ -153,9 +159,32 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		expectStockBalance(t, rest, lot.ID, lot.ReceivedQuantityMilli)
 	}
 
-	first := callMCPTool(t, both, recordTool, args)
-	recorded := decodeStockMealTool[recordedStockMeal](t, first)
-	if recorded.Meal.ID == "" || recorded.Meal.Date != day || recorded.Meal.RecordedAt.IsZero() ||
+	loss := &stockMealReplyLoss{mcpCredentialTransport: mcpCredentialTransport{key: "both"}}
+	unreliable, err := mcp.NewClient(&mcp.Implementation{Name: "loss-test", Version: "0.1.0"}, nil).Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             server.URL + "/mcp",
+		HTTPClient:           &http.Client{Transport: loss},
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unreliable.Close() })
+	loss.armed.Store(true)
+	if reply, err := unreliable.CallTool(ctx, &mcp.CallToolParams{Name: recordTool, Arguments: args}); !errors.Is(err, errStockMealReplyLost) || reply != nil {
+		t.Fatalf("caller should lose the first completed response: reply=%+v, error=%v", reply, err)
+	}
+	committed := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
+	if committed.Cursor != 1 || len(committed.Meals) != 1 || committed.Meals[0].ID == "" {
+		t.Fatalf("meal should already be committed before retry: %+v", committed)
+	}
+	expectMealStockDebit(t, request(rest, http.MethodGet, "/v1/meals/"+committed.Meals[0].ID+"/stock-debit", "", ""),
+		nutrition.StockDebitState{Status: "completed", Debit: &nutrition.StockDebit{
+			LotID: northLot.ID, QuantityMilli: 1000, QuantityUnit: "piece",
+		}})
+	expectStockBalance(t, rest, northLot.ID, 0)
+
+	recorded := decodeStockMealTool[recordedStockMeal](t, callMCPTool(t, both, recordTool, args))
+	if !reflect.DeepEqual(recorded.Meal, committed.Meals[0]) || recorded.Meal.Date != day || recorded.Meal.RecordedAt.IsZero() ||
 		recorded.Meal.Grams != 180 || recorded.Meal.Revision != 1 || recorded.Meal.ProductID == nil || *recorded.Meal.ProductID != north.ID ||
 		recorded.Meal.ProteinMg == nil || *recorded.Meal.ProteinMg != 21600 ||
 		!reflect.DeepEqual(recorded.StockDebit, mcpStockDebitState{Status: "completed", Debit: &mcpStockDebit{
@@ -164,10 +193,6 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("unexpected original meal receipt: %+v", recorded)
 	}
 	expectStockBalance(t, rest, northLot.ID, 0)
-	repeat := decodeStockMealTool[recordedStockMeal](t, callMCPTool(t, both, recordTool, args))
-	if !reflect.DeepEqual(repeat, recorded) {
-		t.Fatalf("repeat after ignored reply changed the original receipt: %+v", repeat)
-	}
 	body := fmt.Sprintf(`{"name":%q,"date":%q,"grams":180,"product_id":%q,"stock_debit":%s}`,
 		north.Name, day, north.ID, completeDebitBody(northLot.ID, 1000, "piece"))
 	restReplay := decode[nutrition.Meal](t, request(rest, http.MethodPost, "/v1/meals", operation, body), http.StatusCreated)
@@ -252,6 +277,27 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		rpc := fmt.Sprintf(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name)
 		expectStatus(t, requestWithToken(mcpHandler, "both", http.MethodPost, resource, "", rpc), http.StatusUnauthorized)
 	}
+}
+
+var errStockMealReplyLost = errors.New("injected loss of completed stock meal response")
+
+type stockMealReplyLoss struct {
+	mcpCredentialTransport
+	armed atomic.Bool
+}
+
+func (loss *stockMealReplyLoss) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := loss.mcpCredentialTransport.RoundTrip(req)
+	if err != nil || req.Method != http.MethodPost || response.StatusCode != http.StatusOK ||
+		!loss.armed.CompareAndSwap(true, false) {
+		return response, err
+	}
+	defer response.Body.Close()
+	// The real server produced its full response, but the caller never receives it.
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		return nil, err
+	}
+	return nil, errStockMealReplyLost
 }
 
 func decodeStockMealTool[T any](t *testing.T, response *mcp.CallToolResult) T {
