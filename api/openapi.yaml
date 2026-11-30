@@ -1662,6 +1662,7 @@ paths:
       description: |
         Списывает заданное количество из партии для ранее отложенного расхода.
         Для активного приёма повтор с той же партией, количеством и единицей возвращает сохранённое списание.
+        Если ожидается подтверждение времени, завершите расход через уточнение приёма в MCP.
         Дневник питания, ревизия записи и курсор синхронизации еды сохраняются.
       requestBody:
         required: true
@@ -1698,6 +1699,7 @@ paths:
           description: |
             Списание не было отложено или уже завершилось с другими параметрами.
             Для отложенного списания единица может не совпасть с партией или остатка может не хватить.
+            Расход с неизвестным временем ожидает подтверждения порядка событий.
           content:
             application/json:
               schema:
@@ -1707,7 +1709,7 @@ paths:
                 properties:
                   code:
                     type: string
-                    enum: [stock_debit_not_pending, stock_debit_already_completed, stock_unit_mismatch, insufficient_stock]
+                    enum: [stock_debit_not_pending, stock_debit_already_completed, stock_unit_mismatch, insufficient_stock, stock_timing_confirmation_required]
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/meals/{id}/portion:
@@ -2851,7 +2853,8 @@ components:
                 properties:
                   status: {type: string, const: pending}
                   reason:
-                    $ref: '#/components/schemas/StockDebitPendingReason'
+                    type: string
+                    enum: [lot_unknown, unit_unknown, timing_unknown]
               - $ref: '#/components/schemas/MealStockDebitCompleted'
     OperationKeyReused:
       description: Этот ключ уже использован для другой команды аккаунта.

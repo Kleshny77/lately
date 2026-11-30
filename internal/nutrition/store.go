@@ -104,6 +104,9 @@ var telegramLaunchesSchema string
 //go:embed schema_mcp_diary_grant.sql
 var mcpDiaryGrantSchema string
 
+//go:embed schema_stock_meal_timing.sql
+var stockMealTimingSchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -184,7 +187,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
-			mcpDiaryGrantSchema,
+			mcpDiaryGrantSchema, stockMealTimingSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -416,12 +419,17 @@ func (s *Store) apply(ctx context.Context, account, operation, command string, i
 }
 
 func (s *Store) applyWithRevisionTranscript(ctx context.Context, account, operation, command string, input any, changeKind string, transcript *string, mutate func(pgx.Tx) (Meal, error)) (Meal, error) {
+	return applyMealOperation(ctx, s, account, operation, command, input, changeKind, transcript, mutate, func(meal Meal) Meal { return meal })
+}
+
+func applyMealOperation[T any](ctx context.Context, s *Store, account, operation, command string, input any, changeKind string,
+	transcript *string, mutate func(pgx.Tx) (T, error), mealForChange func(T) Meal) (T, error) {
+	var result T
 	encoded, err := json.Marshal(input)
 	if err != nil {
-		return Meal{}, err
+		return result, err
 	}
 	fingerprint := sha256.Sum256(append([]byte(command+"\n"), encoded...))
-	var result Meal
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if err := lockAccountWrites(ctx, tx, account); err != nil {
 			return err
@@ -446,18 +454,22 @@ func (s *Store) applyWithRevisionTranscript(ctx context.Context, account, operat
 		if err != nil {
 			return err
 		}
+		meal := mealForChange(result)
 		var changeMeal []byte
 		if changeKind == syncUpsert {
-			if err := saveMealRevision(ctx, tx, account, result, snapshot, transcript); err != nil {
+			changeMeal, err = json.Marshal(meal)
+			if err != nil {
 				return err
 			}
-			changeMeal = snapshot
+			if err := saveMealRevision(ctx, tx, account, meal, changeMeal, transcript); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO meal_operations (account_id, operation_id, fingerprint, response) VALUES ($1, $2, $3, $4)`,
 			account, operation, fingerprint[:], snapshot); err != nil {
 			return err
 		}
-		return recordChange(ctx, tx, account, result.ID, changeKind, changeMeal)
+		return recordChange(ctx, tx, account, meal.ID, changeKind, changeMeal)
 	})
 	return result, err
 }

@@ -21,6 +21,7 @@ type CurrentInventory struct {
 
 // Group debits in PostgreSQL so a lot contributes one row regardless of the size of its history.
 // The aggregates are numeric rather than bigint, so intermediate sums do not overflow.
+// Restoring a debit cancels its consumption while keeping the confirmed physical count baseline.
 const inventoryLotsQuery = `WITH lots AS (
 	SELECT l.id, COALESCE(i.name, l.manual_name) AS name, COALESCE(r.purchased_at, l.manual_purchased_at) AS purchased_at,
 		l.received_at, l.remaining_quantity_milli
@@ -29,9 +30,27 @@ const inventoryLotsQuery = `WITH lots AS (
 	LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
 	WHERE l.account_id = $1 AND l.quantity_unit = $2
 ), meal_debits AS (
-	SELECT d.lot_id, sum(d.quantity_milli) AS quantity
-	FROM meal_stock_debits d JOIN lots l ON l.id = d.lot_id
-	WHERE d.account_id = $1 AND d.debited_at > $3::timestamptz AND d.restored_at IS NULL
+	SELECT d.lot_id,
+		sum(d.quantity_milli) FILTER (WHERE d.is_active AND d.latest_spent_at > $3::timestamptz AND
+			(d.spent_not_before IS NULL OR NOT d.definitely_after_count)) AS possible_quantity,
+		sum(d.quantity_milli) FILTER (WHERE d.is_active AND d.latest_spent_at > $3::timestamptz
+			AND d.definitely_after_count) AS exact_quantity,
+		bool_or(d.count_covers_lot) AS count_covers_lot
+	FROM lots l
+	JOIN LATERAL (
+		SELECT d.lot_id, d.quantity_milli, d.spent_not_before, d.restored_at IS NULL AS is_active,
+			COALESCE(d.spent_not_after, d.debited_at) AS latest_spent_at,
+			d.spent_not_before > $3::timestamptz OR
+				(d.spent_not_before = $3::timestamptz AND d.count_position IS NOT DISTINCT FROM 'after'
+					AND anchor.counted_at = $3::timestamptz) AS definitely_after_count,
+			anchor.counted_at <= $3::timestamptz OR
+				(d.restored_at IS NULL AND d.spent_not_after <= $3::timestamptz) AS count_covers_lot
+		FROM meal_stock_debits d
+		LEFT JOIN inventory_counts anchor ON (anchor.account_id, anchor.id) = (d.account_id, d.time_count_id)
+		WHERE $3::timestamptz IS NOT NULL AND d.account_id = $1 AND d.lot_id = l.id
+			AND (d.restored_at IS NULL OR d.time_count_id IS NOT NULL)
+			AND (d.spent_not_after IS NOT NULL OR d.debited_at > $3::timestamptz)
+	) d ON true
 	GROUP BY d.lot_id
 ), adjustments AS (
 	SELECT a.lot_id, sum(a.quantity_milli) AS quantity
@@ -47,7 +66,8 @@ const inventoryLotsQuery = `WITH lots AS (
 	GROUP BY i.lot_id
 )
 SELECT l.name, l.purchased_at, l.received_at, l.remaining_quantity_milli,
-	COALESCE(d.quantity, 0)::text, (COALESCE(a.quantity, 0) + COALESCE(p.quantity, 0))::text
+	COALESCE(d.count_covers_lot, false), COALESCE(d.possible_quantity, 0)::text,
+	(COALESCE(d.exact_quantity, 0) + COALESCE(a.quantity, 0) + COALESCE(p.quantity, 0))::text
 FROM lots l
 LEFT JOIN meal_debits d ON d.lot_id = l.id
 LEFT JOIN adjustments a ON a.lot_id = l.id
@@ -88,7 +108,8 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 			var lotName, mealSum, exactSum string
 			var purchasedAt, receivedAt time.Time
 			var remaining int64
-			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &mealSum, &exactSum); err != nil {
+			var countCoversLot bool
+			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &countCoversLot, &mealSum, &exactSum); err != nil {
 				return err
 			}
 			if stockCountNameKey(lotName) != key {
@@ -113,8 +134,9 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 				}
 				lower.Sub(&lower, &mealDebits)
 				lower.Sub(&lower, &exactDebits)
-				if receivedAt.After(*countedAt) {
-					// A late confirmation can have been counted manually or have arrived afterwards.
+				if receivedAt.After(*countedAt) && !countCoversLot {
+					// Without a matching timing anchor or a confirmed earlier debit, a late
+					// registration could be included in the count or be an additional lot.
 					upper.Add(&upper, big.NewInt(remaining))
 					adjusted = true
 				} else {

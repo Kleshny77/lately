@@ -51,6 +51,7 @@ func runPostgresBackupRestore(t *testing.T, original *backupTestOriginal) {
 		imageDigest = original.imageDigest
 	}
 	fixture := seedBackupTestData(t, ctx, source, imageDigest)
+	stockInput, stockResult := seedBackupStockRefinement(t, NewStore(source))
 	originalExport := ""
 	if original != nil {
 		originalExport = writeBackupOriginalExport(t, sourceCluster.dir, fixture.current.ID, *original)
@@ -73,6 +74,10 @@ func runPostgresBackupRestore(t *testing.T, original *backupTestOriginal) {
 	restoreDuration := time.Since(started)
 	// Open the restored schema directly so a migration cannot hide missing objects.
 	expectRecoverySnapshot(t, before, snapshotRecoveryRehearsal(t, restored))
+	replayedStock, err := NewStore(restored).RefineStockMeal(ctx, inventoryOwner, "backup-timed-refinement", stockResult.Meal.ID, stockInput)
+	if err != nil || !reflect.DeepEqual(replayedStock, stockResult) {
+		t.Fatalf("restored stock refinement receipt: %+v, err=%v", replayedStock, err)
+	}
 	meal, reading := verifyRestoredBackup(t, ctx, NewStore(restored), fixture, imageDigest)
 	verifyRestoredBackupAPI(t, ctx, binary, targetCluster, fixture)
 	verifiedDuration := time.Since(started)
@@ -94,6 +99,30 @@ func runPostgresBackupRestore(t *testing.T, original *backupTestOriginal) {
 		dumpDuration.Round(time.Millisecond), verifiedDuration.Round(time.Millisecond))
 	t.Logf("compared values across %d tables; verified Store reads, authenticated HTTP, 2 meal revisions and sync changes, daily protein, receipt and price, stock lot and count, and package image SHA-256",
 		len(recoveryRehearsalTables))
+}
+
+func seedBackupStockRefinement(t *testing.T, store *Store) (RefineStockMeal, RefinedStockMeal) {
+	t.Helper()
+	ctx := t.Context()
+	if err := store.EnsureAccount(ctx, inventoryOwner); err != nil {
+		t.Fatal(err)
+	}
+	product, lot, original := seedStockMealRefinement(t, &inventoryFixture{store: store}, "Йогурт для восстановления")
+	count, created, err := store.CreateStockCount(ctx, inventoryOwner, CreateStockCount{
+		Name: product.Name, QuantityMilli: new(int64(3000)), QuantityUnit: "piece", CountedAt: time.Now(),
+	})
+	if err != nil || !created {
+		t.Fatalf("seed count for stock refinement: %+v, err=%v", count, err)
+	}
+	input := RefineStockMeal{
+		Revision: original.Revision, ProductID: product.ID, CountID: &count.ID, CountPosition: "after",
+		StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 1000, QuantityUnit: "piece"},
+	}
+	result, err := store.RefineStockMeal(ctx, inventoryOwner, "backup-timed-refinement", original.ID, input)
+	if err != nil || result.StockDebit.Status != "completed" {
+		t.Fatalf("seed stock refinement: %+v, err=%v", result, err)
+	}
+	return input, result
 }
 
 func verifyBackupRestoreRollback(t *testing.T, ctx context.Context, cluster backupTestCluster, target *pgxpool.Pool, restoreArgs []string) {

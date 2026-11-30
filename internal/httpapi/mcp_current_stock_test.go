@@ -188,7 +188,7 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	latest := count("Груши без партии", "piece", math.MaxInt64, time.Now())
 	result = resolve(stock, "груши", "counted_only")
 	if len(result.Candidates) != 0 || !reflect.DeepEqual(result.CountObservations, []nutrition.CurrentStockCount{{
-		Name: latest.Name, QuantityMilli: "9223372036854775807", QuantityUnit: "piece", CountedAt: latest.CountedAt,
+		CountID: latest.ID, Name: latest.Name, QuantityMilli: "9223372036854775807", QuantityUnit: "piece", CountedAt: latest.CountedAt,
 	}}) {
 		t.Fatalf("count should be dated and unassigned: %+v", result)
 	}

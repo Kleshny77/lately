@@ -91,6 +91,9 @@ func (s *Store) CreateStockCount(ctx context.Context, account string, input Crea
 	var count StockCount
 	created := false
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if err := lockAccountWrites(ctx, tx, account); err != nil {
+			return err
+		}
 		var err error
 		count, err = readStockCount(tx.QueryRow(ctx, `INSERT INTO inventory_counts
 			(account_id, name, name_key, quantity_milli, quantity_unit, counted_at)
