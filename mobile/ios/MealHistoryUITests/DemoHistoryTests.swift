@@ -392,6 +392,154 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertEqual(transcripts("A note before sign-out").count, 0)
     }
 
+    @MainActor
+    func testClarifiesSelectedDiaryEntryAndRetriesAfterLostReply() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_DIARY_CLARIFICATION_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_DIARY_CLARIFICATION_FIXTURE=1 для проверки уточнения")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace
+        ]
+        app.launch()
+        signInAndOpenDiary(in: app, endpoint: endpoint)
+
+        let entryID = "30000000-0000-4000-8000-000000000005"
+        let elements = app.descendants(matching: .any)
+        let row = elements["diary.day.2024-03-04"].firstMatch
+        let detail = elements["diary.detail.2024-03-04"].firstMatch
+        let more = app.buttons["diary.entries.more"]
+        let transcript = app.staticTexts["diary.transcript.\(entryID)"]
+        let add = app.buttons["diary.clarification.add.\(entryID)"]
+        let field = elements["diary.clarification.field"].firstMatch
+        let save = app.buttons["diary.clarification.save"]
+        let retry = app.buttons["diary.clarification.retry"]
+        let unconfirmed = app.staticTexts["diary.clarification.unconfirmed"]
+        let refreshFailed = app.staticTexts["diary.clarification.refreshFailed"]
+        let first = app.staticTexts["diary.event.\(entryID).0"]
+        let appended = app.staticTexts["diary.event.\(entryID).1"]
+        let repeated = app.staticTexts["diary.event.\(entryID).2"]
+        let returned = app.staticTexts["diary.event.\(entryID).3"]
+
+        func openTarget() throws {
+            guard row.waitForExistence(timeout: 10) else { throw EntryRelayError("День не открылся") }
+            tapDiaryElement(row, in: app)
+            XCTAssertTrue(detail.waitForExistence(timeout: 10))
+            try scrollToDiaryRow(more, in: app)
+            tapDiaryElement(more, in: app)
+            try scrollToDiaryRow(add, in: app)
+            XCTAssertEqual(transcript.label, "Вечерняя запись о встрече")
+        }
+
+        func openEditor() throws {
+            try scrollToDiaryRow(add, in: app)
+            tapDiaryElement(add, in: app)
+            try scrollToDiaryRow(field, in: app)
+        }
+
+        func submit(_ text: String) throws {
+            replaceDiaryText(with: text, in: field, app: app)
+            try scrollToDiaryRow(save, in: app)
+            tapDiaryElement(save, in: app)
+        }
+
+        try openTarget()
+        try openEditor()
+        XCTAssertFalse(save.isEnabled)
+        replaceDiaryText(with: "  ", in: field, app: app)
+        XCTAssertFalse(save.isEnabled)
+        try submit("Clarification after refresh failure")
+        try scrollToDiaryRow(refreshFailed, in: app)
+        XCTAssertFalse(field.exists)
+        let reload = app.buttons["diary.clarification.reload"]
+        try scrollToDiaryRow(reload, in: app)
+        tapDiaryElement(reload, in: app)
+        try scrollToDiaryRow(appended, in: app)
+        XCTAssertEqual(first.label, "Встретился с командой")
+        XCTAssertEqual(appended.label, "Clarification after refresh failure")
+
+        try openEditor()
+        try submit("Clarification after lost response")
+        try scrollToDiaryRow(unconfirmed, in: app)
+        XCTAssertFalse(field.isEnabled)
+        XCTAssertEqual(field.value as? String, "Clarification after lost response")
+        XCTAssertFalse(repeated.exists)
+        try scrollToDiaryRow(retry, in: app)
+        tapDiaryElement(retry, in: app)
+        try scrollToDiaryRow(repeated, in: app)
+        XCTAssertEqual(repeated.label, "Clarification after lost response")
+        XCTAssertFalse(retry.exists)
+
+        try openEditor()
+        try submit("Clarification before returning")
+        try await waitForEntryRelay(endpoint) { $0.waiting && !$0.completed }
+        let back = app.navigationBars["2024-03-04"].buttons["BackButton"]
+        guard back.exists else { throw EntryRelayError("Кнопка возврата из дня не найдена") }
+        back.tap()
+        XCTAssertTrue(detail.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(field.exists)
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        tapDiaryElement(row, in: app)
+        XCTAssertFalse(field.exists)
+        _ = try await entryRelayRequest(endpoint, path: "release", method: "POST", status: 204)
+        try await waitForEntryRelay(endpoint) { $0.completed }
+        try scrollToDiaryRow(more, in: app)
+        tapDiaryElement(more, in: app)
+        try scrollToDiaryRow(returned, in: app)
+        XCTAssertEqual(returned.label, "Clarification before returning")
+        XCTAssertFalse(field.exists)
+
+        try openEditor()
+        try submit("Clarification before sign-out")
+        let saving = elements["diary.clarification.saving"].firstMatch
+        XCTAssertTrue(saving.waitForExistence(timeout: 3))
+        try await waitForEntryRelay(endpoint) { $0.waiting && !$0.completed }
+        app.navigationBars["2024-03-04"].buttons["diary.signOut"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 3))
+        XCTAssertFalse(detail.exists)
+        let held = try await entryRelayStatus(endpoint)
+        XCTAssertFalse(held.completed)
+        _ = try await entryRelayRequest(endpoint, path: "release", method: "POST", status: 204)
+        try await waitForEntryRelay(endpoint) { $0.completed }
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(field.exists)
+        XCTAssertFalse(saving.exists)
+        XCTAssertFalse(detail.exists)
+    }
+
+    @MainActor
+    private func scrollToDiaryRow(
+        _ element: XCUIElement, in app: XCUIApplication,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(12)
+        repeat {
+            let frame = app.frame
+            var scrollDown = false
+            if element.exists {
+                let center = element.frame.midY
+                if element.isHittable, center >= frame.minY + 107, center <= frame.maxY - 38 { return }
+                scrollDown = center < frame.minY + 107
+            }
+            let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.23))
+            let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.54))
+            if scrollDown {
+                top.press(forDuration: 0.05, thenDragTo: bottom)
+            } else {
+                bottom.press(forDuration: 0.05, thenDragTo: top)
+            }
+        } while clock.now < deadline
+        let message = "Строка дневника не появилась: \(element.identifier)"
+        XCTFail(message, file: file, line: line)
+        throw EntryRelayError(message)
+    }
+
     private struct EntryRelayStatus: Decodable {
         let waiting: Bool
         let completed: Bool
@@ -486,11 +634,11 @@ final class DemoHistoryTests: XCTestCase {
         tapDiaryElement(open, in: app)
 
         let diary = app.buttons["diary.close"]
-        if !diary.waitForExistence(timeout: 2),
-           dismissSavePasswordPrompt(in: app, installMonitor: false),
-           !diary.exists {
-            tapDiaryElement(open, in: app)
+        if !diary.waitForExistence(timeout: 2) {
+            dismissSavePasswordPrompt(in: app, installMonitor: false)
+            if !diary.exists && open.exists { open.tap() }
         }
+        XCTAssertTrue(diary.waitForExistence(timeout: 5))
     }
 
     @MainActor
