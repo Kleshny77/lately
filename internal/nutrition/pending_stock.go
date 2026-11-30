@@ -64,6 +64,14 @@ func (s *Store) MealStockDebit(ctx context.Context, account, mealID string) (Sto
 }
 
 func (s *Store) CompleteStockDebit(ctx context.Context, account, mealID string, debit StockDebit) (StockDebitState, error) {
+	return s.completeStockDebit(ctx, account, mealID, debit, false)
+}
+
+func (s *Store) CompleteStockMealDebit(ctx context.Context, account, mealID string, debit StockDebit) (StockDebitState, error) {
+	return s.completeStockDebit(ctx, account, mealID, debit, true)
+}
+
+func (s *Store) completeStockDebit(ctx context.Context, account, mealID string, debit StockDebit, checkLotProduct bool) (StockDebitState, error) {
 	if err := debit.validate(""); err != nil {
 		return StockDebitState{}, err
 	}
@@ -80,7 +88,7 @@ func (s *Store) CompleteStockDebit(ctx context.Context, account, mealID string, 
 		case record.reason == "":
 			return ErrStockDebitNotPending
 		case record.debit.LotID == "":
-			if err := recordStockDebit(ctx, tx, account, mealID, debit); err != nil {
+			if err := recordStockDebit(ctx, tx, account, mealID, debit, checkLotProduct); err != nil {
 				return err
 			}
 			record.debit = debit
