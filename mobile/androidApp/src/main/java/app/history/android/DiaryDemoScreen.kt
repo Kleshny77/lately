@@ -129,6 +129,7 @@ private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, presenter
                         }
                     }
                 }
+                DiaryClarificationControls(entry.id, detail, presenter)
             }
             HorizontalDivider()
         }
@@ -136,8 +137,98 @@ private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, presenter
             DiaryPagination(
                 detail.entries.copy(items = visibleEntries), R.string.diary_more_entries, R.string.diary_no_entries,
                 "diary_more_entries", "diary_entries_loading", "diary_no_entries", presenter::loadDiaryEntries,
-                enabled = !detail.operationInProgress,
+                enabled = detail.canPageEntries,
             )
+        }
+    }
+}
+
+@Composable
+private fun DiaryClarificationControls(entryId: String, detail: DiaryDetailState, presenter: HistoryViewModel) {
+    val editor = detail.clarificationEditor
+    if (editor != null && editor.entryId == entryId) {
+        DiaryClarificationEdit(editor, presenter, idle = !detail.operationInProgress)
+    } else {
+        val readback = detail.clarificationReadback
+        if (readback != null && readback.entryId == entryId) {
+            Text(stringResource(R.string.diary_clarification_saved), Modifier.testTag("diary_clarification_saved"))
+            when (readback.phase) {
+                DiaryClarificationReadPhase.READING ->
+                    LinearProgressIndicator(Modifier.fillMaxWidth().testTag("diary_clarification_reading"))
+                DiaryClarificationReadPhase.FAILED -> {
+                    Text(
+                        stringResource(R.string.diary_clarification_refresh_failed),
+                        Modifier.testTag("diary_clarification_refresh_failed"),
+                    )
+                    TextButton(
+                        onClick = { presenter.rereadDiaryClarification(entryId) },
+                        enabled = !detail.operationInProgress,
+                        modifier = Modifier.testTag("diary_clarification_reload"),
+                    ) {
+                        Text(stringResource(R.string.diary_clarification_reload))
+                    }
+                }
+                DiaryClarificationReadPhase.LOADED -> Unit
+            }
+        }
+        TextButton(
+            onClick = { presenter.addDiaryClarification(entryId) },
+            enabled = detail.canStartEditor,
+            modifier = Modifier.testTag("diary_clarification_add_$entryId"),
+        ) {
+            Text(stringResource(R.string.diary_clarification_add))
+        }
+    }
+}
+
+@Composable
+private fun DiaryClarificationEdit(editor: DiaryClarificationEditor, presenter: HistoryViewModel, idle: Boolean) {
+    val focus = LocalFocusManager.current
+    val save = {
+        focus.clearFocus()
+        presenter.saveDiaryClarification(editor.entryId)
+    }
+    OutlinedTextField(
+        value = editor.draft,
+        onValueChange = { presenter.changeDiaryClarification(editor.entryId, it) },
+        modifier = Modifier.fillMaxWidth().testTag("diary_clarification_field"),
+        label = { Text(stringResource(R.string.diary_clarification_label)) },
+        enabled = idle && editor.command == null,
+        minLines = 2,
+        maxLines = 4,
+    )
+    when {
+        editor.saving -> LinearProgressIndicator(Modifier.fillMaxWidth().testTag("diary_clarification_saving"))
+        editor.command != null -> {
+            Text(
+                stringResource(R.string.diary_clarification_unconfirmed),
+                Modifier.testTag("diary_clarification_unconfirmed"),
+            )
+            TextButton(
+                onClick = save,
+                enabled = idle && editor.canSubmit,
+                modifier = Modifier.testTag("diary_clarification_retry"),
+            ) {
+                Text(stringResource(R.string.diary_clarification_retry))
+            }
+        }
+        else -> {
+            editor.error?.let { Text(stringResource(it)) }
+            Row {
+                TextButton(
+                    onClick = save,
+                    enabled = idle && editor.canSubmit,
+                    modifier = Modifier.testTag("diary_clarification_save"),
+                ) {
+                    Text(stringResource(R.string.diary_clarification_save))
+                }
+                TextButton(
+                    onClick = { presenter.cancelDiaryClarification(editor.entryId) },
+                    enabled = idle,
+                ) {
+                    Text(stringResource(R.string.diary_entry_cancel))
+                }
+            }
         }
     }
 }
