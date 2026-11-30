@@ -3,6 +3,9 @@ package app.history.android
 import android.icu.lang.UCharacter
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.history.core.DiaryClarificationCommand
+import app.history.core.DiaryClarificationPreparationResult
+import app.history.core.DiaryClarificationResult
 import app.history.core.DiaryDayEntry
 import app.history.core.DiaryDayListItem
 import app.history.core.DiaryDayResult
@@ -40,10 +43,21 @@ internal data class DiaryDetailState(
     val titleEditor: DiaryTitleEditor = DiaryTitleEditor(),
     val entryEditor: DiaryEntryEditor = DiaryEntryEditor(),
     val acceptedEntries: List<DiaryDayEntry> = emptyList(),
+    val clarificationEditor: DiaryClarificationEditor? = null,
+    val clarificationReadback: DiaryClarificationReadback? = null,
 ) {
-    val operationInProgress: Boolean get() = entries.loading || titleEditor.operation != null || entryEditor.saving
+    val operationInProgress: Boolean
+        get() = entries.loading || titleEditor.operation != null || entryEditor.saving ||
+            clarificationEditor?.saving == true || clarificationReadback?.phase == DiaryClarificationReadPhase.READING
+
+    private val clarificationPending: Boolean
+        get() = clarificationEditor != null || clarificationReadback?.phase == DiaryClarificationReadPhase.FAILED
+
+    val canPageEntries: Boolean get() = entries.canLoad && !operationInProgress && !clarificationPending
+
     val canStartEditor: Boolean
-        get() = entries.loaded && !operationInProgress && titleEditor.draft == null && entryEditor.draft == null
+        get() = entries.loaded && !operationInProgress && !clarificationPending &&
+            titleEditor.draft == null && entryEditor.draft == null
 
     val visibleEntries: List<DiaryDayEntry>
         get() {
@@ -88,6 +102,23 @@ internal enum class DiaryEntryFeedback(val label: Int) {
     REJECTED(R.string.diary_entry_rejected),
     PREPARATION_FAILED(R.string.diary_entry_preparation_failed),
 }
+
+internal data class DiaryClarificationEditor(
+    val entryId: String,
+    val draft: String = "",
+    val command: DiaryClarificationCommand? = null,
+    val saving: Boolean = false,
+    val error: Int? = null,
+) {
+    val canSubmit: Boolean get() = !saving && draft.any { !UCharacter.isUWhiteSpace(it.code) }
+}
+
+internal data class DiaryClarificationReadback(
+    val entryId: String,
+    val phase: DiaryClarificationReadPhase = DiaryClarificationReadPhase.READING,
+)
+
+internal enum class DiaryClarificationReadPhase { READING, LOADED, FAILED }
 
 internal data class DiaryPage<T>(
     val items: List<T> = emptyList(),
@@ -172,7 +203,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
     fun loadDiaryEntries() {
         val diary = mutableState.value.diary ?: return
         val detail = diary.detail ?: return
-        if (!detail.entries.canLoad || detail.operationInProgress) return
+        if (!detail.canPageEntries) return
         val generation = ++diaryGeneration
         setDiary(diary.copy(detail = detail.copy(entries = detail.entries.copy(loading = true, error = null))))
         viewModelScope.launch { readDiaryEntries(generation, detail.date) }
@@ -364,6 +395,146 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         }
     }
 
+    fun addDiaryClarification(entryId: String) {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        if (!detail.canStartEditor || detail.visibleEntries.none { it.id == entryId }) return
+        setDiary(diary.copy(detail = detail.copy(
+            clarificationEditor = DiaryClarificationEditor(entryId),
+            clarificationReadback = null,
+        )))
+    }
+
+    fun changeDiaryClarification(entryId: String, draft: String) {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        val editor = detail.clarificationEditor ?: return
+        if (detail.operationInProgress || editor.entryId != entryId || editor.command != null) return
+        setDiaryClarificationEditor(diary, editor.copy(draft = draft, error = null))
+    }
+
+    fun cancelDiaryClarification(entryId: String) {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        val editor = detail.clarificationEditor ?: return
+        if (detail.operationInProgress || editor.entryId != entryId || editor.command != null) return
+        setDiaryClarificationEditor(diary, null)
+    }
+
+    fun saveDiaryClarification(entryId: String) {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        val editor = detail.clarificationEditor ?: return
+        if (detail.operationInProgress || editor.entryId != entryId || !editor.canSubmit) return
+        val generation = ++diaryGeneration
+        setDiaryClarificationEditor(diary, editor.copy(saving = true, error = null))
+        viewModelScope.launch { sendDiaryClarification(generation, detail.date, editor) }
+    }
+
+    private suspend fun sendDiaryClarification(generation: Long, date: String, editor: DiaryClarificationEditor) {
+        val entryId = editor.entryId
+        suspend fun currentEditor(): DiaryState? =
+            currentDiaryDetail(generation, date)?.takeIf { it.detail?.clarificationEditor?.entryId == entryId }
+
+        if (currentEditor() == null) return
+        val command = editor.command ?: run {
+            val prepared = client.prepareDiaryClarification(date, entryId, UUID.randomUUID().toString(), editor.draft)
+            val current = currentEditor() ?: return
+            when (prepared) {
+                is DiaryClarificationPreparationResult.Ready -> prepared.command
+                DiaryClarificationPreparationResult.AuthRequired -> {
+                    diaryAuthRequired()
+                    return
+                }
+                DiaryClarificationPreparationResult.InvalidRequest, DiaryClarificationPreparationResult.Error -> {
+                    setDiaryClarificationEditor(
+                        current, editor.copy(error = R.string.diary_clarification_preparation_failed),
+                    )
+                    return
+                }
+            }
+        }
+
+        val result = client.sendDiaryClarification(command)
+        val current = currentEditor() ?: return
+        when (result) {
+            DiaryClarificationResult.Accepted -> {
+                val detail = current.detail ?: return
+                setDiary(current.copy(detail = detail.copy(
+                    clarificationEditor = null,
+                    clarificationReadback = DiaryClarificationReadback(entryId),
+                )))
+                readDiaryClarification(generation, date, entryId)
+            }
+            DiaryClarificationResult.AuthRequired, DiaryClarificationResult.StaleCommand -> diaryAuthRequired()
+            DiaryClarificationResult.Unavailable -> setDiaryClarificationEditor(
+                current, editor.copy(command = null, error = R.string.diary_clarification_unavailable),
+            )
+            DiaryClarificationResult.InvalidRequest, DiaryClarificationResult.IdReused -> setDiaryClarificationEditor(
+                current, editor.copy(command = null, error = R.string.diary_clarification_rejected),
+            )
+            DiaryClarificationResult.Unconfirmed ->
+                setDiaryClarificationEditor(current, editor.copy(command = command))
+        }
+    }
+
+    fun rereadDiaryClarification(entryId: String) {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        val readback = detail.clarificationReadback ?: return
+        if (detail.operationInProgress ||
+            readback.entryId != entryId || readback.phase != DiaryClarificationReadPhase.FAILED
+        ) return
+        val generation = ++diaryGeneration
+        val reading = readback.copy(phase = DiaryClarificationReadPhase.READING)
+        setDiary(diary.copy(detail = detail.copy(clarificationReadback = reading)))
+        viewModelScope.launch { readDiaryClarification(generation, detail.date, entryId) }
+    }
+
+    private suspend fun readDiaryClarification(generation: Long, date: String, entryId: String) {
+        val initial = currentDiaryDetail(generation, date)?.detail ?: return
+        if (initial.clarificationReadback?.entryId != entryId) return
+        // Start just before the target, keeping both the loaded pages and their cursor.
+        var after = initial.visibleEntries.asSequence().map { it.id }.filter { it < entryId }.maxOrNull()
+        while (true) {
+            val result = client.diaryDay(date = date, after = after, limit = diaryPageSize)
+            val current = currentDiaryDetail(generation, date) ?: return
+            val detail = current.detail ?: return
+            val readback = detail.clarificationReadback ?: return
+            if (readback.entryId != entryId || readback.phase != DiaryClarificationReadPhase.READING) return
+            when (result) {
+                DiaryDayResult.AuthRequired -> {
+                    diaryAuthRequired()
+                    return
+                }
+                is DiaryDayResult.Loaded -> {
+                    val target = result.page.entries.firstOrNull { it.id == entryId }
+                    if (target != null) {
+                        val entries = detail.entries.copy(
+                            items = detail.entries.items.map { if (it.id == entryId) target else it },
+                        )
+                        val updated = detail.copy(
+                            entries = entries,
+                            acceptedEntries = detail.acceptedEntries.map { if (it.id == entryId) target else it },
+                            clarificationReadback = readback.copy(phase = DiaryClarificationReadPhase.LOADED),
+                        )
+                        replaceDiaryTitle(current, updated, result.page.title)
+                        return
+                    }
+                    val next = result.page.nextAfter
+                    if (next != null && next < entryId) {
+                        after = next
+                        continue
+                    }
+                }
+                else -> Unit
+            }
+            val failed = readback.copy(phase = DiaryClarificationReadPhase.FAILED)
+            setDiary(current.copy(detail = detail.copy(clarificationReadback = failed)))
+            return
+        }
+    }
+
     fun backFromDiary() {
         val diary = mutableState.value.diary ?: return
         ++diaryGeneration
@@ -391,6 +562,11 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
     private fun setDiaryEntryEditor(diary: DiaryState, editor: DiaryEntryEditor) {
         val detail = diary.detail ?: return
         setDiary(diary.copy(detail = detail.copy(entryEditor = editor)))
+    }
+
+    private fun setDiaryClarificationEditor(diary: DiaryState, editor: DiaryClarificationEditor?) {
+        val detail = diary.detail ?: return
+        setDiary(diary.copy(detail = detail.copy(clarificationEditor = editor)))
     }
 
     private fun replaceDiaryTitle(diary: DiaryState, detail: DiaryDetailState, title: String?) {
