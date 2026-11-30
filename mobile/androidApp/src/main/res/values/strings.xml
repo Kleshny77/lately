@@ -24,4 +24,14 @@
     <string name="grams_value">%1$s г</string>
     <string name="portion_unknown">Масса не указана</string>
     <string name="protein_unknown">Нет данных</string>
+    <string name="diary_title">Дневник</string>
+    <string name="diary_more_days">Более ранние дни</string>
+    <string name="diary_more_entries">Ещё записи</string>
+    <string name="diary_confirmed_events">Подтверждённые события</string>
+    <string name="diary_empty">Дневник пуст</string>
+    <string name="diary_no_entries">За этот день нет записей.</string>
+    <string name="diary_offline">Дневник недоступен без связи с сервером.</string>
+    <string name="diary_days_error">Не удалось загрузить дни.</string>
+    <string name="diary_entries_error">Не удалось загрузить записи.</string>
+    <string name="diary_retry">Повторить</string>
 </resources>
