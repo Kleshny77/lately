@@ -135,36 +135,36 @@ class LiveDemoDiaryTest {
 
     private fun hasTag(tag: String): Boolean =
         compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+}
 
-    private fun awaitRelay(origin: String, field: String) {
-        val deadline = SystemClock.elapsedRealtime() + 8_000
-        do {
-            if (relayStatus(origin).getBoolean(field)) return
-            SystemClock.sleep(100)
-        } while (SystemClock.elapsedRealtime() < deadline)
-        throw AssertionError("The diary relay did not report $field")
-    }
+internal fun awaitRelay(origin: String, field: String) {
+    val deadline = SystemClock.elapsedRealtime() + 8_000
+    do {
+        if (relayStatus(origin).getBoolean(field)) return
+        SystemClock.sleep(100)
+    } while (SystemClock.elapsedRealtime() < deadline)
+    throw AssertionError("The diary relay did not report $field")
+}
 
-    private fun relayStatus(origin: String): JSONObject = withRelay(origin, "status", "GET") { connection ->
-        check(connection.responseCode == 200) { "Could not read diary relay status" }
-        JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-    }
+internal fun relayStatus(origin: String): JSONObject = withRelay(origin, "status", "GET") { connection ->
+    check(connection.responseCode == 200) { "Could not read diary relay status" }
+    JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+}
 
-    private fun <T> withRelay(
-        origin: String,
-        action: String,
-        method: String,
-        read: (HttpURLConnection) -> T,
-    ): T {
-        val connection = URL("$origin/__diary_smoke/$action").openConnection(Proxy.NO_PROXY) as HttpURLConnection
-        connection.requestMethod = method
-        connection.instanceFollowRedirects = false
-        connection.connectTimeout = 2_000
-        connection.readTimeout = 2_000
-        try {
-            return read(connection)
-        } finally {
-            connection.disconnect()
-        }
+internal fun <T> withRelay(
+    origin: String,
+    action: String,
+    method: String,
+    read: (HttpURLConnection) -> T,
+): T {
+    val connection = URL("$origin/__diary_smoke/$action").openConnection(Proxy.NO_PROXY) as HttpURLConnection
+    connection.requestMethod = method
+    connection.instanceFollowRedirects = false
+    connection.connectTimeout = 2_000
+    connection.readTimeout = 2_000
+    try {
+        return read(connection)
+    } finally {
+        connection.disconnect()
     }
 }

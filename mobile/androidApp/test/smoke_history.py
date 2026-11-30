@@ -11,7 +11,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
 from demo import DemoError, MEAL_ID, SNAPSHOT_PATH, demo_request, sign_in, verify_session_revoked
-from diary_fixture import diary_relay, seed_diary
+from diary_fixture import TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary
 
 
 RUNNER = "personal.lately.android.demo.test/androidx.test.runner.AndroidJUnitRunner"
@@ -19,6 +19,7 @@ DEVICE_TESTS = {"app.history.android." + name for name in (
     "LiveDemoHistoryTest", "DevelopmentNetworkTest", "KeystoreSessionVaultTest",
 )}
 DIARY_TEST = "app.history.android.LiveDemoDiaryTest"
+DIARY_TITLE_TEST = "app.history.android.LiveDemoDiaryTitleTest"
 MEALS = {"Демо: йогурт", "Демо: яблоко", "Демо: творог"}
 
 
@@ -70,15 +71,35 @@ def smoke_diary(serial, port, credential):
 
     seed_diary(request, credential)
     with diary_relay(port) as (relay_port, relay):
-        result = adb(serial, "shell", "am", "instrument", "-w", "-r",
-                     "-e", "class", DIARY_TEST,
-                     "-e", "diary_origin", f"http://10.0.2.2:{relay_port}",
-                     "-e", "diary_credential", credential, RUNNER, timeout=180)
-        verify_instrumentation(serial, result, credential, {DIARY_TEST},
-                               "Compose-тест дневника не прошёл.")
-        if not (relay.waiting.is_set() and relay.released_by_test.is_set() and relay.completed.is_set()):
-            raise RuntimeError("Тест не отпустил задержанный ответ после выхода.")
+        run_diary_test(serial, relay_port, relay, credential, DIARY_TEST, "diary")
     print("Android diary verified: day titles, details, pagination and sign-out before a delayed reply.")
+
+    with diary_relay(port, title_test=True) as (relay_port, relay):
+        run_diary_test(serial, relay_port, relay, credential, DIARY_TITLE_TEST, "diary_title")
+        expected_writes = [(f"{TITLE_DAY}/title", title, 200, title) for title in TITLE_WRITES]
+        if relay.title_writes != expected_writes or not relay.title_reply_truncated.is_set():
+            raise RuntimeError("Ожидались три подтверждённых PUT, один с неполным ответом.")
+        if not set(TITLE_WRITES[:2]) <= set(relay.titles_read):
+            raise RuntimeError("Тест не перечитал подтверждённый и неопределённый заголовки.")
+
+    token = sign_in(request, credential, expected_account="local-development")
+    try:
+        saved = request("GET", TITLE_DAY, 200, token=token)
+        if saved.get("title") != TITLE_WRITES[-1]:
+            raise RuntimeError("Go не вернул сохранённый заголовок после выхода.")
+    finally:
+        verify_session_revoked(request, token)
+    print("Android diary rename verified: three stored titles, incomplete reply, reread and sign-out.")
+
+
+def run_diary_test(serial, relay_port, relay, credential, test_class, argument_prefix):
+    result = adb(serial, "shell", "am", "instrument", "-w", "-r",
+                 "-e", "class", test_class,
+                 "-e", f"{argument_prefix}_origin", f"http://10.0.2.2:{relay_port}",
+                 "-e", f"{argument_prefix}_credential", credential, RUNNER, timeout=180)
+    verify_instrumentation(serial, result, credential, {test_class}, "Compose-тест дневника не прошёл.")
+    if not (relay.waiting.is_set() and relay.released_by_test.is_set() and relay.completed.is_set()):
+        raise RuntimeError("Тест не отпустил задержанный ответ после выхода.")
 
 
 def verify_instrumentation(serial, result, credential, expected_classes, error_message):

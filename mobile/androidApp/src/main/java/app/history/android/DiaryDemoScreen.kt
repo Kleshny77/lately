@@ -2,6 +2,7 @@ package app.history.android
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -10,11 +11,14 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -26,7 +30,7 @@ internal fun DiaryDemoScreen(modifier: Modifier, diary: DiaryState, presenter: H
     if (detail == null) {
         DiaryDays(modifier, diary.days, presenter::openDiaryDay, presenter::loadDiaryDays)
     } else {
-        DiaryEntries(modifier, detail, presenter::loadDiaryEntries)
+        DiaryEntries(modifier, detail, presenter)
     }
 }
 
@@ -64,16 +68,32 @@ private fun DiaryDays(
 }
 
 @Composable
-private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, onLoad: () -> Unit) {
+private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, presenter: HistoryViewModel) {
     LazyColumn(modifier.testTag("diary_detail")) {
-        detail.title?.let { title ->
-            item {
-                Text(
-                    title,
-                    Modifier.padding(16.dp).testTag("diary_detail_title"),
-                    style = MaterialTheme.typography.titleMedium,
-                )
+        item {
+            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    detail.title?.let { title ->
+                        Text(
+                            title,
+                            Modifier.testTag("diary_detail_title"),
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
+                }
+                if (detail.titleEditor.draft == null) {
+                    TextButton(
+                        onClick = presenter::editDiaryTitle,
+                        enabled = detail.entries.loaded && !detail.entries.loading && detail.titleEditor.operation == null,
+                        modifier = Modifier.testTag("diary_title_edit"),
+                    ) {
+                        Text(stringResource(R.string.diary_title_edit))
+                    }
+                }
             }
+        }
+        if (detail.titleEditor.draft != null || detail.titleEditor.feedback != null) {
+            item { DiaryTitleEdit(detail, presenter) }
         }
         items(detail.entries.items, key = { it.id }) { entry ->
             Column(Modifier.padding(16.dp)) {
@@ -96,8 +116,70 @@ private fun DiaryEntries(modifier: Modifier, detail: DiaryDetailState, onLoad: (
         item {
             DiaryPagination(
                 detail.entries, R.string.diary_more_entries, R.string.diary_no_entries,
-                "diary_more_entries", "diary_entries_loading", "diary_no_entries", onLoad,
+                "diary_more_entries", "diary_entries_loading", "diary_no_entries", presenter::loadDiaryEntries,
+                enabled = detail.titleEditor.operation == null,
             )
+        }
+    }
+}
+
+@Composable
+private fun DiaryTitleEdit(detail: DiaryDetailState, presenter: HistoryViewModel) {
+    val editor = detail.titleEditor
+    val focus = LocalFocusManager.current
+    val idle = !detail.entries.loading && editor.operation == null
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        editor.draft?.let { draft ->
+            OutlinedTextField(
+                value = draft,
+                onValueChange = presenter::changeDiaryTitle,
+                modifier = Modifier.fillMaxWidth().testTag("diary_title_field"),
+                label = { Text(stringResource(R.string.diary_title_label)) },
+                enabled = idle,
+                maxLines = 3,
+            )
+            TextButton(
+                onClick = {
+                    focus.clearFocus()
+                    presenter.saveDiaryTitle()
+                },
+                enabled = idle && editor.canSave,
+                modifier = Modifier.testTag("diary_title_save"),
+            ) {
+                Text(stringResource(R.string.diary_title_save))
+            }
+        }
+        when (editor.operation) {
+            DiaryTitleOperation.SAVE ->
+                LinearProgressIndicator(Modifier.fillMaxWidth().testTag("diary_title_saving"))
+            DiaryTitleOperation.REREAD -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            null -> Unit
+        }
+        val feedback = editor.feedback
+        if (editor.operation != DiaryTitleOperation.SAVE && feedback != null) {
+            val tag = when (feedback) {
+                DiaryTitleFeedback.SAVED -> Modifier.testTag("diary_title_saved")
+                DiaryTitleFeedback.UNCONFIRMED -> Modifier.testTag("diary_title_unconfirmed")
+                else -> Modifier
+            }
+            Text(stringResource(feedback.label), tag)
+            if (feedback == DiaryTitleFeedback.UNCONFIRMED) {
+                TextButton(
+                    onClick = {
+                        focus.clearFocus()
+                        presenter.rereadDiaryTitle()
+                    },
+                    enabled = idle,
+                    modifier = Modifier.testTag("diary_title_reload"),
+                ) {
+                    Text(stringResource(R.string.diary_title_reread))
+                }
+            }
+        }
+        when (editor.readback) {
+            true -> Text(stringResource(R.string.diary_title_observed), Modifier.testTag("diary_title_observed"))
+            false -> Text(stringResource(R.string.diary_title_reread_error))
+            null -> Unit
         }
     }
 }
@@ -111,15 +193,17 @@ private fun DiaryPagination(
     loadingTag: String,
     emptyTag: String,
     onLoad: () -> Unit,
+    enabled: Boolean = true,
 ) {
     when {
         page.loading -> LinearProgressIndicator(Modifier.fillMaxWidth().testTag(loadingTag))
         page.error != null -> Column(Modifier.padding(16.dp)) {
             Text(stringResource(page.error))
-            TextButton(onClick = onLoad) { Text(stringResource(R.string.diary_retry)) }
+            TextButton(onClick = onLoad, enabled = enabled) { Text(stringResource(R.string.diary_retry)) }
         }
         page.next != null -> TextButton(
             onClick = onLoad,
+            enabled = enabled,
             modifier = Modifier.fillMaxWidth().testTag(moreTag),
         ) {
             Text(stringResource(more))

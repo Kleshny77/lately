@@ -1,14 +1,18 @@
 package app.history.android
 
+import android.icu.lang.UCharacter
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.history.core.DiaryDayEntry
 import app.history.core.DiaryDayListItem
 import app.history.core.DiaryDayResult
 import app.history.core.DiaryDaysResult
+import app.history.core.DiaryDayTitlePreparationResult
+import app.history.core.DiaryDayTitleWriteResult
 import app.history.core.HistoryClient
 import app.history.core.HistoryState
 import app.history.core.HistoryStatus
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,7 +33,27 @@ internal data class DiaryDetailState(
     val date: String,
     val title: String?,
     val entries: DiaryPage<DiaryDayEntry> = DiaryPage(),
+    val titleEditor: DiaryTitleEditor = DiaryTitleEditor(),
 )
+
+internal data class DiaryTitleEditor(
+    val draft: String? = null,
+    val operation: DiaryTitleOperation? = null,
+    val feedback: DiaryTitleFeedback? = null,
+    val readback: Boolean? = null,
+) {
+    val canSave: Boolean get() = operation == null && draft?.any { !UCharacter.isUWhiteSpace(it.code) } == true
+}
+
+internal enum class DiaryTitleOperation { SAVE, REREAD }
+
+internal enum class DiaryTitleFeedback(val label: Int) {
+    SAVED(R.string.diary_title_saved),
+    UNCONFIRMED(R.string.diary_title_unconfirmed),
+    INVALID(R.string.diary_title_invalid),
+    UNAVAILABLE(R.string.diary_title_unavailable),
+    PREPARATION_FAILED(R.string.diary_title_preparation_failed),
+}
 
 internal data class DiaryPage<T>(
     val items: List<T> = emptyList(),
@@ -114,7 +138,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
     fun loadDiaryEntries() {
         val diary = mutableState.value.diary ?: return
         val detail = diary.detail ?: return
-        if (!detail.entries.canLoad) return
+        if (!detail.entries.canLoad || detail.titleEditor.operation != null) return
         val generation = ++diaryGeneration
         setDiary(diary.copy(detail = detail.copy(entries = detail.entries.copy(loading = true, error = null))))
         viewModelScope.launch {
@@ -139,8 +163,99 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
                 DiaryDayResult.Offline -> currentDetail.copy(entries = entries.copy(error = R.string.diary_offline))
                 else -> currentDetail.copy(entries = entries.copy(error = R.string.diary_entries_error))
             }
-            setDiary(current.copy(detail = updated))
+            if (result is DiaryDayResult.Loaded) {
+                replaceDiaryTitle(current, updated, updated.title)
+            } else {
+                setDiary(current.copy(detail = updated))
+            }
         }
+    }
+
+    fun editDiaryTitle() {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        if (!detail.entries.loaded || detail.entries.loading ||
+            detail.titleEditor.draft != null || detail.titleEditor.operation != null
+        ) return
+        setDiary(diary.copy(detail = detail.copy(titleEditor = DiaryTitleEditor(draft = detail.title.orEmpty()))))
+    }
+
+    fun changeDiaryTitle(draft: String) {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        val editor = detail.titleEditor
+        if (editor.draft == null || editor.operation != null) return
+        setDiary(diary.copy(detail = detail.copy(titleEditor = editor.copy(draft = draft))))
+    }
+
+    fun saveDiaryTitle() {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        val editor = detail.titleEditor
+        val draft = editor.draft ?: return
+        if (detail.entries.loading || !editor.canSave) return
+        val date = detail.date
+        val generation = ++diaryGeneration
+        setDiary(diary.copy(detail = detail.copy(
+            titleEditor = editor.copy(operation = DiaryTitleOperation.SAVE, readback = null),
+        )))
+        viewModelScope.launch {
+            if (currentDiaryDetail(generation, date) == null) return@launch
+            val prepared = client.prepareDiaryDayTitle(date, draft)
+            val current = currentDiaryDetail(generation, date) ?: return@launch
+            when (prepared) {
+                is DiaryDayTitlePreparationResult.Ready -> {
+                    val result = client.sendDiaryDayTitle(prepared.command)
+                    val active = currentDiaryDetail(generation, date) ?: return@launch
+                    when (result) {
+                        is DiaryDayTitleWriteResult.Accepted -> readDiaryTitle(generation, date, result.title)
+                        DiaryDayTitleWriteResult.AuthRequired, DiaryDayTitleWriteResult.StaleCommand -> diaryAuthRequired()
+                        DiaryDayTitleWriteResult.InvalidRequest -> finishDiaryTitle(active, DiaryTitleFeedback.INVALID)
+                        DiaryDayTitleWriteResult.Unavailable -> finishDiaryTitle(active, DiaryTitleFeedback.UNAVAILABLE)
+                        DiaryDayTitleWriteResult.Unconfirmed -> finishDiaryTitle(active, DiaryTitleFeedback.UNCONFIRMED)
+                    }
+                }
+                DiaryDayTitlePreparationResult.AuthRequired -> diaryAuthRequired()
+                DiaryDayTitlePreparationResult.InvalidRequest -> finishDiaryTitle(current, DiaryTitleFeedback.INVALID)
+                DiaryDayTitlePreparationResult.Error -> finishDiaryTitle(current, DiaryTitleFeedback.PREPARATION_FAILED)
+            }
+        }
+    }
+
+    fun rereadDiaryTitle() {
+        val diary = mutableState.value.diary ?: return
+        val detail = diary.detail ?: return
+        val editor = detail.titleEditor
+        if (detail.entries.loading || editor.operation != null || editor.feedback != DiaryTitleFeedback.UNCONFIRMED) {
+            return
+        }
+        val generation = ++diaryGeneration
+        setDiary(diary.copy(detail = detail.copy(
+            titleEditor = editor.copy(operation = DiaryTitleOperation.REREAD, readback = null),
+        )))
+        viewModelScope.launch { readDiaryTitle(generation, detail.date) }
+    }
+
+    private suspend fun readDiaryTitle(generation: Long, date: String, acceptedTitle: String? = null) {
+        if (currentDiaryDetail(generation, date) == null) return
+        val result = client.diaryDay(date, limit = diaryPageSize)
+        val diary = currentDiaryDetail(generation, date) ?: return
+        val detail = diary.detail ?: return
+        if (result == DiaryDayResult.AuthRequired) {
+            diaryAuthRequired()
+            return
+        }
+        val editor = if (acceptedTitle != null) {
+            DiaryTitleEditor(
+                feedback = DiaryTitleFeedback.SAVED,
+                readback = if (result is DiaryDayResult.Loaded) null else false,
+            )
+        } else {
+            detail.titleEditor.copy(operation = null, readback = result is DiaryDayResult.Loaded)
+        }
+        val title = if (result is DiaryDayResult.Loaded) result.page.title else acceptedTitle ?: detail.title
+        // This GET observes the title only. The entry pager keeps its original position.
+        replaceDiaryTitle(diary, detail.copy(titleEditor = editor), title)
     }
 
     fun backFromDiary() {
@@ -155,6 +270,24 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
 
     private fun currentDiary(generation: Long): DiaryState? =
         mutableState.value.diary.takeIf { generation == diaryGeneration }
+
+    private suspend fun currentDiaryDetail(generation: Long, date: String): DiaryState? {
+        currentCoroutineContext().ensureActive()
+        return currentDiary(generation)?.takeIf { it.detail?.date == date }
+    }
+
+    private fun finishDiaryTitle(diary: DiaryState, feedback: DiaryTitleFeedback) {
+        val detail = diary.detail ?: return
+        val editor = detail.titleEditor.copy(operation = null, feedback = feedback)
+        setDiary(diary.copy(detail = detail.copy(titleEditor = editor)))
+    }
+
+    private fun replaceDiaryTitle(diary: DiaryState, detail: DiaryDetailState, title: String?) {
+        val items = diary.days.items.map { day ->
+            if (day.date == detail.date && day.title != title) day.copy(title = title) else day
+        }
+        setDiary(diary.copy(days = diary.days.copy(items = items), detail = detail.copy(title = title)))
+    }
 
     private fun diaryAuthRequired() {
         ++diaryGeneration

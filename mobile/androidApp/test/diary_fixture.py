@@ -1,4 +1,4 @@
-"""Seed an isolated demo API and hold an older-page response during sign-out."""
+"""Seed an isolated demo API and exercise delayed and incomplete diary responses."""
 
 from contextlib import contextmanager
 from http.client import HTTPConnection
@@ -11,6 +11,8 @@ from demo import sign_in, verify_session_revoked
 
 
 DIARY_DAYS = "/v1/diary/days"
+TITLE_DAY = f"{DIARY_DAYS}/2024-03-04"
+TITLE_WRITES = ("Museum day", "River evening", "Private draft")
 FIXTURE_RECORDS = (
     ("2024-03-04", "Вымышленная запись о музее", ["Поездка в музей", "Поездка в музей"]),
     ("2024-03-04", "Вторая запись о прогулке", ["Прогулка у реки"]),
@@ -30,7 +32,7 @@ def seed_diary(request, credential):
             entry_id = f"30000000-0000-4000-8000-{number:012d}"
             request("PUT", f"{DIARY_DAYS}/{day}/entries/{entry_id}", 201,
                     {"transcript": transcript, "events": events}, token)
-        title = request("PUT", f"{DIARY_DAYS}/2024-03-04/title", 200, {"title": "День в музее"}, token)
+        title = request("PUT", f"{TITLE_DAY}/title", 200, {"title": "День в музее"}, token)
         if title != {"title": "День в музее"}:
             raise RuntimeError("Демостенд не сохранил заголовок.")
     finally:
@@ -38,14 +40,18 @@ def seed_diary(request, credential):
 
 
 class DiaryRelay:
-    def __init__(self, backend_port):
+    def __init__(self, backend_port, *, title_test):
         self.backend_port = backend_port
+        self.title_test = title_test
         self.waiting = Event()
         self.release = Event()
         self.completed = Event()
         self.released_by_test = Event()
         self.lock = Lock()
         self.older_pages = 0
+        self.title_writes = []
+        self.titles_read = []
+        self.title_reply_truncated = Event()
 
     def handle(self, handler):
         url = urlsplit(handler.path)
@@ -77,7 +83,19 @@ class DiaryRelay:
             connection.close()
 
         hold = False
-        if code == 200 and handler.command == "GET" and url.path == DIARY_DAYS and "before" in parse_qs(url.query):
+        truncate = False
+        if self.title_test:
+            if handler.command == "PUT" and url.path.startswith(DIARY_DAYS + "/") and url.path.endswith("/title"):
+                requested = json.loads(payload or b"{}").get("title")
+                accepted = json.loads(body).get("title") if code == 200 else None
+                with self.lock:
+                    self.title_writes.append((url.path, requested, code, accepted))
+                truncate = accepted == TITLE_WRITES[1]
+                hold = accepted == TITLE_WRITES[2]
+            if code == 200 and handler.command == "GET" and url.path == TITLE_DAY:
+                with self.lock:
+                    self.titles_read.append(json.loads(body).get("title"))
+        elif code == 200 and handler.command == "GET" and url.path == DIARY_DAYS and "before" in parse_qs(url.query):
             with self.lock:
                 self.older_pages += 1
                 hold = self.older_pages == 2
@@ -85,7 +103,9 @@ class DiaryRelay:
             self.waiting.set()
             self.release.wait(timeout=20)
         try:
-            handler.respond(code, body, content_type)
+            handler.respond(code, body, content_type, truncate=truncate)
+            if truncate:
+                self.title_reply_truncated.set()
         except (BrokenPipeError, ConnectionResetError):
             # Logout is allowed to cancel the client socket before it receives the reply.
             pass
@@ -95,23 +115,26 @@ class DiaryRelay:
 
 
 @contextmanager
-def diary_relay(backend_port):
-    relay = DiaryRelay(backend_port)
+def diary_relay(backend_port, *, title_test=False):
+    relay = DiaryRelay(backend_port, title_test=title_test)
 
     class Handler(BaseHTTPRequestHandler):
-        def respond(self, code, data=b"", content_type=None):
+        def respond(self, code, data=b"", content_type=None, *, truncate=False):
             self.send_response(code)
             self.send_header("Content-Length", str(len(data)))
             if content_type:
                 self.send_header("Content-Type", content_type)
             self.end_headers()
             if data:
-                self.wfile.write(data)
+                # Leave the advertised length intact. The transport has already received HTTP 200.
+                self.wfile.write(data[:1] if truncate else data)
+            if truncate:
+                self.close_connection = True
 
         def handle_request(self):
             relay.handle(self)
 
-        do_GET = do_POST = do_DELETE = handle_request
+        do_GET = do_POST = do_PUT = do_DELETE = handle_request
 
         def log_message(self, *_):
             pass
