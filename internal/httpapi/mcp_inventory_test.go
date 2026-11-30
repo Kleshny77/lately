@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -34,11 +35,12 @@ func TestManualPurchaseRequiresInventoryScopeInAccessToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tool := range tools.Tools {
-		if tool.Name == "record_manual_purchase" {
-			t.Fatal("grant alone opened manual purchases without token scope")
+		if tool.Name == "record_manual_purchase" || tool.Name == "resolve_current_stock" {
+			t.Fatalf("grant alone opened %s without inventory scope in the token", tool.Name)
 		}
 	}
 	expectMCPToolUnavailable(t, client, "record_manual_purchase", map[string]any{})
+	expectMCPToolUnavailable(t, client, "resolve_current_stock", map[string]any{"query": "йогурт"})
 }
 
 func TestManualPurchaseSchemaAndExactNumbers(t *testing.T) {
@@ -63,10 +65,19 @@ func TestManualPurchaseSchemaAndExactNumbers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 1 || tools.Tools[0].Name != "record_manual_purchase" {
+	var names []string
+	var purchase *mcp.Tool
+	for _, tool := range tools.Tools {
+		names = append(names, tool.Name)
+		if tool.Name == "record_manual_purchase" {
+			purchase = tool
+		}
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"record_manual_purchase", "resolve_current_stock"}) || purchase == nil {
 		t.Fatalf("unexpected inventory-only tools %+v", tools.Tools)
 	}
-	encoded, err := json.Marshal(tools.Tools[0].InputSchema)
+	encoded, err := json.Marshal(purchase.InputSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +102,7 @@ func TestManualPurchaseSchemaAndExactNumbers(t *testing.T) {
 	if variant["package_quantity_milli"].(map[string]any)["maximum"] != float64(maxMCPSafeInteger) {
 		t.Fatalf("unsafe package size schema: %s", encoded)
 	}
-	if tools.Tools[0].Annotations == nil || tools.Tools[0].Annotations.OpenWorldHint == nil || !*tools.Tools[0].Annotations.OpenWorldHint {
+	if purchase.Annotations == nil || purchase.Annotations.OpenWorldHint == nil || !*purchase.Annotations.OpenWorldHint {
 		t.Fatal("configured background search hidden by closed-world annotation")
 	}
 	valid := map[string]any{"idempotency_key": "synthetic-manual", "product_id": "00000000-0000-0000-0000-000000000001", "purchased_at": "2026-11-24T12:00:00Z", "quantity_milli": 1000, "quantity_unit": "piece"}
