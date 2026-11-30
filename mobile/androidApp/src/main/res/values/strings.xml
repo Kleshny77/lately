@@ -34,4 +34,15 @@
     <string name="diary_days_error">Не удалось загрузить дни.</string>
     <string name="diary_entries_error">Не удалось загрузить записи.</string>
     <string name="diary_retry">Повторить</string>
+    <string name="diary_title_edit">Переименовать</string>
+    <string name="diary_title_label">Заголовок</string>
+    <string name="diary_title_save">Сохранить</string>
+    <string name="diary_title_saved">Заголовок сохранён.</string>
+    <string name="diary_title_unconfirmed">Сохранение не подтверждено.</string>
+    <string name="diary_title_invalid">Проверьте заголовок.</string>
+    <string name="diary_title_unavailable">День недоступен.</string>
+    <string name="diary_title_preparation_failed">Не удалось подготовить заголовок к сохранению.</string>
+    <string name="diary_title_reread">Прочитать текущий заголовок</string>
+    <string name="diary_title_observed">Текущий заголовок прочитан с сервера.</string>
+    <string name="diary_title_reread_error">Не удалось прочитать текущий заголовок.</string>
 </resources>
