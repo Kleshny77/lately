@@ -416,6 +416,10 @@ func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool, i
 	if err != nil || !created {
 		t.Fatalf("seed stock lot: %v", err)
 	}
+	lot, err = store.SetStockLotExpiry(ctx, backupTestAccount, lot.ID, SetStockLotExpiry{ExpiresOn: new("2026-12-31")})
+	if err != nil || lot.ExpiresOn == nil || *lot.ExpiresOn != "2026-12-31" {
+		t.Fatalf("seed stock lot expiry: %+v, %v", lot.ExpiresOn, err)
+	}
 	original, err := store.Create(ctx, backupTestAccount, "backup-meal", CreateMeal{
 		Name: foodName, Date: backupTestDate, Grams: 120, ProteinMgPer100g: new(12000),
 		StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 120_000, QuantityUnit: "g"},

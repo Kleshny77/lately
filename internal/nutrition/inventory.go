@@ -35,6 +35,7 @@ type StockLot struct {
 	QuantityUnit           string               `json:"quantity_unit"`
 	ReceivedAt             time.Time            `json:"received_at"`
 	ManualPurchase         *ManualStockPurchase `json:"manual_purchase,omitempty"`
+	ExpiresOn              *string              `json:"expires_on,omitempty"`
 }
 
 type StockDebit struct {
@@ -55,15 +56,14 @@ func (debit StockDebit) validate(fieldPrefix string) error {
 
 const stockLotBaseColumns = `id::text, COALESCE(receipt_id::text, ''), COALESCE(item_position, 0),
 	received_quantity_milli, remaining_quantity_milli, quantity_unit, received_at`
-const receiptStockLotColumns = stockLotBaseColumns + `, NULL::text, NULL::text, NULL::timestamptz`
-const stockLotColumns = stockLotBaseColumns + `, manual_product_id::text, manual_name, manual_purchased_at`
+const stockLotColumns = stockLotBaseColumns + `, manual_product_id::text, manual_name, manual_purchased_at, expires_on`
 
 func readStockLot(row pgx.Row) (StockLot, error) {
 	var lot StockLot
 	var manualProductID, manualName *string
-	var manualPurchasedAt *time.Time
+	var manualPurchasedAt, expiresOn *time.Time
 	err := row.Scan(&lot.ID, &lot.ReceiptID, &lot.ItemPosition, &lot.ReceivedQuantityMilli,
-		&lot.RemainingQuantityMilli, &lot.QuantityUnit, &lot.ReceivedAt, &manualProductID, &manualName, &manualPurchasedAt)
+		&lot.RemainingQuantityMilli, &lot.QuantityUnit, &lot.ReceivedAt, &manualProductID, &manualName, &manualPurchasedAt, &expiresOn)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return StockLot{}, ErrStockLotNotFound
 	}
@@ -73,6 +73,9 @@ func readStockLot(row pgx.Row) (StockLot, error) {
 	lot.ReceivedAt = lot.ReceivedAt.UTC()
 	if manualProductID != nil {
 		lot.ManualPurchase = &ManualStockPurchase{ProductID: *manualProductID, Name: *manualName, PurchasedAt: manualPurchasedAt.UTC()}
+	}
+	if expiresOn != nil {
+		lot.ExpiresOn = new(expiresOn.Format(time.DateOnly))
 	}
 	return lot, nil
 }
@@ -90,7 +93,7 @@ func (s *Store) ReceiveStockLot(ctx context.Context, account string, input Recei
 	created := false
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		var err error
-		lot, created, err = saveStockLot(ctx, tx, account, input)
+		lot, created, err = saveStockLot(ctx, tx, account, input, stockLotColumns)
 		if err != nil || !created {
 			return err
 		}
@@ -102,7 +105,7 @@ func (s *Store) ReceiveStockLot(ctx context.Context, account string, input Recei
 	return lot, created, nil
 }
 
-func saveStockLot(ctx context.Context, tx pgx.Tx, account string, input ReceiveStockLot) (StockLot, bool, error) {
+func saveStockLot(ctx context.Context, tx pgx.Tx, account string, input ReceiveStockLot, columns string) (StockLot, bool, error) {
 	row := tx.QueryRow(ctx, `INSERT INTO inventory_lots
 		(account_id, receipt_id, item_position, received_quantity_milli, remaining_quantity_milli, quantity_unit)
 		SELECT i.account_id, i.receipt_id, i.position, i.quantity_milli, i.quantity_milli, i.quantity_unit
@@ -110,7 +113,7 @@ func saveStockLot(ctx context.Context, tx pgx.Tx, account string, input ReceiveS
 		JOIN food_receipts r ON (r.account_id, r.id) = (i.account_id, i.receipt_id)
 		WHERE i.account_id = $1 AND i.receipt_id = $2 AND i.position = $3
 		  AND r.purchased_at <= transaction_timestamp()
-		ON CONFLICT (account_id, receipt_id, item_position) DO NOTHING RETURNING `+receiptStockLotColumns,
+		ON CONFLICT (account_id, receipt_id, item_position) DO NOTHING RETURNING `+columns,
 		account, input.ReceiptID, input.ItemPosition)
 	lot, err := readStockLot(row)
 	if err == nil {
@@ -122,7 +125,7 @@ func saveStockLot(ctx context.Context, tx pgx.Tx, account string, input ReceiveS
 
 	// A conflict can wait on a concurrent insert. The next statement sees
 	// the committed lot, including any depletion since it was received.
-	lot, err = readStockLot(tx.QueryRow(ctx, `SELECT `+receiptStockLotColumns+` FROM inventory_lots
+	lot, err = readStockLot(tx.QueryRow(ctx, `SELECT `+columns+` FROM inventory_lots
 		WHERE account_id = $1 AND receipt_id = $2 AND item_position = $3`,
 		account, input.ReceiptID, input.ItemPosition))
 	if !errors.Is(err, ErrStockLotNotFound) {

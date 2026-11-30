@@ -107,6 +107,9 @@ var mcpDiaryGrantSchema string
 //go:embed schema_stock_meal_timing.sql
 var stockMealTimingSchema string
 
+//go:embed schema_stock_lot_expiry.sql
+var stockLotExpirySchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -163,9 +166,19 @@ type Summary struct {
 	TotalProteinMg     *AmountRange `json:"total_protein_mg,omitempty"`
 }
 
-type Store struct{ db *pgxpool.Pool }
+type Store struct {
+	db            *pgxpool.Pool
+	stockLocation *time.Location
+}
 
-func NewStore(db *pgxpool.Pool) *Store { return &Store{db: db} }
+func NewStore(db *pgxpool.Pool) *Store { return NewStoreWithStockLocation(db, time.UTC) }
+
+func NewStoreWithStockLocation(db *pgxpool.Pool, location *time.Location) *Store {
+	if location == nil {
+		location = time.UTC
+	}
+	return &Store{db: db, stockLocation: location}
+}
 
 func (s *Store) Migrate(ctx context.Context) error {
 	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
@@ -187,7 +200,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
-			mcpDiaryGrantSchema, stockMealTimingSchema,
+			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
