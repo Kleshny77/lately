@@ -111,20 +111,28 @@ func TestRefineStockMealCountAndOriginalMeal(t *testing.T) {
 				summary.KnownProtein == nil || *summary.KnownProtein != 21600 {
 				t.Fatalf("day should have one meal with revised protein: %+v %v", summary, err)
 			}
+			if spec.lateReceipt {
+				if err := f.store.Delete(ctx, inventoryOwner, "delete-refined-meal", meal.ID, refined.Meal.Revision); err != nil {
+					t.Fatal(err)
+				}
+				f.expectInventory(product.Name, "piece", "confirmed", 3000, 3000, count)
+			}
 		})
 	}
 }
 
 func TestRefineStockMealExactTimeWithLateRegistration(t *testing.T) {
 	for _, spec := range []struct {
-		name    string
-		offset  time.Duration
-		status  string
-		balance int64
+		name       string
+		offset     time.Duration
+		status     string
+		balance    int64
+		laterCount bool
 	}{
-		{"before count", -time.Minute, "confirmed", 3000},
-		{"at count", 0, "confirmed", 3000},
-		{"after count", time.Minute, "calculated", 2000},
+		{"before count", -time.Minute, "confirmed", 3000, false},
+		{"at count", 0, "confirmed", 3000, false},
+		{"after count", time.Minute, "calculated", 2000, false},
+		{"after count followed by newer count", time.Minute, "calculated", 2000, true},
 	} {
 		t.Run(spec.name, func(t *testing.T) {
 			f := openInventoryFixture(t)
@@ -150,13 +158,27 @@ func TestRefineStockMealExactTimeWithLateRegistration(t *testing.T) {
 			if !first.Equal(spentAt) || !last.Equal(spentAt) {
 				t.Fatalf("physical time was replaced with count time: [%v, %v]", first, last)
 			}
-			if spec.offset > 0 {
-				if anchor == nil || *anchor != count.ID {
-					t.Fatal("late registration should use the matching count as baseline")
-				}
+			if anchor == nil || *anchor != count.ID {
+				t.Fatal("late registration should use the matching count as baseline")
+			}
+			if spec.laterCount {
 				later := f.count(product.Name, 2000, spentAt)
 				f.expectInventory(product.Name, "piece", "confirmed", 2000, 2000, &later)
+				return
 			}
+			if err := f.store.Delete(ctx, inventoryOwner, "delete-exact-meal", meal.ID, refined.Meal.Revision); err != nil {
+				t.Fatal(err)
+			}
+			f.expectInventory(product.Name, "piece", "confirmed", 3000, 3000, &count)
+			replay, err := f.store.RefineStockMeal(ctx, inventoryOwner, "confirm-exact-time", meal.ID, input)
+			if err != nil || !reflect.DeepEqual(replay, refined) {
+				t.Fatalf("exact refinement should replay the original receipt: %+v %v", replay, err)
+			}
+			snapshot, err := f.store.Snapshot(ctx, inventoryOwner)
+			if err != nil || snapshot.Cursor != 3 || len(snapshot.Meals) != 0 {
+				t.Fatalf("replayed refinement restored a deleted meal: %+v %v", snapshot, err)
+			}
+			f.expectInventory(product.Name, "piece", "confirmed", 3000, 3000, &count)
 		})
 	}
 }

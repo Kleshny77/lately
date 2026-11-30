@@ -210,9 +210,13 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 		case errors.Is(err, ErrStockCountNotFound):
 		case err != nil:
 			return StockDebitState{}, nil, err
-		case !count.CountedAt.Before(lot.purchasedAt) && first.After(count.CountedAt):
-			// The exact expense is after this matching baseline even if the lot was registered late.
-			countID, position = &count.ID, "after"
+		case !count.CountedAt.Before(lot.purchasedAt):
+			// Keep the count baseline even if the meal is later deleted. A point at
+			// the count is included in that count, and its exact bounds stay intact.
+			countID, position = &count.ID, "before"
+			if first.After(count.CountedAt) {
+				position = "after"
+			}
 		}
 	}
 	if _, err := debitStockLot(ctx, tx, account, debit); err != nil {
