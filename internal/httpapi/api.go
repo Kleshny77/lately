@@ -196,6 +196,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "stock_debit_not_pending"}
 	case errors.Is(err, nutrition.ErrStockDebitAlreadyCompleted):
 		return http.StatusConflict, apiError{Code: "stock_debit_already_completed"}
+	case errors.Is(err, nutrition.ErrStockTimingConfirmationRequired):
+		return http.StatusConflict, apiError{Code: "stock_timing_confirmation_required"}
 	case errors.Is(err, nutrition.ErrProductNotFound):
 		return http.StatusNotFound, apiError{Code: "product_not_found"}
 	case errors.Is(err, nutrition.ErrNutrientSearchNotFound):

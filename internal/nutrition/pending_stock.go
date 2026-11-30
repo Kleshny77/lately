@@ -8,9 +8,12 @@ import (
 )
 
 var (
-	ErrStockDebitNotPending       = errors.New("stock debit was not deferred")
-	ErrStockDebitAlreadyCompleted = errors.New("stock debit completed with different parameters")
+	ErrStockDebitNotPending            = errors.New("stock debit was not deferred")
+	ErrStockDebitAlreadyCompleted      = errors.New("stock debit completed with different parameters")
+	ErrStockTimingConfirmationRequired = errors.New("confirm when the stock was consumed relative to the physical count")
 )
+
+const stockTimingUnknown = "timing_unknown"
 
 type StockDebitState struct {
 	Status string      `json:"status"`
@@ -85,6 +88,8 @@ func (s *Store) completeStockDebit(ctx context.Context, account, mealID string, 
 			return err
 		}
 		switch {
+		case record.reason == stockTimingUnknown:
+			return ErrStockTimingConfirmationRequired
 		case record.reason == "":
 			return ErrStockDebitNotPending
 		case record.debit.LotID == "":

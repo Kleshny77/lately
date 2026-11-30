@@ -140,6 +140,7 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 		InputSchema: completeSchema,
 		Description: "Complete the stock debit for an existing meal with a pending debit. " +
 			"Use the original meal ID and an explicitly confirmed lot, physical quantity and lot unit. " +
+			"Use refine_stock_meal to correct the product or confirm when a historical expense occurred around a manual count. " +
 			"The completion does not create or revise a meal. Repeat the same arguments after interruption.",
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input completeStockMealInput) (*mcp.CallToolResult, completedStockMealDebit, error) {
