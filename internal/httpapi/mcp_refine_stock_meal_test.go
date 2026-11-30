@@ -49,11 +49,13 @@ func TestRefineRecordedStockMealThroughOAuthMCP(t *testing.T) {
 		withCount           bool
 		countBeforeRegister bool
 		deferTiming         bool
+		confirmAtTime       bool
 		wantStock           int64
 	}{
 		{name: "Лес", wantStock: 2000},
 		{name: "Поле", position: "before", withCount: true, countBeforeRegister: true, wantStock: 3000},
 		{name: "Река", position: "after", withCount: true, deferTiming: true, wantStock: 2000},
+		{name: "Гора", position: "after", withCount: true, countBeforeRegister: true, confirmAtTime: true, wantStock: 2000},
 	} {
 		t.Run(spec.name, func(t *testing.T) {
 			name := "Тестовый йогурт " + spec.name
@@ -114,7 +116,11 @@ func TestRefineRecordedStockMealThroughOAuthMCP(t *testing.T) {
 				"idempotency_key": item.ID + "-refine", "grams": 180, "stock_debit": debit,
 			}
 			if spec.withCount && !spec.deferTiming {
-				debit["count_id"], debit["position"] = count.ID, spec.position
+				if spec.confirmAtTime {
+					debit["consumed_at"] = count.CountedAt.Add(15 * time.Minute).Format(time.RFC3339Nano)
+				} else {
+					debit["count_id"], debit["position"] = count.ID, spec.position
+				}
 			}
 			result := decodeStockMealTool[refinedStockMeal](t, callMCPTool(t, client, tool, args))
 			if result.Meal.ID != meal.ID || result.Meal.Date != day || !result.Meal.RecordedAt.Equal(meal.RecordedAt) ||
@@ -169,7 +175,7 @@ func TestRefineRecordedStockMealThroughOAuthMCP(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM meals WHERE account_id=$1),
 		(SELECT count(*) FROM meal_stock_debits WHERE account_id=$1 AND restored_at IS NULL)`, owner).Scan(&meals, &debits); err != nil ||
-		meals != 3 || debits != 3 {
+		meals != 4 || debits != 4 {
 		t.Fatalf("expected one meal and one stock debit per scenario, got %d and %d: %v", meals, debits, err)
 	}
 }

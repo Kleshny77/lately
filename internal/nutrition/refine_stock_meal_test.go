@@ -115,6 +115,52 @@ func TestRefineStockMealCountAndOriginalMeal(t *testing.T) {
 	}
 }
 
+func TestRefineStockMealExactTimeWithLateRegistration(t *testing.T) {
+	for _, spec := range []struct {
+		name    string
+		offset  time.Duration
+		status  string
+		balance int64
+	}{
+		{"before count", -time.Minute, "confirmed", 3000},
+		{"at count", 0, "confirmed", 3000},
+		{"after count", time.Minute, "calculated", 2000},
+	} {
+		t.Run(spec.name, func(t *testing.T) {
+			f := openInventoryFixture(t)
+			ctx := t.Context()
+			product, lot, meal := seedStockMealRefinement(t, f, "Йогурт Север")
+			count := f.count(product.Name, 3000, lot.ReceivedAt.Add(-time.Hour))
+			spentAt := count.CountedAt.Add(spec.offset)
+			input := RefineStockMeal{Revision: meal.Revision, ProductID: product.ID, ConsumedAt: &spentAt,
+				StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 1000, QuantityUnit: "piece"}}
+			refined, err := f.store.RefineStockMeal(ctx, inventoryOwner, "confirm-exact-time", meal.ID, input)
+			if err != nil || refined.StockDebit.Status != "completed" || refined.TimeCount != nil {
+				t.Fatalf("refine with exact time: %+v: %v", refined, err)
+			}
+			f.expectInventory(product.Name, "piece", spec.status, spec.balance, spec.balance, &count)
+
+			var first, last time.Time
+			var anchor *string
+			if err := f.pool.QueryRow(ctx, `SELECT spent_not_before, spent_not_after, time_count_id::text
+				FROM meal_stock_debits WHERE account_id=$1 AND meal_id=$2`, inventoryOwner, meal.ID).
+				Scan(&first, &last, &anchor); err != nil {
+				t.Fatal(err)
+			}
+			if !first.Equal(spentAt) || !last.Equal(spentAt) {
+				t.Fatalf("physical time was replaced with count time: [%v, %v]", first, last)
+			}
+			if spec.offset > 0 {
+				if anchor == nil || *anchor != count.ID {
+					t.Fatal("late registration should use the matching count as baseline")
+				}
+				later := f.count(product.Name, 2000, spentAt)
+				f.expectInventory(product.Name, "piece", "confirmed", 2000, 2000, &later)
+			}
+		})
+	}
+}
+
 func TestRefineStockMealTimingQuestionAndLaterCount(t *testing.T) {
 	f := openInventoryFixture(t)
 	ctx := t.Context()

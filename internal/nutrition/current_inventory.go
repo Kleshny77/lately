@@ -40,9 +40,11 @@ const inventoryLotsQuery = `WITH lots AS (
 		SELECT d.lot_id, d.quantity_milli, d.spent_not_before,
 			COALESCE(d.spent_not_after, d.debited_at) AS latest_spent_at,
 			d.spent_not_before > $3::timestamptz OR
-				(d.spent_not_before = $3::timestamptz AND d.count_position IS NOT DISTINCT FROM 'after') AS definitely_after_count,
-			CASE WHEN d.count_position = 'after' THEN d.spent_not_before ELSE d.spent_not_after END <= $3::timestamptz AS count_covers_lot
+				(d.spent_not_before = $3::timestamptz AND d.count_position IS NOT DISTINCT FROM 'after'
+					AND anchor.counted_at = $3::timestamptz) AS definitely_after_count,
+			d.spent_not_after <= $3::timestamptz OR anchor.counted_at <= $3::timestamptz AS count_covers_lot
 		FROM meal_stock_debits d
+		LEFT JOIN inventory_counts anchor ON (anchor.account_id, anchor.id) = (d.account_id, d.time_count_id)
 		WHERE $3::timestamptz IS NOT NULL AND d.account_id = $1 AND d.lot_id = l.id AND d.restored_at IS NULL
 			AND (d.spent_not_after IS NOT NULL OR d.debited_at > $3::timestamptz)
 	) d ON true

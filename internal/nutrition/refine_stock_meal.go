@@ -203,13 +203,25 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 	if err != nil {
 		return StockDebitState{}, nil, err
 	}
+	countID, position := input.CountID, input.CountPosition
+	if input.ConsumedAt != nil {
+		count, err := readStockCount(tx.QueryRow(ctx, latestStockCountQuery, account, stockCountNameKey(lot.evidence.lotName), lot.unit))
+		switch {
+		case errors.Is(err, ErrStockCountNotFound):
+		case err != nil:
+			return StockDebitState{}, nil, err
+		case !count.CountedAt.Before(lot.purchasedAt) && first.After(count.CountedAt):
+			// The exact expense is after this matching baseline even if the lot was registered late.
+			countID, position = &count.ID, "after"
+		}
+	}
 	if _, err := debitStockLot(ctx, tx, account, debit); err != nil {
 		return StockDebitState{}, nil, err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO meal_stock_debits
 		(account_id, meal_id, lot_id, quantity_milli, spent_not_before, spent_not_after, time_count_id, count_position)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''))`, account, mealID,
-		debit.LotID, debit.QuantityMilli, first, last, input.CountID, input.CountPosition)
+		debit.LotID, debit.QuantityMilli, first, last, countID, position)
 	if err != nil {
 		return StockDebitState{}, nil, err
 	}
