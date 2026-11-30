@@ -45,4 +45,14 @@
     <string name="diary_title_reread">Прочитать текущий заголовок</string>
     <string name="diary_title_observed">Текущий заголовок прочитан с сервера.</string>
     <string name="diary_title_reread_error">Не удалось прочитать текущий заголовок.</string>
+    <string name="diary_entry_add">Добавить запись</string>
+    <string name="diary_entry_label">Текст записи</string>
+    <string name="diary_entry_save">Сохранить запись</string>
+    <string name="diary_entry_cancel">Отмена</string>
+    <string name="diary_entry_saved">Запись сохранена.</string>
+    <string name="diary_entry_unconfirmed">Сохранение записи не подтверждено.</string>
+    <string name="diary_entry_retry">Повторить сохранение записи</string>
+    <string name="diary_entry_invalid">Проверьте текст записи.</string>
+    <string name="diary_entry_rejected">Сервер отклонил запись. Проверьте текст и сохраните снова.</string>
+    <string name="diary_entry_preparation_failed">Не удалось подготовить запись к сохранению.</string>
 </resources>

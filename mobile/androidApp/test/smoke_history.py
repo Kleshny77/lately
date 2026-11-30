@@ -2,16 +2,18 @@
 """Read a fresh, local demo history through the Android emulator UI."""
 
 import argparse
+import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import urlencode
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
 from demo import DemoError, MEAL_ID, SNAPSHOT_PATH, demo_request, sign_in, verify_session_revoked
-from diary_fixture import TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary
+from diary_fixture import ENTRY_TRANSCRIPTS, FIXTURE_RECORDS, TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary
 
 
 RUNNER = "personal.lately.android.demo.test/androidx.test.runner.AndroidJUnitRunner"
@@ -20,6 +22,7 @@ DEVICE_TESTS = {"app.history.android." + name for name in (
 )}
 DIARY_TEST = "app.history.android.LiveDemoDiaryTest"
 DIARY_TITLE_TEST = "app.history.android.LiveDemoDiaryTitleTest"
+DIARY_ENTRY_TEST = "app.history.android.LiveDemoDiaryEntryTest"
 MEALS = {"Демо: йогурт", "Демо: яблоко", "Демо: творог"}
 
 
@@ -74,7 +77,7 @@ def smoke_diary(serial, port, credential):
         run_diary_test(serial, relay_port, relay, credential, DIARY_TEST, "diary")
     print("Android diary verified: day titles, details, pagination and sign-out before a delayed reply.")
 
-    with diary_relay(port, title_test=True) as (relay_port, relay):
+    with diary_relay(port, scenario="title") as (relay_port, relay):
         run_diary_test(serial, relay_port, relay, credential, DIARY_TITLE_TEST, "diary_title")
         expected_writes = [(f"{TITLE_DAY}/title", title, 200, title) for title in TITLE_WRITES]
         if relay.title_writes != expected_writes or not relay.title_reply_truncated.is_set():
@@ -90,6 +93,62 @@ def smoke_diary(serial, port, credential):
     finally:
         verify_session_revoked(request, token)
     print("Android diary rename verified: three stored titles, incomplete reply, reread and sign-out.")
+
+    with diary_relay(port, scenario="entry") as (relay_port, relay):
+        run_diary_test(serial, relay_port, relay, credential, DIARY_ENTRY_TEST, "diary_entry")
+        entries = verify_entry_writes(relay)
+    verify_saved_entries(request, credential, entries)
+    print("Android diary write verified: three stored notes, identical retry and sign-out before the last reply.")
+
+
+def verify_entry_writes(relay):
+    writes = relay.entry_writes
+    expected_order = (ENTRY_TRANSCRIPTS[0], ENTRY_TRANSCRIPTS[1], ENTRY_TRANSCRIPTS[1], ENTRY_TRANSCRIPTS[2])
+    if [write[2] for write in writes] != [201, 201, 200, 201] or not relay.entry_reply_truncated.is_set():
+        raise RuntimeError("Ожидались три новые записи и один успешный повтор после неполного ответа.")
+    if (writes[1][0], writes[1][1]) != (writes[2][0], writes[2][1]):
+        raise RuntimeError("Повтор дневника поменял UUID или тело запроса.")
+    entries = {}
+    for (path, body, _, accepted), transcript in zip(writes, expected_order):
+        entry_id = path.rsplit("/", 1)[-1]
+        if (path != f"{TITLE_DAY}/entries/{entry_id}" or not MEAL_ID.fullmatch(entry_id)
+                or json.loads(body or b"{}") != {"transcript": transcript, "events": []}
+                or accepted != {"id": entry_id, "transcript": transcript, "events": []}):
+            raise RuntimeError("Сервер подтвердил неожиданный текст, день, UUID или события.")
+        entries[entry_id] = accepted
+    if len(entries) != len(ENTRY_TRANSCRIPTS):
+        raise RuntimeError("Новые записи должны иметь разные UUID.")
+    return entries
+
+
+def verify_saved_entries(request, credential, expected_entries):
+    day = TITLE_DAY.rsplit("/", 1)[-1]
+    original_entries = {
+        f"30000000-0000-4000-8000-{number:012d}": {"transcript": transcript, "events": events}
+        for number, (date, transcript, events) in enumerate(FIXTURE_RECORDS, start=1) if date == day
+    }
+    original_entries = {entry_id: {**entry, "id": entry_id} for entry_id, entry in original_entries.items()}
+    wanted = {**original_entries, **expected_entries}
+    token = sign_in(request, credential, expected_account="local-development")
+    try:
+        saved = {}
+        query = {"limit": 2}
+        for _ in range(len(wanted)):
+            page = request("GET", f"{TITLE_DAY}?{urlencode(query)}", 200, token=token)
+            if page.get("title") != TITLE_WRITES[-1]:
+                raise RuntimeError("Запись изменила заголовок дня.")
+            for record in page["entries"]:
+                if record["id"] in saved:
+                    raise RuntimeError("Повторная страница вернула дубликат записи.")
+                saved[record["id"]] = record
+            cursor = page.get("next_after")
+            if cursor is None:
+                break
+            query["after"] = cursor
+        if saved != wanted or cursor is not None:
+            raise RuntimeError("В выбранном дне ожидались прежние записи и три новых уникальных текста.")
+    finally:
+        verify_session_revoked(request, token)
 
 
 def run_diary_test(serial, relay_port, relay, credential, test_class, argument_prefix):

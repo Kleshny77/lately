@@ -13,6 +13,7 @@ from demo import sign_in, verify_session_revoked
 DIARY_DAYS = "/v1/diary/days"
 TITLE_DAY = f"{DIARY_DAYS}/2024-03-04"
 TITLE_WRITES = ("Museum day", "River evening", "Private draft")
+ENTRY_TRANSCRIPTS = ("Android saved note", "Android retry note", "Android note before logout")
 FIXTURE_RECORDS = (
     ("2024-03-04", "Вымышленная запись о музее", ["Поездка в музей", "Поездка в музей"]),
     ("2024-03-04", "Вторая запись о прогулке", ["Прогулка у реки"]),
@@ -40,9 +41,9 @@ def seed_diary(request, credential):
 
 
 class DiaryRelay:
-    def __init__(self, backend_port, *, title_test):
+    def __init__(self, backend_port, *, scenario):
         self.backend_port = backend_port
-        self.title_test = title_test
+        self.scenario = scenario
         self.waiting = Event()
         self.release = Event()
         self.completed = Event()
@@ -52,6 +53,8 @@ class DiaryRelay:
         self.title_writes = []
         self.titles_read = []
         self.title_reply_truncated = Event()
+        self.entry_writes = []
+        self.entry_reply_truncated = Event()
 
     def handle(self, handler):
         url = urlsplit(handler.path)
@@ -84,7 +87,7 @@ class DiaryRelay:
 
         hold = False
         truncate = False
-        if self.title_test:
+        if self.scenario == "title":
             if handler.command == "PUT" and url.path.startswith(DIARY_DAYS + "/") and url.path.endswith("/title"):
                 requested = json.loads(payload or b"{}").get("title")
                 accepted = json.loads(body).get("title") if code == 200 else None
@@ -95,6 +98,14 @@ class DiaryRelay:
             if code == 200 and handler.command == "GET" and url.path == TITLE_DAY:
                 with self.lock:
                     self.titles_read.append(json.loads(body).get("title"))
+        elif self.scenario == "entry":
+            if handler.command == "PUT" and url.path.startswith(DIARY_DAYS + "/") and "/entries/" in url.path:
+                accepted = json.loads(body) if code in (200, 201) else None
+                with self.lock:
+                    self.entry_writes.append((url.path, payload, code, accepted))
+                if code == 201:
+                    truncate = accepted.get("transcript") == ENTRY_TRANSCRIPTS[1]
+                    hold = accepted.get("transcript") == ENTRY_TRANSCRIPTS[2]
         elif code == 200 and handler.command == "GET" and url.path == DIARY_DAYS and "before" in parse_qs(url.query):
             with self.lock:
                 self.older_pages += 1
@@ -105,7 +116,10 @@ class DiaryRelay:
         try:
             handler.respond(code, body, content_type, truncate=truncate)
             if truncate:
-                self.title_reply_truncated.set()
+                if self.scenario == "entry":
+                    self.entry_reply_truncated.set()
+                else:
+                    self.title_reply_truncated.set()
         except (BrokenPipeError, ConnectionResetError):
             # Logout is allowed to cancel the client socket before it receives the reply.
             pass
@@ -115,8 +129,8 @@ class DiaryRelay:
 
 
 @contextmanager
-def diary_relay(backend_port, *, title_test=False):
-    relay = DiaryRelay(backend_port, title_test=title_test)
+def diary_relay(backend_port, *, scenario="read"):
+    relay = DiaryRelay(backend_port, scenario=scenario)
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, code, data=b"", content_type=None, *, truncate=False):
@@ -126,7 +140,7 @@ def diary_relay(backend_port, *, title_test=False):
                 self.send_header("Content-Type", content_type)
             self.end_headers()
             if data:
-                # Leave the advertised length intact. The transport has already received HTTP 200.
+                # Leave the advertised length intact after forwarding the successful status.
                 self.wfile.write(data[:1] if truncate else data)
             if truncate:
                 self.close_connection = True
