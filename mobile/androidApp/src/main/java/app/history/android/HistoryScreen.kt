@@ -64,6 +64,7 @@ import java.time.format.FormatStyle
 internal fun HistoryScreen(presenter: HistoryViewModel) {
     val screen by presenter.state.collectAsStateWithLifecycle()
     val history = screen.history
+    val diary = if (BuildConfig.DEBUG) screen.diary else null
     val meals = history?.meals.orEmpty()
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var renewing by rememberSaveable { mutableStateOf(false) }
@@ -73,13 +74,17 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     }
     val selected = meals.firstOrNull { it.id == selectedId }
     val showingHistory = history?.signedIn == true && !renewing
-    val canGoBack = selected != null || renewing
-    val backEnabled = selected != null || (renewing && !screen.busy)
+    val canGoBack = diary != null || selected != null || renewing
+    val backEnabled = diary != null || selected != null || (renewing && !screen.busy)
     val back = {
-        selectedId = null
-        if (renewing) {
-            renewing = false
-            presenter.showCached()
+        if (diary != null) {
+            presenter.backFromDiary()
+        } else {
+            selectedId = null
+            if (renewing) {
+                renewing = false
+                presenter.showCached()
+            }
         }
     }
     BackHandler(enabled = backEnabled, onBack = back)
@@ -90,21 +95,40 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             TopAppBar(
                 title = {
                     val title = when {
-                        selected != null && showingHistory -> R.string.meal_title
-                        showingHistory -> R.string.history_title
-                        else -> R.string.sign_in_title
+                        diary?.detail != null -> diary.detail.date
+                        diary != null -> stringResource(R.string.diary_title)
+                        selected != null && showingHistory -> stringResource(R.string.meal_title)
+                        showingHistory -> stringResource(R.string.history_title)
+                        else -> stringResource(R.string.sign_in_title)
                     }
-                    Text(stringResource(title))
+                    Text(title, modifier = if (diary?.detail != null) Modifier.testTag("diary_detail_date") else Modifier)
                 },
                 navigationIcon = {
                     if (canGoBack) {
-                        TextButton(onClick = back, enabled = backEnabled) {
+                        TextButton(
+                            onClick = back,
+                            enabled = backEnabled,
+                            modifier = if (diary != null) Modifier.testTag("diary_back") else Modifier,
+                        ) {
                             Text(stringResource(R.string.back))
                         }
                     }
                 },
                 actions = {
-                    if (showingHistory && selected == null) {
+                    if (diary != null) {
+                        TextButton(onClick = presenter::signOut, modifier = Modifier.testTag("diary_sign_out")) {
+                            Text(stringResource(R.string.sign_out))
+                        }
+                    } else if (showingHistory && selected == null) {
+                        if (BuildConfig.DEBUG && history?.status != HistoryStatus.AUTH_REQUIRED) {
+                            TextButton(
+                                onClick = presenter::openDiary,
+                                enabled = !screen.busy,
+                                modifier = Modifier.testTag("diary_open"),
+                            ) {
+                                Text(stringResource(R.string.diary_title))
+                            }
+                        }
                         TextButton(onClick = presenter::refresh, enabled = !screen.busy) {
                             Text(stringResource(R.string.refresh))
                         }
@@ -126,6 +150,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                 CircularProgressIndicator(Modifier.size(28.dp))
             }
             !showingHistory -> SignInForm(content, history.status, screen.busy, presenter::signIn)
+            diary != null -> DiaryDemoScreen(content, diary, presenter)
             selected != null -> MealDetails(content, selected)
             else -> HistoryList(
                 modifier = content,
