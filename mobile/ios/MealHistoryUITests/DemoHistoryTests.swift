@@ -244,9 +244,9 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertEqual(title.label, "Поездка в музей · Прогулка у реки")
         tapDiaryElement(edit, in: app)
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        replaceDiaryTitle(with: "  ", in: field, app: app)
+        replaceDiaryText(with: "  ", in: field, app: app)
         XCTAssertFalse(save.isEnabled)
-        replaceDiaryTitle(with: "Museum day", in: field, app: app)
+        replaceDiaryText(with: "Museum day", in: field, app: app)
         tapDiaryElement(save, in: app)
         XCTAssertTrue(saved.waitForExistence(timeout: 10))
         XCTAssertEqual(title.label, "Museum day")
@@ -262,13 +262,13 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertTrue(title.waitForExistence(timeout: 10))
         tapDiaryElement(edit, in: app)
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        replaceDiaryTitle(with: "River evening", in: field, app: app)
+        replaceDiaryText(with: "River evening", in: field, app: app)
         tapDiaryElement(save, in: app)
         XCTAssertTrue(unconfirmed.waitForExistence(timeout: 10))
         XCTAssertEqual(title.label, "Museum day")
         XCTAssertFalse(saved.exists)
 
-        replaceDiaryTitle(with: "Private draft", in: field, app: app)
+        replaceDiaryText(with: "Private draft", in: field, app: app)
         tapDiaryElement(app.buttons["diary.title.reload"], in: app)
         XCTAssertTrue(app.staticTexts["diary.title.observed"].waitForExistence(timeout: 10))
         XCTAssertEqual(title.label, "River evening")
@@ -285,7 +285,7 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertTrue(title.waitForExistence(timeout: 10))
         tapDiaryElement(edit, in: app)
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        replaceDiaryTitle(with: "Private draft", in: field, app: app)
+        replaceDiaryText(with: "Private draft", in: field, app: app)
         tapDiaryElement(save, in: app)
         let saving = elements.matching(identifier: "diary.title.saving").firstMatch
         XCTAssertTrue(saving.waitForExistence(timeout: 3), "Стенд должен задержать третье сохранение")
@@ -304,7 +304,139 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
-    private func replaceDiaryTitle(with value: String, in field: XCUIElement, app: XCUIApplication) {
+    func testSavesDiaryEntryAndRetriesAfterLostReply() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_DIARY_ENTRY_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_DIARY_ENTRY_FIXTURE=1 для проверки записи")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace
+        ]
+        app.launch()
+        signInAndOpenDiary(in: app, endpoint: endpoint)
+
+        let date = "2024-03-02"
+        let elements = app.descendants(matching: .any)
+        let row = elements.matching(identifier: "diary.day.\(date)").firstMatch
+        let detail = elements.matching(identifier: "diary.detail.\(date)").firstMatch
+        let add = app.buttons["diary.entry.add"]
+        let field = elements.matching(identifier: "diary.entry.field").firstMatch
+        let save = app.buttons["diary.entry.save"]
+        let saved = app.staticTexts["diary.entry.saved"]
+        let retry = app.buttons["diary.entry.retry"]
+        let unconfirmed = app.staticTexts["diary.entry.unconfirmed"]
+        func transcripts(_ text: String) -> XCUIElementQuery {
+            app.staticTexts.matching(NSPredicate(
+                format: "identifier BEGINSWITH %@ AND label == %@", "diary.transcript.", text
+            ))
+        }
+
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        tapDiaryElement(row, in: app)
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == YES"), object: add)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+
+        tapDiaryElement(add, in: app)
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertFalse(save.isEnabled)
+        replaceDiaryText(with: "  ", in: field, app: app)
+        XCTAssertFalse(save.isEnabled)
+        replaceDiaryText(with: "A demo note", in: field, app: app)
+        tapDiaryElement(save, in: app)
+        XCTAssertTrue(saved.waitForExistence(timeout: 10))
+        XCTAssertFalse(field.exists)
+        XCTAssertEqual(transcripts("A demo note").count, 1)
+
+        tapDiaryElement(add, in: app)
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        replaceDiaryText(with: "A note after lost response", in: field, app: app)
+        tapDiaryElement(save, in: app)
+        XCTAssertTrue(unconfirmed.waitForExistence(timeout: 10))
+        XCTAssertFalse(saved.exists)
+        XCTAssertFalse(field.isEnabled)
+        XCTAssertEqual(field.value as? String, "A note after lost response")
+        XCTAssertEqual(transcripts("A note after lost response").count, 0)
+        tapDiaryElement(retry, in: app)
+        XCTAssertTrue(saved.waitForExistence(timeout: 10))
+        XCTAssertFalse(field.exists)
+        XCTAssertFalse(retry.exists)
+        XCTAssertEqual(transcripts("A note after lost response").count, 1)
+        saveDiaryScreenshot(app, name: "Дневник – запись после повтора")
+
+        tapDiaryElement(add, in: app)
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        replaceDiaryText(with: "A note before sign-out", in: field, app: app)
+        tapDiaryElement(save, in: app)
+        let saving = elements.matching(identifier: "diary.entry.saving").firstMatch
+        XCTAssertTrue(saving.waitForExistence(timeout: 3))
+        try await waitForEntryRelay(endpoint) { $0.waiting }
+        tapDiaryElement(app.buttons["diary.signOut"], in: app)
+        XCTAssertTrue(field.waitForNonExistence(timeout: 3))
+        XCTAssertFalse(detail.exists)
+        XCTAssertFalse(row.exists)
+        let held = try await entryRelayStatus(endpoint)
+        XCTAssertFalse(held.completed, "Ответ не должен возвращаться до проверки выхода")
+        _ = try await entryRelayRequest(endpoint, path: "release", method: "POST", status: 204)
+        try await waitForEntryRelay(endpoint) { $0.completed }
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(field.exists)
+        XCTAssertFalse(saving.exists)
+        XCTAssertFalse(detail.exists)
+        XCTAssertFalse(row.exists)
+        XCTAssertEqual(transcripts("A note before sign-out").count, 0)
+    }
+
+    private struct EntryRelayStatus: Decodable {
+        let waiting: Bool
+        let completed: Bool
+    }
+
+    private func waitForEntryRelay(
+        _ endpoint: DiaryEndpoint, until ready: (EntryRelayStatus) -> Bool
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(8)
+        repeat {
+            if ready(try await entryRelayStatus(endpoint)) { return }
+            try await Task.sleep(for: .milliseconds(100))
+        } while clock.now < deadline
+        throw EntryRelayError("Статус стенда не изменился")
+    }
+
+    private func entryRelayStatus(_ endpoint: DiaryEndpoint) async throws -> EntryRelayStatus {
+        let data = try await entryRelayRequest(endpoint, path: "status", method: "GET", status: 200)
+        return try JSONDecoder().decode(EntryRelayStatus.self, from: data)
+    }
+
+    private func entryRelayRequest(
+        _ endpoint: DiaryEndpoint, path: String, method: String, status: Int
+    ) async throws -> Data {
+        guard let url = URL(string: "\(endpoint.address)/__entry_smoke/\(path)") else {
+            throw EntryRelayError("Некорректный адрес стенда")
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        request.httpMethod = method
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == status else {
+            throw EntryRelayError("Неожиданный ответ стенда")
+        }
+        return data
+    }
+
+    private struct EntryRelayError: LocalizedError {
+        let message: String
+        init(_ message: String) { self.message = message }
+        var errorDescription: String? { message }
+    }
+
+    @MainActor
+    private func replaceDiaryText(with value: String, in field: XCUIElement, app: XCUIApplication) {
         tapDiaryElement(field, in: app, horizontalFraction: 0.9)
         let previous = field.value as? String ?? ""
         if !previous.isEmpty {
@@ -352,6 +484,13 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertTrue(open.waitForExistence(timeout: 15))
         dismissSavePasswordPrompt(in: app)
         tapDiaryElement(open, in: app)
+
+        let diary = app.buttons["diary.close"]
+        if !diary.waitForExistence(timeout: 2),
+           dismissSavePasswordPrompt(in: app, installMonitor: false),
+           !diary.exists {
+            tapDiaryElement(open, in: app)
+        }
     }
 
     @MainActor
@@ -424,18 +563,40 @@ final class DemoHistoryTests: XCTestCase {
     #endif
 
     @MainActor
-    private func dismissSavePasswordPrompt(in app: XCUIApplication) {
-        let prompt = app.sheets.matching(NSPredicate(
+    @discardableResult
+    private func dismissSavePasswordPrompt(in app: XCUIApplication, installMonitor: Bool = true) -> Bool {
+        let promptTitle = NSPredicate(
             format: "label ==[c] %@ OR label ==[c] %@", "Сохранить пароль?", "Save Password?"
-        )).firstMatch
-        guard prompt.waitForExistence(timeout: 3) else { return }
-
-        let decline = prompt.buttons.matching(NSPredicate(
+        )
+        let declineLabel = NSPredicate(
             format: "label ==[c] %@ OR label ==[c] %@", "Не сейчас", "Not Now"
-        )).firstMatch
-        XCTAssertTrue(decline.waitForExistence(timeout: 3))
-        decline.tap()
-        XCTAssertTrue(prompt.waitForNonExistence(timeout: 3))
+        )
+        func hasPasswordPrompt(in element: XCUIElement) -> Bool {
+            promptTitle.evaluate(with: element)
+                || element.descendants(matching: .any).matching(promptTitle).firstMatch.exists
+        }
+
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        for surface in [app, springboard] {
+            let decline = surface.buttons.matching(declineLabel).firstMatch
+            if decline.waitForExistence(timeout: 3), hasPasswordPrompt(in: surface) {
+                decline.tap()
+                let dismissed = decline.waitForNonExistence(timeout: 3)
+                XCTAssertTrue(dismissed)
+                return dismissed
+            }
+        }
+
+        // A remote system dialog can be reported only as an interruption on the next tap.
+        guard installMonitor else { return false }
+        addUIInterruptionMonitor(withDescription: "Подсказка о сохранении тестового ключа") { prompt in
+            guard hasPasswordPrompt(in: prompt) else { return false }
+            let decline = prompt.buttons.matching(declineLabel).firstMatch
+            guard decline.exists else { return false }
+            decline.tap()
+            return true
+        }
+        return false
     }
 
     @MainActor
