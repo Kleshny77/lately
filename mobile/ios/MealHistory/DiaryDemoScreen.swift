@@ -13,6 +13,22 @@ fileprivate struct DiaryEntryDraft {
     var hasText: Bool { text.unicodeScalars.contains { !$0.properties.isWhitespace } }
 }
 
+fileprivate struct DiaryClarificationDraft {
+    let entryID: String
+    var text = ""
+    var command: DiaryClarificationCommand?
+    var message: String?
+
+    var hasText: Bool { text.unicodeScalars.contains { !$0.properties.isWhitespace } }
+}
+
+fileprivate struct DiaryClarificationRefresh {
+    enum Phase { case reading, loaded, failed }
+
+    let entryID: String
+    var phase: Phase = .reading
+}
+
 @MainActor
 @Observable
 final class DiaryDemo {
@@ -27,11 +43,15 @@ final class DiaryDemo {
     private(set) var message: String?
     private(set) var detailGeneration = 0
     fileprivate var entryDraft: DiaryEntryDraft?
+    fileprivate var clarificationDraft: DiaryClarificationDraft?
+    fileprivate var clarificationRefresh: DiaryClarificationRefresh?
     var path: [String] = [] {
         didSet {
             if oldValue != path {
                 detailGeneration += 1
                 entryDraft = nil
+                clarificationDraft = nil
+                clarificationRefresh = nil
             }
         }
     }
@@ -101,6 +121,8 @@ final class DiaryDemo {
     private func clear() {
         generation += 1
         entryDraft = nil
+        clarificationDraft = nil
+        clarificationRefresh = nil
         path = []
         days = []
         nextBefore = nil
@@ -193,6 +215,8 @@ private struct DiaryDayScreen: View {
     private enum Request: Equatable {
         case entries
         case sendEntry
+        case sendClarification
+        case readClarification
         case saveTitle(String)
         case readTitle
     }
@@ -238,6 +262,7 @@ private struct DiaryDayScreen: View {
     @State private var titleObserved: Bool?
     @FocusState private var titleFocused: Bool
     @FocusState private var entryFocused: Bool
+    @FocusState private var clarificationFocused: Bool
 
     @MainActor
     init(diary: DiaryDemo, date: String, signOut: @escaping () -> Void) {
@@ -248,6 +273,14 @@ private struct DiaryDayScreen: View {
     }
 
     private var request: Request? { activeRequest ?? pendingRequest?.action }
+    private var clarificationPending: Bool {
+        diary.clarificationDraft != nil || diary.clarificationRefresh?.phase == .failed
+    }
+
+    private var canStartEditor: Bool {
+        loadedEntries && request == nil && !editing && diary.entryDraft == nil && !clarificationPending
+    }
+
     private var isSaving: Bool {
         if case .saveTitle? = request { return true }
         return false
@@ -287,6 +320,7 @@ private struct DiaryDayScreen: View {
                                 .accessibilityIdentifier("diary.event.\(entry.id).\(index)")
                         }
                     }
+                    clarificationControls(for: entry.id)
                 }
             }
             if request == .entries {
@@ -294,7 +328,7 @@ private struct DiaryDayScreen: View {
             } else if let entriesMessage {
                 Text(entriesMessage)
                 Button("Повторить") { enqueue(.entries) }
-                    .disabled(request != nil)
+                    .disabled(request != nil || clarificationPending)
             } else if nextAfter != nil {
                 Button {
                     enqueue(.entries)
@@ -303,7 +337,7 @@ private struct DiaryDayScreen: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                 }
-                .disabled(request != nil)
+                .disabled(request != nil || clarificationPending)
                 .accessibilityIdentifier("diary.entries.more")
             } else if loadedEntries && visibleEntries.isEmpty {
                 Text("За этот день нет записей.")
@@ -319,21 +353,23 @@ private struct DiaryDayScreen: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Изменить заголовок", systemImage: "pencil") {
+                    guard canStartEditor else { return }
                     draft = title ?? ""
                     titleNotice = nil
                     titleObserved = nil
                     editing = true
                 }
-                .disabled(!loadedEntries || request != nil || editing || diary.entryDraft != nil)
+                .disabled(!canStartEditor)
                 .accessibilityIdentifier("diary.title.edit")
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Добавить запись", systemImage: "plus") {
+                    guard canStartEditor else { return }
                     entrySaved = false
                     diary.entryDraft = DiaryEntryDraft()
                 }
                 .labelStyle(.iconOnly)
-                .disabled(!loadedEntries || request != nil || editing || diary.entryDraft != nil)
+                .disabled(!canStartEditor)
                 .accessibilityIdentifier("diary.entry.add")
             }
         }
@@ -388,6 +424,93 @@ private struct DiaryDayScreen: View {
         guard let draft = diary.entryDraft, draft.hasText else { return }
         entryFocused = false
         enqueue(.sendEntry)
+    }
+
+    @ViewBuilder
+    private func clarificationControls(for entryID: String) -> some View {
+        if let editor = diary.clarificationDraft, editor.entryID == entryID {
+            clarificationEditor(editor)
+        } else {
+            if let refresh = diary.clarificationRefresh, refresh.entryID == entryID {
+                Text("Уточнение сохранено.")
+                    .accessibilityIdentifier("diary.clarification.saved")
+                if refresh.phase == .reading {
+                    ProgressView("Чтение событий…")
+                        .accessibilityIdentifier("diary.clarification.reading")
+                } else if refresh.phase == .failed {
+                    Text("Не удалось перечитать события.")
+                        .accessibilityIdentifier("diary.clarification.refreshFailed")
+                    Button {
+                        enqueue(.readClarification)
+                    } label: {
+                        Text("Перечитать события")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(request != nil)
+                    .accessibilityIdentifier("diary.clarification.reload")
+                }
+            }
+            Button {
+                guard canStartEditor else { return }
+                diary.clarificationRefresh = nil
+                diary.clarificationDraft = DiaryClarificationDraft(entryID: entryID)
+            } label: {
+                Text("Добавить уточнение")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .disabled(!canStartEditor)
+            .accessibilityIdentifier("diary.clarification.add.\(entryID)")
+        }
+    }
+
+    private func clarificationEditor(_ editor: DiaryClarificationDraft) -> some View {
+        VStack(alignment: .leading) {
+            TextField("Подтверждённое событие", text: Binding(
+                get: { diary.clarificationDraft?.text ?? "" },
+                set: { value in
+                    guard request == nil, var current = diary.clarificationDraft,
+                        current.entryID == editor.entryID, current.command == nil else { return }
+                    current.text = value
+                    current.message = nil
+                    diary.clarificationDraft = current
+                }
+            ), axis: .vertical)
+            .lineLimit(2...4)
+            .focused($clarificationFocused)
+            .disabled(request != nil || editor.command != nil)
+            .accessibilityIdentifier("diary.clarification.field")
+
+            if request == .sendClarification {
+                ProgressView("Сохранение уточнения…")
+                    .accessibilityIdentifier("diary.clarification.saving")
+            } else if editor.command != nil {
+                Text("Сохранение уточнения не подтверждено.")
+                    .accessibilityIdentifier("diary.clarification.unconfirmed")
+                Button("Повторить сохранение уточнения", action: submitClarification)
+                    .disabled(request != nil)
+                    .accessibilityIdentifier("diary.clarification.retry")
+            } else {
+                if let message = editor.message { Text(message) }
+                Button("Сохранить уточнение", action: submitClarification)
+                    .disabled(request != nil || !editor.hasText)
+                    .accessibilityIdentifier("diary.clarification.save")
+                Button("Отмена", role: .cancel) {
+                    guard request == nil, diary.clarificationDraft?.entryID == editor.entryID,
+                        diary.clarificationDraft?.command == nil else { return }
+                    diary.clarificationDraft = nil
+                }
+                .disabled(request != nil)
+            }
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func submitClarification() {
+        guard diary.clarificationDraft?.hasText == true else { return }
+        clarificationFocused = false
+        enqueue(.sendClarification)
     }
 
     private var titleEditor: some View {
@@ -456,7 +579,7 @@ private struct DiaryDayScreen: View {
     }
 
     private func enqueue(_ request: Request) {
-        guard self.request == nil else { return }
+        guard self.request == nil, request != .entries || !clarificationPending else { return }
         pendingRequest = PendingRequest(request, diary: diary)
         requestID += 1
     }
@@ -480,6 +603,10 @@ private struct DiaryDayScreen: View {
             await readDay(client: client, titleOnly: action == .readTitle, isCurrent: isCurrent)
         case .sendEntry:
             await sendEntry(client: client, isCurrent: isCurrent)
+        case .sendClarification:
+            await sendClarification(client: client, isCurrent: isCurrent)
+        case .readClarification:
+            await readClarification(client: client, isCurrent: isCurrent)
         case let .saveTitle(value):
             await saveTitle(value, client: client, isCurrent: isCurrent)
         }
@@ -561,6 +688,88 @@ private struct DiaryDayScreen: View {
             draft.command = command
             diary.entryDraft = draft
         }
+    }
+
+    private func sendClarification(client: HistoryClient, isCurrent: () -> Bool) async {
+        guard isCurrent(), var editor = diary.clarificationDraft else { return }
+        let command: DiaryClarificationCommand
+        if let prepared = editor.command {
+            command = prepared
+        } else {
+            let preparation = try? await client.prepareDiaryClarification(
+                date: date, entryId: editor.entryID, clarificationId: UUID().uuidString.lowercased(), event: editor.text
+            )
+            guard isCurrent() else { return }
+            switch preparation {
+            case let ready as DiaryClarificationPreparationResult.Ready:
+                command = ready.command
+            case is DiaryClarificationPreparationResult.AuthRequired:
+                diary.requireSignIn()
+                return
+            default:
+                editor.message = "Не удалось подготовить уточнение. Проверьте текст."
+                diary.clarificationDraft = editor
+                return
+            }
+        }
+
+        let result = try? await client.sendDiaryClarification(command: command)
+        guard isCurrent() else { return }
+        switch result {
+        case is DiaryClarificationResult.Accepted:
+            diary.clarificationDraft = nil
+            diary.clarificationRefresh = DiaryClarificationRefresh(entryID: editor.entryID)
+            await readClarification(client: client, isCurrent: isCurrent)
+        case is DiaryClarificationResult.AuthRequired, is DiaryClarificationResult.StaleCommand:
+            diary.requireSignIn()
+        case is DiaryClarificationResult.Unavailable:
+            editor.command = nil
+            editor.message = "Эта запись недоступна."
+            diary.clarificationDraft = editor
+        case is DiaryClarificationResult.InvalidRequest, is DiaryClarificationResult.IdReused:
+            editor.command = nil
+            editor.message = "Сервер отклонил уточнение. Проверьте текст и сохраните снова."
+            diary.clarificationDraft = editor
+        default:
+            editor.command = command
+            diary.clarificationDraft = editor
+        }
+    }
+
+    private func readClarification(client: HistoryClient, isCurrent: () -> Bool) async {
+        guard isCurrent(), var refresh = diary.clarificationRefresh else { return }
+        refresh.phase = .reading
+        diary.clarificationRefresh = refresh
+        let entryID = refresh.entryID
+        // Start just before the chosen entry without disturbing the current page or its cursor.
+        var after = visibleEntries.lazy.map(\.id).filter { $0 < entryID }.max()
+        while isCurrent() {
+            let result = try? await client.diaryDay(date: date, after: after, limit: diaryPageSize)
+            guard isCurrent() else { return }
+            if result is DiaryDayResult.AuthRequired {
+                diary.requireSignIn()
+                return
+            }
+            guard let loaded = result as? DiaryDayResult.Loaded else { break }
+            if let updated = loaded.page.entries.first(where: { $0.id == entryID }) {
+                if let index = entries.firstIndex(where: { $0.id == entryID }) {
+                    entries[index] = updated
+                }
+                if let index = acceptedEntries.firstIndex(where: { $0.id == entryID }) {
+                    acceptedEntries[index] = updated
+                }
+                title = loaded.page.title
+                diary.updateTitle(title, for: date)
+                refresh.phase = .loaded
+                diary.clarificationRefresh = refresh
+                return
+            }
+            guard let next = loaded.page.nextAfter, next < entryID else { break }
+            after = next
+        }
+        guard isCurrent() else { return }
+        refresh.phase = .failed
+        diary.clarificationRefresh = refresh
     }
 
     private func saveTitle(_ value: String, client: HistoryClient, isCurrent: () -> Bool) async {
