@@ -540,6 +540,147 @@ final class DemoHistoryTests: XCTestCase {
         throw EntryRelayError(message)
     }
 
+    @MainActor
+    func testReadsHabitWeekAndDiscardsLateHistory() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_HABIT_WEEK_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_HABIT_WEEK_FIXTURE=1 для проверки привычек")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace,
+            "LATELY_IOS_HABIT_TODAY": "2025-01-01",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+
+        let simple = "40000000-0000-4000-8000-000000000001"
+        let compound = "40000000-0000-4000-8000-000000000002"
+        let dates = ["2024-12-30", "2024-12-31", "2025-01-01", "2025-01-02", "2025-01-03", "2025-01-04", "2025-01-05"]
+        let elements = app.descendants(matching: .any)
+        let empty = elements["habit.empty"].firstMatch
+        let signIn = app.textFields["login.endpoint"]
+
+        func select(_ id: String) throws {
+            let row = elements["habit.item.\(id)"].firstMatch
+            guard row.waitForExistence(timeout: 10) else { throw EntryRelayError("Привычка не появилась в списке") }
+            row.tap()
+            let week = elements["habit.week.\(id)"].firstMatch
+            guard week.waitForExistence(timeout: 5) else { throw EntryRelayError("Неделя привычки не открылась") }
+        }
+
+        func goBack(from name: String) throws {
+            let back = app.navigationBars[name].buttons["BackButton"]
+            guard back.exists else { throw EntryRelayError("Кнопка возврата из недели не найдена") }
+            back.tap()
+        }
+
+        func verifyWeek(counts: [String], goal: String?) throws {
+            let first = elements["habit.day.\(dates[0])"].firstMatch
+            guard first.waitForExistence(timeout: 10) else { throw EntryRelayError("Первая дата недели не появилась") }
+            for (date, count) in zip(dates, counts) {
+                let day = elements["habit.day.\(date)"].firstMatch
+                if !day.exists { try scrollToDiaryRow(day, in: app) }
+                XCTAssertTrue(day.exists, "Нет строки \(date)")
+                XCTAssertEqual(app.staticTexts["habit.count.\(date)"].label, count)
+                let dailyGoal = app.staticTexts["habit.goal.\(date)"]
+                if let goal {
+                    XCTAssertEqual(dailyGoal.label, goal)
+                } else {
+                    XCTAssertFalse(dailyGoal.exists)
+                }
+            }
+        }
+
+        try openHabits(in: app)
+        guard empty.waitForExistence(timeout: 8) else { throw EntryRelayError("Пустой список привычек не появился") }
+        _ = try await habitFixtureRequest(endpoint, action: "seed", method: "POST", status: 204)
+        let close = app.buttons["habit.close"]
+        close.tap()
+        guard close.waitForNonExistence(timeout: 5) else { throw EntryRelayError("Экран привычек не закрылся") }
+        try openHabits(in: app)
+        let more = app.buttons["habit.list.more"]
+        guard more.waitForExistence(timeout: 10) else { throw EntryRelayError("Нет продолжения списка привычек") }
+        XCTAssertFalse(elements["habit.item.\(compound)"].firstMatch.exists)
+        more.tap()
+        guard elements["habit.item.\(compound)"].firstMatch.waitForExistence(timeout: 5) else {
+            throw EntryRelayError("Следующая страница привычек не загрузилась")
+        }
+
+        try select(simple)
+        try verifyWeek(counts: ["0", "2", "0", "0", "1", "0", "0"], goal: nil)
+        try goBack(from: "Витамины")
+
+        _ = try await habitFixtureRequest(endpoint, action: "hold/\(simple)", method: "POST", status: 204)
+        try select(simple)
+        XCTAssertTrue(elements["habit.week.loading"].firstMatch.waitForExistence(timeout: 5))
+        try await waitForHabitFixture(endpoint) { $0.waiting }
+        try goBack(from: "Витамины")
+        try select(compound)
+        let loadedCount = app.staticTexts["habit.count.2025-01-01"]
+        if loadedCount.exists { XCTAssertEqual(loadedCount.label, "1") }
+        let waiting = try await habitFixtureRequest(endpoint, action: "status", status: 200)
+        XCTAssertFalse(try JSONDecoder().decode(EntryRelayStatus.self, from: waiting).completed)
+        _ = try await habitFixtureRequest(endpoint, action: "release", method: "POST", status: 204)
+        try await waitForHabitFixture(endpoint) { $0.completed }
+        try verifyWeek(counts: ["0", "0", "1", "0", "0", "2", "0"], goal: "2")
+        XCTAssertFalse(elements["habit.week.\(simple)"].firstMatch.exists)
+        try goBack(from: "Зубы")
+
+        _ = try await habitFixtureRequest(endpoint, action: "hold/\(compound)", method: "POST", status: 204)
+        try select(compound)
+        try await waitForHabitFixture(endpoint) { $0.waiting }
+        let logout = app.navigationBars["Зубы"].buttons["habit.signOut"]
+        guard logout.exists else { throw EntryRelayError("Кнопка выхода из недели не найдена") }
+        logout.tap()
+        XCTAssertTrue(elements["habit.week.\(compound)"].firstMatch.waitForNonExistence(timeout: 4))
+        let held = try await habitFixtureRequest(endpoint, action: "status", status: 200)
+        XCTAssertFalse(try JSONDecoder().decode(EntryRelayStatus.self, from: held).completed)
+        _ = try await habitFixtureRequest(endpoint, action: "release", method: "POST", status: 204)
+        try await waitForHabitFixture(endpoint) { $0.completed }
+        XCTAssertTrue(signIn.waitForExistence(timeout: 15))
+        XCTAssertFalse(elements["habit.list"].firstMatch.exists)
+        XCTAssertFalse(elements["habit.week.\(compound)"].firstMatch.exists)
+    }
+
+    @MainActor
+    private func openHabits(in app: XCUIApplication) throws {
+        let actions = app.buttons["history.actions"]
+        let open = app.buttons["habit.open"]
+        let close = app.buttons["habit.close"]
+        guard actions.waitForExistence(timeout: 5) else { throw EntryRelayError("Меню «Действия» не найдено") }
+        actions.tap()
+        if !open.waitForExistence(timeout: 3), dismissSavePasswordPrompt(in: app, installMonitor: false) {
+            actions.tap()
+        }
+        guard open.waitForExistence(timeout: 4) else { throw EntryRelayError("Пункт «Привычки» не появился") }
+        open.tap()
+        guard close.waitForExistence(timeout: 5) else { throw EntryRelayError("Экран привычек не открылся") }
+    }
+
+    private func habitFixtureRequest(
+        _ endpoint: DiaryEndpoint, action: String, method: String = "GET", status: Int
+    ) async throws -> Data {
+        try await fixtureRequest(endpoint, path: "/__habit_smoke/\(action)", method: method, status: status)
+    }
+
+    private func waitForHabitFixture(
+        _ endpoint: DiaryEndpoint, until ready: (EntryRelayStatus) -> Bool
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(8)
+        repeat {
+            let data = try await habitFixtureRequest(endpoint, action: "status", status: 200)
+            if ready(try JSONDecoder().decode(EntryRelayStatus.self, from: data)) { return }
+            try await Task.sleep(for: .milliseconds(100))
+        } while clock.now < deadline
+        throw EntryRelayError("Стенд не подтвердил состояние отложенного чтения")
+    }
+
     private struct EntryRelayStatus: Decodable {
         let waiting: Bool
         let completed: Bool
@@ -565,7 +706,13 @@ final class DemoHistoryTests: XCTestCase {
     private func entryRelayRequest(
         _ endpoint: DiaryEndpoint, path: String, method: String, status: Int
     ) async throws -> Data {
-        guard let url = URL(string: "\(endpoint.address)/__entry_smoke/\(path)") else {
+        try await fixtureRequest(endpoint, path: "/__entry_smoke/\(path)", method: method, status: status)
+    }
+
+    private func fixtureRequest(
+        _ endpoint: DiaryEndpoint, path: String, method: String, status: Int
+    ) async throws -> Data {
+        guard let url = URL(string: "\(endpoint.address)\(path)") else {
             throw EntryRelayError("Некорректный адрес стенда")
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
@@ -614,7 +761,7 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
-    private func signInAndOpenDiary(in app: XCUIApplication, endpoint: DiaryEndpoint) {
+    private func signInToDemo(in app: XCUIApplication, endpoint: DiaryEndpoint) {
         let address = app.textFields["login.endpoint"]
         XCTAssertTrue(address.waitForExistence(timeout: 10))
         if let previous = address.value as? String, previous != endpoint.address {
@@ -628,9 +775,15 @@ final class DemoHistoryTests: XCTestCase {
         credential.typeText(endpoint.credential)
         app.buttons["login.submit"].tap()
 
-        let open = app.buttons["diary.open"]
-        XCTAssertTrue(open.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["history.actions"].waitForExistence(timeout: 15))
         dismissSavePasswordPrompt(in: app)
+    }
+
+    @MainActor
+    private func signInAndOpenDiary(in app: XCUIApplication, endpoint: DiaryEndpoint) {
+        signInToDemo(in: app, endpoint: endpoint)
+        let open = app.buttons["diary.open"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
         tapDiaryElement(open, in: app)
 
         let diary = app.buttons["diary.close"]

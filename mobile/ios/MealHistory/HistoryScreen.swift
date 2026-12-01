@@ -14,12 +14,18 @@ struct HistoryScreen: View {
             )) {
                 DiaryDemoScreen(presenter: presenter)
             }
+            .fullScreenCover(isPresented: Binding(
+                get: { presenter.habitWeek.isPresented },
+                set: { if !$0 { presenter.habitWeek.close() } }
+            )) {
+                HabitWeekDemoScreen(presenter: presenter)
+            }
         #endif
     }
 
     private var needsSignIn: Bool {
         #if DEBUG
-        presenter.needsSignIn || presenter.diary.needsSignIn
+        presenter.needsSignIn || presenter.diary.needsSignIn || presenter.habitWeek.needsSignIn
         #else
         presenter.needsSignIn
         #endif
@@ -60,6 +66,12 @@ struct HistoryScreen: View {
                             if needsSignIn {
                                 Button("Войти снова") { presentsSignIn = true }
                             }
+                            #if DEBUG
+                            if !needsSignIn {
+                                Button("Привычки", systemImage: "list.bullet") { presenter.habitWeek.open() }
+                                    .accessibilityIdentifier("habit.open")
+                            }
+                            #endif
                             Button("Обновить", systemImage: "arrow.clockwise") {
                                 Task { await presenter.refresh() }
                             }
@@ -69,6 +81,9 @@ struct HistoryScreen: View {
                         } label: {
                             Label("Действия", systemImage: "ellipsis.circle")
                         }
+                        #if DEBUG
+                        .accessibilityIdentifier("history.actions")
+                        #endif
                         .disabled(presenter.isBusy)
                     }
                 }
