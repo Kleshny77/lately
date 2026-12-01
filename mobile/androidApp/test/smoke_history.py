@@ -217,6 +217,7 @@ def smoke_habits(serial, port, credential):
         try:
             run_habit_test(serial, relay_port, credential, "readsTwoWeeksAndDiscardsResponsesAfterLeaving")
             relay.verify()
+            part_ids = relay.seeded_part_ids
         finally:
             print("Habit relay: list page sizes", [size for _, size in relay.list_reads],
                   "history statuses", [status for _, _, status in relay.history_reads],
@@ -233,6 +234,17 @@ def smoke_habits(serial, port, credential):
                   "GET statuses", [status for _, _, status in relay.history_reads],
                   "released replies", len(relay.released))
     print("Android habit mark verified: three distinct marks, exact retry, read-only recovery and sign-out.")
+
+    with habit_relay(port, request, credential, part_ids=part_ids) as (relay_port, relay):
+        try:
+            run_habit_test(serial, relay_port, credential, "marksHabitPartsAndRefreshesTheWeekAfterClosing")
+            relay.verify_part_marks()
+        finally:
+            print("Habit part relay: PUT statuses", [status for _, _, status in relay.mark_writes],
+                  "dropped replies", relay.mark_replies_dropped,
+                  "reading sequence", [(path.rsplit("/", 1)[-1], status) for path, _, status in relay.part_reads],
+                  "released replies", len(relay.released))
+    print("Android habit parts verified: two distinct parts, exact retry, read-only recovery and close.")
 
 
 def run_habit_test(serial, relay_port, credential, method):

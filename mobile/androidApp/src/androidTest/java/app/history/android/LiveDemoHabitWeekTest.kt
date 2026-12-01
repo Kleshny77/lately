@@ -96,7 +96,73 @@ class LiveDemoHabitWeekTest {
         signOutBeforeReply(origin, SIMPLE_ID)
     }
 
-    private fun withDemo(test: (String) -> Unit) {
+    @Test
+    fun marksHabitPartsAndRefreshesTheWeekAfterClosing() = withDemo(today = PART_MARK_DATE) { origin ->
+        val parts = request(origin, "parts", "GET") { connection ->
+            check(connection.responseCode == 200) { "Could not read the habit part IDs" }
+            JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+        }
+        val morning = parts.getString("morning")
+        val evening = parts.getString("evening")
+        val morningButton = "habit_part_mark_$morning"
+        val eveningButton = "habit_part_mark_$evening"
+        val morningDone = "habit_part_completed_$morning"
+        val eveningDone = "habit_part_completed_$evening"
+
+        selectHabit(SIMPLE_ID)
+        await("The simple mark did not appear") { hasTag("habit_mark") }
+        node("habit_parts_open").assertDoesNotExist()
+        node("habit_back").performClick()
+
+        openSecondPage()
+        selectHabit(COMPOUND_ID)
+        await("The parts action did not appear") { hasTag("habit_parts_open") }
+        verifyCount(COMPOUND_ID, PART_MARK_COUNT, "0")
+        showInWeek(COMPOUND_ID, TODAY_COUNT).assertTextEquals("1")
+        showInWeek(COMPOUND_ID, "habit_parts_open").assertIsEnabled().performClick()
+        await("Both available parts did not load") { hasTag(morningButton) && hasTag(eveningButton) }
+        showInWeek(COMPOUND_ID, "habit_part_$morning").assertTextEquals("Утро")
+        val eveningLabel = showInWeek(COMPOUND_ID, "habit_part_$evening").assertTextEquals("Вечер")
+        check(node("habit_part_$morning").fetchSemanticsNode().boundsInRoot.top <
+            eveningLabel.fetchSemanticsNode().boundsInRoot.top) { "Habit parts are out of order" }
+
+        showInWeek(COMPOUND_ID, morningButton).assertIsEnabled().performClick()
+        await("The lost reply did not leave a pending part mark") { hasTag("habit_part_mark_unconfirmed") }
+        node(morningDone).assertDoesNotExist()
+        node("habit_part_mark_reload").assertDoesNotExist()
+        post(origin, "allow_retry")
+        showInWeek(COMPOUND_ID, "habit_part_mark_retry").performClick()
+        await("The failed part read did not offer read-only recovery") { hasTag("habit_part_mark_refresh_failed") }
+        showInWeek(COMPOUND_ID, "habit_part_mark_saved").assertIsDisplayed()
+        node("habit_part_mark_retry").assertDoesNotExist()
+
+        showInWeek(COMPOUND_ID, "habit_part_mark_reload").performClick()
+        await("The recorded part did not refresh") { hasTag(morningDone) }
+        node(morningButton).assertDoesNotExist()
+        verifyCount(COMPOUND_ID, PART_MARK_COUNT, "1")
+        showInWeek(COMPOUND_ID, TODAY_COUNT).assertTextEquals("1")
+        showInWeek(COMPOUND_ID, eveningButton).assertIsEnabled().performClick()
+
+        withHeldReply(origin) {
+            node(eveningDone).assertDoesNotExist()
+            showInWeek(COMPOUND_ID, PART_MARK_COUNT).assertTextEquals("1")
+            showInWeek(COMPOUND_ID, "habit_parts_close").performClick()
+            await("The fresh week did not return after closing parts", timeout = 8_000) {
+                hasTag("habit_parts_open") && !hasTag("habit_parts_close")
+            }
+            verifyCount(COMPOUND_ID, PART_MARK_COUNT, "2", timeout = 4_000)
+        }
+        showInWeek(COMPOUND_ID, TODAY_COUNT).assertTextEquals("1")
+        showInWeek(COMPOUND_ID, "habit_parts_open").assertIsDisplayed()
+        node("habit_parts_close").assertDoesNotExist()
+        node(eveningDone).assertDoesNotExist()
+        node("habit_parts_open").performClick()
+        await("Reopened parts did not show both recorded marks") { hasTag(morningDone) && hasTag(eveningDone) }
+        node(morningButton).assertDoesNotExist()
+        node(eveningButton).assertDoesNotExist()
+    }
+
+    private fun withDemo(today: String = "2025-01-01", test: (String) -> Unit) {
         val args = InstrumentationRegistry.getArguments()
         val suppliedOrigin = args.getString("habit_origin")
         assumeTrue("Live demo requires habit_origin", suppliedOrigin != null)
@@ -109,7 +175,7 @@ class LiveDemoHabitWeekTest {
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val intent = Intent(context, MainActivity::class.java)
-            .putExtra("app.history.android.HABIT_DEMO_TODAY", "2025-01-01")
+            .putExtra("app.history.android.HABIT_DEMO_TODAY", today)
         ActivityScenario.launch<MainActivity>(intent).use {
             signIn(origin, credential)
             openHabits()
@@ -126,9 +192,15 @@ class LiveDemoHabitWeekTest {
 
     private fun verifyToday(habitId: String, count: String) {
         await("The day did not load") { hasTag(TODAY_COUNT) }
-        showInWeek(habitId, TODAY_COUNT)
-        val result = hasTestTag(TODAY_COUNT) and hasText(count)
-        await("The count did not become $count") { compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty() }
+        verifyCount(habitId, TODAY_COUNT, count)
+    }
+
+    private fun verifyCount(habitId: String, tag: String, count: String, timeout: Long = 15_000) {
+        showInWeek(habitId, tag)
+        val result = hasTestTag(tag) and hasText(count)
+        await("The count did not become $count", timeout) {
+            compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty()
+        }
     }
 
     private fun showInWeek(habitId: String, tag: String) = node(tag).also {
@@ -246,6 +318,8 @@ class LiveDemoHabitWeekTest {
         const val SIMPLE_ID = "40000000-0000-4000-8000-000000000001"
         const val COMPOUND_ID = "40000000-0000-4000-8000-000000000002"
         const val TODAY_COUNT = "habit_count_2025-01-01"
+        const val PART_MARK_DATE = "2025-01-02"
+        const val PART_MARK_COUNT = "habit_count_$PART_MARK_DATE"
         const val NEIGHBOR_COUNT = "habit_count_2024-12-31"
         val DATES = listOf("2024-12-30", "2024-12-31", "2025-01-01", "2025-01-02", "2025-01-03", "2025-01-04", "2025-01-05")
     }
