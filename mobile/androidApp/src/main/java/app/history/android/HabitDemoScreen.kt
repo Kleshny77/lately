@@ -22,16 +22,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import app.history.core.HabitKind
 
 @Composable
 internal fun HabitDemoScreen(modifier: Modifier, habits: HabitDemoState, presenter: HistoryViewModel) {
     val week = habits.week
-    if (week == null) {
-        HabitList(modifier, habits, presenter)
-    } else {
-        HabitWeek(modifier, week, presenter)
+    val month = habits.month
+    when {
+        week != null -> HabitWeek(modifier, week, presenter)
+        month != null -> HabitMonth(modifier, month, presenter)
+        else -> HabitList(modifier, habits, presenter)
     }
 }
 
@@ -181,6 +183,30 @@ private fun HabitCreationActions(draft: HabitCreationDraft, presenter: HistoryVi
 
 @Composable
 private fun HabitWeek(modifier: Modifier, week: HabitWeekState, presenter: HistoryViewModel) {
+    Column(modifier) {
+        if (week.isCurrent) {
+            TextButton(
+                onClick = presenter::openHabitMonth,
+                enabled = week.canOpenMonth,
+                modifier = Modifier.padding(horizontal = 16.dp).testTag("habit_month_open"),
+            ) {
+                Text(stringResource(R.string.habit_month_open))
+            }
+        } else {
+            CurrentHabitWeekButton("habit_selected_week_current", presenter::returnToCurrentHabitWeek)
+            week.window?.let {
+                HabitRange(
+                    it.from, it.to,
+                    Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("habit_selected_week_range"),
+                )
+            }
+        }
+        HabitWeekDays(Modifier.weight(1f).fillMaxWidth(), week, presenter)
+    }
+}
+
+@Composable
+private fun HabitWeekDays(modifier: Modifier, week: HabitWeekState, presenter: HistoryViewModel) {
     LazyColumn(modifier.testTag("habit_week_${week.habit.id}")) {
         val error = week.error
         if (week.habit.kind == HabitKind.SIMPLE && (week.canMark || week.mark != null)) {
@@ -228,6 +254,61 @@ private fun HabitWeek(modifier: Modifier, week: HabitWeekState, presenter: Histo
             }
         }
     }
+}
+
+@Composable
+private fun HabitMonth(modifier: Modifier, month: HabitMonthState, presenter: HistoryViewModel) {
+    Column(modifier) {
+        CurrentHabitWeekButton("habit_month_current", presenter::returnToCurrentHabitWeek)
+        HabitRange(
+            month.window.from, month.window.to,
+            Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("habit_month_range"),
+        )
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("habit_month")) {
+            val error = month.error
+            when {
+                month.loading -> item {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_month_loading"))
+                }
+                error == R.string.habit_week_unavailable -> item {
+                    Text(
+                        stringResource(R.string.habit_week_unavailable),
+                        Modifier.padding(16.dp).testTag("habit_month_unavailable"),
+                    )
+                }
+                error != null -> item {
+                    HabitReadError(error, "habit_month_error", "habit_month_retry", presenter::loadHabitMonth)
+                }
+                else -> items(month.weeks, key = { it.firstDay }) { week ->
+                    val firstDay = week.firstDay
+                    Column(
+                        Modifier.fillMaxWidth().testTag("habit_month_week_$firstDay")
+                            .clickable(role = Role.Button) { presenter.openHabitMonthWeek(firstDay) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        HabitRange(firstDay, week.lastDay, Modifier.testTag("habit_month_week_range_$firstDay"))
+                        HabitDayValue(R.string.habit_count, week.completedCount.toString(), "habit_month_week_count_$firstDay")
+                        week.goalTotal?.let { goal ->
+                            HabitDayValue(R.string.habit_goal, goal, "habit_month_week_goal_$firstDay")
+                        }
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CurrentHabitWeekButton(tag: String, onClick: () -> Unit) {
+    TextButton(onClick = onClick, modifier = Modifier.padding(horizontal = 16.dp).testTag(tag)) {
+        Text(stringResource(R.string.habit_week_current))
+    }
+}
+
+@Composable
+private fun HabitRange(firstDay: String, lastDay: String, modifier: Modifier) {
+    Text(stringResource(R.string.habit_range, firstDay, lastDay), modifier, style = MaterialTheme.typography.titleSmall)
 }
 
 private fun LazyListScope.habitParts(habitId: String, parts: HabitPartsState, presenter: HistoryViewModel) {

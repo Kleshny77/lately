@@ -66,6 +66,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     val history = screen.history
     val diary = if (BuildConfig.DEBUG) screen.diary else null
     val habits = if (BuildConfig.DEBUG) screen.habits else null
+    val detailHabit = habits?.detailHabit
     val meals = history?.meals.orEmpty()
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var renewing by rememberSaveable { mutableStateOf(false) }
@@ -100,7 +101,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                     val title = when {
                         diary?.detail != null -> diary.detail.date
                         diary != null -> stringResource(R.string.diary_title)
-                        habits?.week != null -> habits.week.habit.name
+                        detailHabit != null -> detailHabit.name
                         habits != null -> stringResource(R.string.habit_title)
                         selected != null && showingHistory -> stringResource(R.string.meal_title)
                         showingHistory -> stringResource(R.string.history_title)
