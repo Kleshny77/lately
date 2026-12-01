@@ -767,6 +767,128 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testReadsHabitYearAndDrillsDownToWeek() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_HABIT_YEAR_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_HABIT_YEAR_FIXTURE=1 для проверки года привычки")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_HABIT_YEAR_URL", key: "LATELY_IOS_HABIT_YEAR_KEY")
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": UUID().uuidString,
+            "LATELY_IOS_HABIT_TODAY": "2025-01-01",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        try openHabits(in: app)
+
+        let habitID = "40000000-0000-4000-8000-000000000002"
+        let elements = app.descendants(matching: .any)
+        let habit = elements["habit.item.\(habitID)"].firstMatch
+        XCTAssertTrue(habit.waitForExistence(timeout: 10))
+        habit.tap()
+
+        let month = app.buttons["habit.month.open"]
+        let year = app.buttons["habit.year.open"]
+        let monthRange = app.staticTexts["habit.month.range"]
+        let yearRange = app.staticTexts["habit.year.range"]
+        let yearBar = app.navigationBars["Год"]
+        let jump = app.buttons["habit.year.currentWeek"]
+        let february = app.buttons["habit.year.month.2025-02-01"]
+        let februaryEdge = app.buttons["habit.month.week.2025-02-24"]
+
+        func checkCount(_ date: String, _ count: String) throws {
+            let day = elements["habit.day.\(date)"].firstMatch
+            if !day.exists { try scrollToDiaryRow(day, in: app) }
+            XCTAssertEqual(app.staticTexts["habit.count.\(date)"].label, count)
+        }
+
+        func checkCurrentWeek() throws {
+            XCTAssertTrue(elements["habit.day.2024-12-30"].firstMatch.waitForExistence(timeout: 10))
+            try checkCount("2025-01-01", "1")
+            XCTAssertTrue(app.buttons["habit.parts.open"].exists)
+        }
+
+        func back(from name: String) {
+            app.navigationBars[name].firstMatch.buttons["BackButton"].tap()
+        }
+
+        try checkCurrentWeek()
+        month.tap()
+        XCTAssertTrue(app.buttons["habit.month.week.2025-01-01"].waitForExistence(timeout: 10))
+        XCTAssertEqual(monthRange.label, "2025-01-01 – 2025-01-31")
+        year.tap()
+        XCTAssertTrue(elements["habit.year.error"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(jump.isHittable)
+        XCTAssertFalse(february.exists)
+        app.buttons["habit.year.retry"].tap()
+        XCTAssertTrue(february.waitForExistence(timeout: 10))
+        XCTAssertEqual(yearRange.label, "2025-01-01 – 2025-12-31")
+
+        let months = [
+            ("Январь", 3, 62), ("Февраль", 5, 56), ("Март", 1, 62),
+            ("Апрель", 0, 60), ("Май", 0, 62), ("Июнь", 0, 60),
+            ("Июль", 0, 62), ("Август", 0, 62), ("Сентябрь", 0, 60),
+            ("Октябрь", 0, 62), ("Ноябрь", 0, 60), ("Декабрь", 2, 62),
+        ]
+        for (index, expected) in months.enumerated() {
+            let firstDay = String(format: "2025-%02d-01", index + 1)
+            let cell = app.buttons["habit.year.month.\(firstDay)"]
+            if !cell.isHittable { try scrollToDiaryRow(cell, in: app) }
+            XCTAssertEqual(cell.label, expected.0)
+            XCTAssertEqual(cell.value as? String, "Отметки \(expected.1), цель \(expected.2)")
+        }
+
+        if !february.isHittable { try scrollToDiaryRow(february, in: app) }
+        february.tap()
+        XCTAssertTrue(februaryEdge.waitForExistence(timeout: 10))
+        XCTAssertEqual(monthRange.label, "2025-02-01 – 2025-02-28")
+        XCTAssertFalse(year.exists)
+        XCTAssertEqual(februaryEdge.label, "2025-02-24 – 2025-02-28")
+        XCTAssertEqual(februaryEdge.value as? String, "Отметки 2, цель 10")
+        if !februaryEdge.isHittable { try scrollToDiaryRow(februaryEdge, in: app) }
+        februaryEdge.tap()
+        let weekRange = app.staticTexts["habit.week.range"]
+        XCTAssertTrue(weekRange.waitForExistence(timeout: 10))
+        XCTAssertEqual(weekRange.label, "2025-02-24 – 2025-03-02")
+        XCTAssertTrue(elements["habit.day.2025-02-24"].firstMatch.waitForExistence(timeout: 10))
+        try checkCount("2025-02-28", "2")
+        try checkCount("2025-03-01", "1")
+        XCTAssertFalse(app.buttons["habit.parts.open"].exists)
+
+        back(from: "Зубы")
+        XCTAssertTrue(februaryEdge.waitForExistence(timeout: 10))
+        XCTAssertEqual(monthRange.label, "2025-02-01 – 2025-02-28")
+        back(from: "Месяц")
+        XCTAssertTrue(february.waitForExistence(timeout: 10))
+        back(from: "Год")
+        XCTAssertTrue(app.buttons["habit.month.week.2025-01-01"].waitForExistence(timeout: 10))
+        XCTAssertEqual(monthRange.label, "2025-01-01 – 2025-01-31")
+
+        _ = try await habitFixtureRequest(endpoint, action: "hold/year", method: "POST", status: 204)
+        year.tap()
+        try await waitForHabitFixture(endpoint) { $0.waiting }
+        XCTAssertTrue(elements["habit.year.loading"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(yearBar.exists)
+        XCTAssertTrue(jump.isHittable)
+        jump.tap()
+        guard yearBar.waitForNonExistence(timeout: 5), month.waitForExistence(timeout: 5) else {
+            throw EntryRelayError("Переход к текущей неделе ждёт ответа года")
+        }
+        _ = try await habitFixtureRequest(endpoint, action: "release", method: "POST", status: 204)
+        try await waitForHabitFixture(endpoint) { $0.completed }
+        try checkCurrentWeek()
+        XCTAssertFalse(yearRange.exists)
+        XCTAssertFalse(monthRange.exists)
+
+        app.navigationBars["Зубы"].buttons["habit.signOut"].tap()
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(elements["habit.week.\(habitID)"].firstMatch.exists)
+    }
+
+    @MainActor
     func testMarksSimpleHabitAndRetriesTheSameCompletion() async throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
