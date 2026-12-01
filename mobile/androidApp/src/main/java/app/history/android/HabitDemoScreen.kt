@@ -1,0 +1,116 @@
+package app.history.android
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+
+@Composable
+internal fun HabitDemoScreen(modifier: Modifier, habits: HabitDemoState, presenter: HistoryViewModel) {
+    val week = habits.week
+    if (week == null) {
+        HabitList(modifier, habits, presenter)
+    } else {
+        HabitWeek(modifier, week, presenter)
+    }
+}
+
+@Composable
+private fun HabitList(modifier: Modifier, habits: HabitDemoState, presenter: HistoryViewModel) {
+    LazyColumn(modifier.testTag("habit_list")) {
+        items(habits.items, key = { it.id }) { habit ->
+            ListItem(
+                modifier = Modifier.testTag("habit_item_${habit.id}")
+                    .clickable(enabled = !habits.loading) { presenter.openHabitWeek(habit.id) },
+                headlineContent = { Text(habit.name) },
+            )
+            HorizontalDivider()
+        }
+        item {
+            val error = habits.error
+            when {
+                habits.loading -> LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_list_loading"))
+                error != null -> HabitReadError(error, "habit_list_error", "habit_list_retry", presenter::loadHabitList)
+                habits.nextAfter != null -> TextButton(
+                    onClick = presenter::loadHabitList,
+                    modifier = Modifier.fillMaxWidth().testTag("habit_more"),
+                ) {
+                    Text(stringResource(R.string.habit_more))
+                }
+                habits.loaded && habits.items.isEmpty() ->
+                    Text(stringResource(R.string.habit_empty), Modifier.padding(16.dp).testTag("habit_empty"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitWeek(modifier: Modifier, week: HabitWeekState, presenter: HistoryViewModel) {
+    LazyColumn(modifier.testTag("habit_week_${week.habit.id}")) {
+        val error = week.error
+        when {
+            week.loading -> item {
+                LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_week_loading"))
+            }
+            error == R.string.habit_week_unavailable -> item {
+                Text(
+                    stringResource(R.string.habit_week_unavailable),
+                    Modifier.padding(16.dp).testTag("habit_week_unavailable"),
+                )
+            }
+            error != null -> item {
+                HabitReadError(
+                    error, "habit_week_error", "habit_week_retry",
+                    retry = if (week.window == null) null else presenter::loadHabitWeek,
+                )
+            }
+            else -> items(week.days, key = { it.firstDay }) { day ->
+                val date = day.firstDay
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Text(date, Modifier.testTag("habit_day_$date"), style = MaterialTheme.typography.titleSmall)
+                    HabitDayValue(R.string.habit_count, day.completedCount.toString(), "habit_count_$date")
+                    day.goalTotal?.let { goal ->
+                        HabitDayValue(R.string.habit_goal, goal, "habit_goal_$date")
+                    }
+                }
+                HorizontalDivider()
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitDayValue(label: Int, value: String, tag: String) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(label))
+        Text(value, Modifier.testTag(tag))
+    }
+}
+
+@Composable
+private fun HabitReadError(error: Int, errorTag: String, retryTag: String, retry: (() -> Unit)?) {
+    Column(Modifier.padding(16.dp)) {
+        val tag = if (error == R.string.habit_offline) "habit_offline" else errorTag
+        Text(stringResource(error), Modifier.testTag(tag))
+        if (retry != null) {
+            TextButton(onClick = retry, modifier = Modifier.testTag(retryTag)) {
+                Text(stringResource(R.string.habit_retry))
+            }
+        }
+    }
+}
