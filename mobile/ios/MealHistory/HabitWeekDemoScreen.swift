@@ -10,6 +10,17 @@ enum HabitReadIssue: Equatable {
     case failed
 }
 
+fileprivate struct HabitDemoRoute: Hashable {
+    enum Destination: Hashable {
+        case currentWeek
+        case month(anchor: String)
+        case week(anchor: String)
+    }
+
+    let habitID: String
+    let destination: Destination
+}
+
 fileprivate enum HabitCreationCommand {
     case simple(SimpleHabitCreationCommand)
     case compound(CompoundHabitCreationCommand)
@@ -78,6 +89,13 @@ fileprivate enum HabitMarkState {
     case refreshFailed
     case saved
     case rejected(String)
+
+    var isPending: Bool {
+        switch self {
+        case .saving, .unconfirmed, .refreshing, .refreshFailed: return true
+        case .saved, .rejected: return false
+        }
+    }
 }
 
 fileprivate struct HabitPartCommand {
@@ -132,12 +150,19 @@ struct HabitWeekRead {
     fileprivate var parts: HabitPartsRead?
 
     fileprivate var canMark: Bool {
-        guard !loading, issue == nil, !days.isEmpty else { return false }
-        switch mark {
-        case .saving, .unconfirmed, .refreshing, .refreshFailed: return false
-        default: return true
-        }
+        !loading && issue == nil && !days.isEmpty && mark?.isPending != true
     }
+
+    fileprivate var hasPendingMark: Bool {
+        mark?.isPending == true || parts?.mark?.pendingCommand != nil
+    }
+}
+
+fileprivate struct HabitMonthRead {
+    let window: HabitCalendarWindow?
+    var weeks: [HabitHistoryPeriod] = []
+    var loading = false
+    var issue: HabitReadIssue?
 }
 
 @MainActor
@@ -155,8 +180,9 @@ final class HabitWeekDemo {
     private(set) var listLoading = false
     private(set) var listIssue: HabitReadIssue?
     private(set) var week: HabitWeekRead?
+    fileprivate private(set) var month: HabitMonthRead?
     fileprivate private(set) var creation: HabitCreationDraft?
-    var path: [String] = [] {
+    fileprivate var path: [HabitDemoRoute] = [] {
         didSet {
             guard oldValue != path else { return }
             generation += 1
@@ -164,7 +190,9 @@ final class HabitWeekDemo {
             detailTask?.cancel()
             detailTask = nil
             listLoading = false
-            week = path.last.map { HabitWeekRead(habitID: $0, window: Self.todayAndWeek()?.window) }
+            week = nil
+            month = nil
+            if let route = path.last { showDetail(route) }
         }
     }
 
@@ -204,7 +232,7 @@ final class HabitWeekDemo {
     }
 
     private func isCurrent(_ selectedID: String?, _ requestGeneration: Int) -> Bool {
-        generation == requestGeneration && path.last == selectedID && isPresented && !needsSignIn && !Task.isCancelled
+        generation == requestGeneration && path.last?.habitID == selectedID && isPresented && !needsSignIn && !Task.isCancelled
     }
 
     private func clearCreation() {
@@ -323,7 +351,7 @@ final class HabitWeekDemo {
                 } else {
                     habits.insert(item, at: 0)
                 }
-                path = [item.id]
+                path = [HabitDemoRoute(habitID: item.id, destination: .currentWeek)]
             case .authRequired:
                 requireSignIn()
             case .invalid:
@@ -359,9 +387,45 @@ final class HabitWeekDemo {
         }
     }
 
-    func loadWeek(habitID: String) async {
+    fileprivate func canOpenMonth(from route: HabitDemoRoute) -> Bool {
+        // Changing the route clears the current week's state, including any mark that can still be resolved.
+        path.last == route && route.destination == .currentWeek && week?.hasPendingMark == false
+    }
+
+    fileprivate func openMonth(from route: HabitDemoRoute) {
+        guard canOpenMonth(from: route), let today = Self.todayAndWeek() else { return }
+        path.append(HabitDemoRoute(habitID: route.habitID, destination: .month(anchor: today.date)))
+    }
+
+    fileprivate func openMonthWeek(firstDay: String, from route: HabitDemoRoute) {
+        guard path.last == route, month?.weeks.contains(where: { $0.firstDay == firstDay }) == true else { return }
+        path.append(HabitDemoRoute(habitID: route.habitID, destination: .week(anchor: firstDay)))
+    }
+
+    fileprivate func openCurrentWeek(from route: HabitDemoRoute) {
+        guard path.last == route, route.destination != .currentWeek else { return }
+        path = [HabitDemoRoute(habitID: route.habitID, destination: .currentWeek)]
+    }
+
+    private func showDetail(_ route: HabitDemoRoute) {
+        switch route.destination {
+        case .currentWeek:
+            week = HabitWeekRead(habitID: route.habitID, window: Self.todayAndWeek()?.window)
+            loadWeek(route)
+        case let .week(anchor):
+            let window = HabitCalendar.shared.window(scale: .week, anchor: anchor)
+            week = HabitWeekRead(habitID: route.habitID, window: window)
+            loadWeek(route)
+        case let .month(anchor):
+            month = HabitMonthRead(window: HabitCalendar.shared.window(scale: .month, anchor: anchor))
+            loadMonth(route)
+        }
+    }
+
+    fileprivate func loadWeek(_ route: HabitDemoRoute) {
+        let habitID = route.habitID
         let requestGeneration = generation
-        guard let client, let selected = week, selected.habitID == habitID,
+        guard let client, path.last == route, let selected = week,
               !selected.loading, selected.mark == nil, selected.parts == nil,
               isCurrent(habitID, requestGeneration) else { return }
         guard let window = selected.window else {
@@ -370,7 +434,46 @@ final class HabitWeekDemo {
         }
         week?.loading = true
         week?.issue = nil
-        await readVisibleWeek(client, habitID: habitID, window: window, generation: requestGeneration)
+        detailTask = Task {
+            defer {
+                if isCurrent(habitID, requestGeneration) { detailTask = nil }
+            }
+            await readVisibleWeek(client, habitID: habitID, window: window, generation: requestGeneration)
+        }
+    }
+
+    fileprivate func loadMonth(_ route: HabitDemoRoute) {
+        let habitID = route.habitID
+        let requestGeneration = generation
+        guard let client, path.last == route, let selected = month, !selected.loading,
+              isCurrent(habitID, requestGeneration) else { return }
+        guard let window = selected.window else {
+            month?.issue = .failed
+            return
+        }
+        month?.loading = true
+        month?.issue = nil
+        detailTask = Task {
+            guard isCurrent(habitID, requestGeneration) else { return }
+            let result = try? await client.habitHistory(
+                habitId: habitID, from: window.from, to: window.to, grouping: window.grouping
+            )
+            guard isCurrent(habitID, requestGeneration) else { return }
+            detailTask = nil
+            month?.loading = false
+            switch result {
+            case let loaded as HabitHistoryResult.Loaded where Self.matchesMonth(loaded.history.periods, window: window):
+                month?.weeks = loaded.history.periods
+            case is HabitHistoryResult.AuthRequired:
+                requireSignIn()
+            case is HabitHistoryResult.Unavailable:
+                month?.issue = .unavailable
+            case is HabitHistoryResult.Offline:
+                month?.issue = .offline
+            default:
+                month?.issue = .failed
+            }
+        }
     }
 
     private func readVisibleWeek(
@@ -383,7 +486,8 @@ final class HabitWeekDemo {
     }
 
     func markToday(habitID: String) {
-        guard let client, let selected = week, selected.habitID == habitID, selected.canMark,
+        guard path.last?.destination == .currentWeek,
+              let client, let selected = week, selected.habitID == habitID, selected.canMark,
               isCurrent(habitID, generation), habits.contains(where: { $0.id == habitID && $0.kind == .simple }),
               let today = Self.todayAndWeek() else { return }
         let command = HabitCompletionCommand(
@@ -479,7 +583,8 @@ final class HabitWeekDemo {
     }
 
     func openParts(habitID: String) {
-        guard isCurrent(habitID, generation), let selected = week, selected.habitID == habitID,
+        guard path.last?.destination == .currentWeek,
+              isCurrent(habitID, generation), let selected = week, selected.habitID == habitID,
               !selected.loading, selected.issue == nil, !selected.days.isEmpty, selected.parts == nil,
               habits.contains(where: { $0.id == habitID && $0.kind == .compound }),
               let today = Self.todayAndWeek() else { return }
@@ -693,6 +798,24 @@ final class HabitWeekDemo {
         }
         return true
     }
+
+    private static func matchesMonth(_ weeks: [HabitHistoryPeriod], window: HabitCalendarWindow) -> Bool {
+        guard (4...6).contains(weeks.count), let lastMonthDay = Int(window.to.suffix(2)) else { return false }
+        var nextDay = 1
+        for week in weeks {
+            // The first and last rows can be clipped by the month even though their ISO weeks extend past it.
+            guard let full = HabitCalendar.shared.window(scale: .week, anchor: week.firstDay),
+                  week.periodStart == full.from,
+                  week.firstDay == max(window.from, full.from), week.lastDay == min(window.to, full.to),
+                  week.firstDay <= week.lastDay,
+                  Int(week.firstDay.suffix(2)) == nextDay, let lastDay = Int(week.lastDay.suffix(2)),
+                  week.completedCount >= 0, (0...(lastDay - nextDay + 1)).contains(Int(week.daysWithGoal)),
+                  (0...week.daysWithGoal).contains(week.daysMeetingGoal),
+                  (week.goalTotal == nil) == (week.daysWithGoal == 0) else { return false }
+            nextDay = lastDay + 1
+        }
+        return nextDay == lastMonthDay + 1
+    }
 }
 
 struct HabitWeekDemoScreen: View {
@@ -712,10 +835,15 @@ struct HabitWeekDemoScreen: View {
                 }
             }
             .navigationTitle("Привычки")
-            .navigationDestination(for: String.self) { habitID in
+            .navigationDestination(for: HabitDemoRoute.self) { route in
                 if demo.isPresented && !demo.needsSignIn,
-                   let habit = demo.habits.first(where: { $0.id == habitID }) {
-                    habitWeek(demo, habit: habit)
+                   let habit = demo.habits.first(where: { $0.id == route.habitID }) {
+                    switch route.destination {
+                    case .currentWeek, .week:
+                        habitWeek(demo, habit: habit, route: route)
+                    case .month:
+                        habitMonth(demo, route: route)
+                    }
                 }
             }
             .toolbar {
@@ -745,7 +873,7 @@ struct HabitWeekDemoScreen: View {
                 markAction("Добавить составную привычку", id: "habit.create.compound.open") { demo.openCreation(.compound) }
             }
             ForEach(demo.habits, id: \.id) { habit in
-                NavigationLink(value: habit.id) {
+                NavigationLink(value: HabitDemoRoute(habitID: habit.id, destination: .currentWeek)) {
                     Text(verbatim: habit.name)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -845,17 +973,22 @@ struct HabitWeekDemoScreen: View {
             .disabled(!draft.canEdit)
     }
 
-    private func habitWeek(_ demo: HabitWeekDemo, habit: HabitListEntry) -> some View {
+    private func habitWeek(_ demo: HabitWeekDemo, habit: HabitListEntry, route: HabitDemoRoute) -> some View {
         List {
-            if let week = demo.week, week.habitID == habit.id {
-                if habit.kind == .simple {
-                    markControls(demo, week: week)
-                } else if habit.kind == .compound {
-                    if let parts = week.parts {
-                        partsControls(demo, habitID: habit.id, parts: parts)
-                    } else if !week.loading && week.issue == nil && !week.days.isEmpty {
-                        markAction("Части сегодня", id: "habit.parts.open") { demo.openParts(habitID: habit.id) }
+            if demo.path.last == route, let week = demo.week {
+                if route.destination == .currentWeek {
+                    if habit.kind == .simple {
+                        markControls(demo, week: week)
+                    } else if habit.kind == .compound {
+                        if let parts = week.parts {
+                            partsControls(demo, habitID: habit.id, parts: parts)
+                        } else if !week.loading && week.issue == nil && !week.days.isEmpty {
+                            markAction("Части сегодня", id: "habit.parts.open") { demo.openParts(habitID: habit.id) }
+                        }
                     }
+                } else if let window = week.window {
+                    Text(verbatim: "\(window.from) – \(window.to)")
+                        .accessibilityIdentifier("habit.week.range")
                 }
                 if week.loading {
                     ProgressView("Загрузка недели…")
@@ -867,7 +1000,7 @@ struct HabitWeekDemoScreen: View {
                     } else {
                         Text(issue == .offline ? "Неделя недоступна без связи с сервером." : "Не удалось загрузить неделю.")
                             .accessibilityIdentifier(issue == .offline ? "habit.offline" : "habit.week.error")
-                        Button("Повторить") { Task { await demo.loadWeek(habitID: habit.id) } }
+                        Button("Повторить") { demo.loadWeek(route) }
                             .accessibilityIdentifier("habit.week.retry")
                     }
                 } else {
@@ -879,9 +1012,81 @@ struct HabitWeekDemoScreen: View {
         .navigationTitle(habit.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) { signOut }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if route.destination == .currentWeek {
+                    Button("Месяц") { demo.openMonth(from: route) }
+                        .disabled(!demo.canOpenMonth(from: route))
+                        .accessibilityIdentifier("habit.month.open")
+                }
+                signOut
+            }
+            if route.destination != .currentWeek {
+                ToolbarItem(placement: .bottomBar) {
+                    currentWeekButton(demo, from: route, id: "habit.week.current")
+                }
+            }
         }
-        .task(id: habit.id) { await demo.loadWeek(habitID: habit.id) }
+    }
+
+    private func habitMonth(_ demo: HabitWeekDemo, route: HabitDemoRoute) -> some View {
+        List {
+            if demo.path.last == route, let month = demo.month {
+                if let window = month.window {
+                    Text(verbatim: "\(window.from) – \(window.to)")
+                        .accessibilityIdentifier("habit.month.range")
+                }
+                if month.loading {
+                    ProgressView("Загрузка месяца…")
+                        .accessibilityIdentifier("habit.month.loading")
+                } else if let issue = month.issue {
+                    if issue == .unavailable {
+                        ContentUnavailableView("Привычка недоступна", systemImage: "list.bullet")
+                            .accessibilityIdentifier("habit.month.unavailable")
+                    } else {
+                        Text(issue == .offline ? "Месяц недоступен без связи с сервером." : "Не удалось загрузить месяц.")
+                            .accessibilityIdentifier("habit.month.error")
+                        Button("Повторить") { demo.loadMonth(route) }
+                            .accessibilityIdentifier("habit.month.retry")
+                    }
+                } else {
+                    ForEach(month.weeks, id: \.firstDay) { period in
+                        monthWeekRow(period) { demo.openMonthWeek(firstDay: period.firstDay, from: route) }
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("habit.month.\(route.habitID)")
+        .navigationTitle("Месяц")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { signOut }
+            ToolbarItem(placement: .bottomBar) {
+                currentWeekButton(demo, from: route, id: "habit.month.currentWeek")
+            }
+        }
+    }
+
+    private func currentWeekButton(_ demo: HabitWeekDemo, from route: HabitDemoRoute, id: String) -> some View {
+        Button("Текущая неделя") { demo.openCurrentWeek(from: route) }
+            .accessibilityIdentifier(id)
+    }
+
+    private func monthWeekRow(_ period: HabitHistoryPeriod, action: @escaping () -> Void) -> some View {
+        let range = "\(period.firstDay) – \(period.lastDay)"
+        let marks = "Отметки \(period.completedCount)"
+        let progress = period.goalTotal.map { "\(marks), цель \($0)" } ?? marks
+        return Button(action: action) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: range)
+                    .accessibilityIdentifier("habit.month.week.range.\(period.firstDay)")
+                periodTotals(period, idPrefix: "habit.month")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text(verbatim: range))
+        .accessibilityValue(Text(verbatim: progress))
+        .accessibilityIdentifier("habit.month.week.\(period.firstDay)")
     }
 
     @ViewBuilder
@@ -1010,15 +1215,19 @@ struct HabitWeekDemoScreen: View {
         return VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: date)
                 .accessibilityIdentifier("habit.day.\(date)")
-            HStack {
-                Text("Отметки")
-                Text(verbatim: String(period.completedCount))
-                    .accessibilityIdentifier("habit.count.\(date)")
-                if let goal = period.goalTotal {
-                    Text("Цель")
-                    Text(verbatim: goal)
-                        .accessibilityIdentifier("habit.goal.\(date)")
-                }
+            periodTotals(period, idPrefix: "habit")
+        }
+    }
+
+    private func periodTotals(_ period: HabitHistoryPeriod, idPrefix: String) -> some View {
+        HStack {
+            Text("Отметки")
+            Text(verbatim: String(period.completedCount))
+                .accessibilityIdentifier("\(idPrefix).count.\(period.firstDay)")
+            if let goal = period.goalTotal {
+                Text("Цель")
+                Text(verbatim: goal)
+                    .accessibilityIdentifier("\(idPrefix).goal.\(period.firstDay)")
             }
         }
     }
