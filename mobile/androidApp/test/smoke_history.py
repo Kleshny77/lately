@@ -18,7 +18,8 @@ from diary_fixture import (
     CLARIFICATION_ENTRY, CLARIFICATION_TEXTS, ENTRY_TRANSCRIPTS, FIXTURE_RECORDS,
     TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary,
 )
-from habit_create_fixture import HabitCreationRelay
+from habit_compound_create_fixture import CompoundHabitCreationRelay
+from habit_create_fixture import FIRST, SECOND, HabitCreationRelay
 from habit_fixture import habit_relay, serve_habit_relay
 
 
@@ -215,7 +216,8 @@ def smoke_habit_creation(serial):
     demo = Demo(SimpleNamespace(requested=False))
     try:
         port, _, credential, _ = demo.start_backend(wal_segment_size_mb=1)
-        relay = HabitCreationRelay(port, demo.request_for(port), credential)
+        request = demo.request_for(port)
+        relay = HabitCreationRelay(port, request, credential)
         with serve_habit_relay(relay) as relay_port:
             try:
                 run_habit_test(serial, relay_port, credential, "createsSimpleHabitAndKeepsTheSameRequest")
@@ -224,15 +226,28 @@ def smoke_habit_creation(serial):
                 print("Habit create relay: PUT statuses", [status for _, _, status in relay.creates],
                       "dropped replies", relay.drop_count, "week reads", len(relay.reads) - 1,
                       "sign-out statuses", relay.sign_outs)
+        print("Android habit creation verified: exact replay, one saved habit, first mark and delayed reply after sign-out.")
+
+        prior = ((relay.first_id, FIRST, "simple"), (relay.hold.habit, SECOND, "simple"))
+        compound = CompoundHabitCreationRelay(port, request, credential, prior)
+        with serve_habit_relay(compound) as relay_port:
+            try:
+                run_habit_test(serial, relay_port, credential, "createsCompoundHabitAndMarksOnePart")
+                compound.verify()
+            finally:
+                print("Compound habit create relay: PUT statuses", [status for _, _, status in compound.creates],
+                      "dropped replies", compound.drop_count, "part mark statuses",
+                      [status for _, _, status in compound.marks])
+        print("Android compound habit creation verified: duplicate rejected, exact replay, ordered parts and one mark.")
     finally:
         if not demo.close():
-            raise RuntimeError("Не удалось остановить стенд создания привычки.")
-    print("Android habit creation verified: exact replay, one saved habit, first mark and delayed reply after sign-out.")
+            raise RuntimeError("Не удалось остановить стенд создания привычек.")
 
 
 def smoke_habits(serial, port, credential):
-    # Creation leaves a signed-out app and runs against its own empty database.
+    # Both creation tests share their own temporary database and leave a signed-out app.
     smoke_habit_creation(serial)
+
     def request(method, path, status, payload=None, token=None):
         return demo_request(port, method, path, status, payload, token, None)
 
