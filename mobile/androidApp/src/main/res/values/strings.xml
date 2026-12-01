@@ -66,4 +66,14 @@
     <string name="diary_clarification_unavailable">Эта запись недоступна.</string>
     <string name="diary_clarification_rejected">Сервер отклонил уточнение. Проверьте текст и сохраните снова.</string>
     <string name="diary_clarification_preparation_failed">Не удалось подготовить уточнение. Проверьте текст.</string>
+    <string name="habit_title">Привычки</string>
+    <string name="habit_empty">Привычек пока нет</string>
+    <string name="habit_more">Ещё привычки</string>
+    <string name="habit_count">Отметки</string>
+    <string name="habit_goal">Цель</string>
+    <string name="habit_retry">Повторить</string>
+    <string name="habit_offline">Привычки недоступны без связи с сервером.</string>
+    <string name="habit_list_error">Не удалось загрузить привычки.</string>
+    <string name="habit_week_error">Не удалось загрузить неделю.</string>
+    <string name="habit_week_unavailable">Привычка недоступна.</string>
 </resources>

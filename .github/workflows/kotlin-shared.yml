@@ -67,7 +67,7 @@ jobs:
         if: inputs.android_demo
         working-directory: mobile
         run: ./gradlew --no-daemon :androidApp:assembleDebugAndroidTest
-      - name: Open demo history and diary on the Android emulator
+      - name: Open demo history, diary and habits on the Android emulator
         if: inputs.android_demo
         shell: bash
         run: |
@@ -134,7 +134,7 @@ jobs:
           adb -s emulator-5554 install mobile/androidApp/build/outputs/apk/debug/androidApp-debug.apk
           adb -s emulator-5554 install mobile/androidApp/build/outputs/apk/androidTest/debug/androidApp-debug-androidTest.apk
           python3 -B mobile/androidApp/test/smoke_history.py \
-            --api http://127.0.0.1:18740 --key-file "$demo_key_file" --with-diary
+            --api http://127.0.0.1:18740 --key-file "$demo_key_file" --with-diary --with-habits
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: inputs.android_demo
         with:

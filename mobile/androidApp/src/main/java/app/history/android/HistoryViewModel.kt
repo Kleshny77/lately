@@ -15,9 +15,16 @@ import app.history.core.DiaryDayTitleWriteResult
 import app.history.core.DiaryEntryCommand
 import app.history.core.DiaryEntryPreparationResult
 import app.history.core.DiaryEntryWriteResult
+import app.history.core.HabitCalendar
+import app.history.core.HabitCalendarWindow
+import app.history.core.HabitHistoryPeriod
+import app.history.core.HabitHistoryResult
+import app.history.core.HabitListEntry
+import app.history.core.HabitListResult
 import app.history.core.HistoryClient
 import app.history.core.HistoryState
 import app.history.core.HistoryStatus
+import java.time.LocalDate
 import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -29,6 +36,26 @@ internal data class HistoryScreenState(
     val history: HistoryState? = null,
     val busy: Boolean = true,
     val diary: DiaryState? = null,
+    val habits: HabitDemoState? = null,
+)
+
+internal data class HabitDemoState(
+    val items: List<HabitListEntry> = emptyList(),
+    val nextAfter: String? = null,
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val error: Int? = null,
+    val week: HabitWeekState? = null,
+) {
+    val canLoad: Boolean get() = week == null && !loading && (!loaded || nextAfter != null)
+}
+
+internal data class HabitWeekState(
+    val habit: HabitListEntry,
+    val window: HabitCalendarWindow?,
+    val days: List<HabitHistoryPeriod> = emptyList(),
+    val loading: Boolean = false,
+    val error: Int? = null,
 )
 
 internal data class DiaryState(
@@ -130,9 +157,12 @@ internal data class DiaryPage<T>(
     val canLoad: Boolean get() = !loading && (!loaded || next != null)
 }
 
-internal class HistoryViewModel(private val client: HistoryClient) : ViewModel() {
+internal class HistoryViewModel(
+    private val client: HistoryClient,
+    private val habitToday: () -> LocalDate = { LocalDate.now() },
+) : ViewModel() {
     private val mutableState = MutableStateFlow(HistoryScreenState())
-    private var diaryGeneration = 0L
+    private var demoGeneration = 0L
     val state = mutableState.asStateFlow()
 
     init {
@@ -158,17 +188,119 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
     fun openDiary() {
         val screen = mutableState.value
         val history = screen.history ?: return
-        if (!BuildConfig.DEBUG || screen.busy || screen.diary != null ||
+        if (!BuildConfig.DEBUG || screen.busy || screen.diary != null || screen.habits != null ||
             !history.signedIn || history.status == HistoryStatus.AUTH_REQUIRED
         ) return
         setDiary(DiaryState())
         loadDiaryDays()
     }
 
+    fun openHabits() {
+        val screen = mutableState.value
+        val history = screen.history ?: return
+        if (!BuildConfig.DEBUG || screen.busy || screen.diary != null || screen.habits != null ||
+            !history.signedIn || history.status == HistoryStatus.AUTH_REQUIRED
+        ) return
+        setHabits(HabitDemoState())
+        loadHabitList()
+    }
+
+    fun loadHabitList() {
+        val habits = mutableState.value.habits ?: return
+        if (!habits.canLoad) return
+        val generation = ++demoGeneration
+        setHabits(habits.copy(loading = true, error = null))
+        viewModelScope.launch {
+            if (currentHabits(generation) == null) return@launch
+            val result = client.habitList(after = habits.nextAfter, limit = habitPageSize)
+            val current = currentHabits(generation)?.copy(loading = false) ?: return@launch
+            when (result) {
+                is HabitListResult.Loaded -> setHabits(current.copy(
+                    items = current.items + result.page.habits,
+                    nextAfter = result.page.nextAfter,
+                    loaded = true,
+                ))
+                HabitListResult.AuthRequired -> demoAuthRequired()
+                HabitListResult.Offline -> setHabits(current.copy(error = R.string.habit_offline))
+                else -> setHabits(current.copy(error = R.string.habit_list_error))
+            }
+        }
+    }
+
+    fun openHabitWeek(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        if (habits.loading || habits.week != null) return
+        val habit = habits.items.firstOrNull { it.id == habitId } ?: return
+        val window = HabitCalendar.currentWeek(habitToday().toString())
+        val week = HabitWeekState(habit, window, error = if (window == null) R.string.habit_week_error else null)
+        setHabits(habits.copy(week = week))
+        loadHabitWeek()
+    }
+
+    fun loadHabitWeek() {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val window = week.window ?: return
+        if (week.loading) return
+        val habitId = week.habit.id
+        val generation = ++demoGeneration
+        setHabits(habits.copy(week = week.copy(loading = true, error = null)))
+        viewModelScope.launch {
+            if (currentHabits(generation, habitId) == null) return@launch
+            val result = client.habitHistory(habitId, window.from, window.to, window.grouping)
+            val current = currentHabits(generation, habitId) ?: return@launch
+            val selected = current.week?.copy(loading = false) ?: return@launch
+            val updated = when (result) {
+                is HabitHistoryResult.Loaded ->
+                    if (matchesHabitWeek(result.history.periods, window)) {
+                        selected.copy(days = result.history.periods)
+                    } else {
+                        selected.copy(error = R.string.habit_week_error)
+                    }
+                HabitHistoryResult.AuthRequired -> {
+                    demoAuthRequired()
+                    return@launch
+                }
+                HabitHistoryResult.Unavailable -> selected.copy(error = R.string.habit_week_unavailable)
+                HabitHistoryResult.Offline -> selected.copy(error = R.string.habit_offline)
+                else -> selected.copy(error = R.string.habit_week_error)
+            }
+            setHabits(current.copy(week = updated))
+        }
+    }
+
+    fun backFromHabits() {
+        val habits = mutableState.value.habits ?: return
+        ++demoGeneration
+        setHabits(if (habits.week == null) null else habits.copy(week = null))
+    }
+
+    private fun setHabits(habits: HabitDemoState?) {
+        mutableState.value = mutableState.value.copy(habits = habits)
+    }
+
+    private suspend fun currentHabits(generation: Long, habitId: String? = null): HabitDemoState? {
+        currentCoroutineContext().ensureActive()
+        return mutableState.value.habits?.takeIf { generation == demoGeneration && it.week?.habit?.id == habitId }
+    }
+
+    private fun matchesHabitWeek(periods: List<HabitHistoryPeriod>, window: HabitCalendarWindow): Boolean {
+        var expected = LocalDate.parse(window.from)
+        val last = LocalDate.parse(window.to)
+        for (period in periods) {
+            val date = expected.toString()
+            if (expected > last || period.firstDay != date || period.lastDay != date ||
+                period.periodStart != date || period.completedCount < 0
+            ) return false
+            expected = expected.plusDays(1)
+        }
+        return expected == last.plusDays(1)
+    }
+
     fun loadDiaryDays() {
         val diary = mutableState.value.diary ?: return
         if (diary.detail != null || !diary.days.canLoad) return
-        val generation = ++diaryGeneration
+        val generation = ++demoGeneration
         setDiary(diary.copy(days = diary.days.copy(loading = true, error = null)))
         viewModelScope.launch {
             val result = client.diaryDays(before = diary.days.next, limit = diaryPageSize)
@@ -182,7 +314,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
                     loaded = true,
                 )
                 DiaryDaysResult.AuthRequired -> {
-                    diaryAuthRequired()
+                    demoAuthRequired()
                     return@launch
                 }
                 DiaryDaysResult.Offline -> days.copy(error = R.string.diary_offline)
@@ -204,7 +336,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         val diary = mutableState.value.diary ?: return
         val detail = diary.detail ?: return
         if (!detail.canPageEntries) return
-        val generation = ++diaryGeneration
+        val generation = ++demoGeneration
         setDiary(diary.copy(detail = detail.copy(entries = detail.entries.copy(loading = true, error = null))))
         viewModelScope.launch { readDiaryEntries(generation, detail.date) }
     }
@@ -221,7 +353,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
                 val updated = entries.copy(items = items, next = result.page.nextAfter, loaded = true)
                 replaceDiaryTitle(current, detail.copy(entries = updated), result.page.title)
             }
-            DiaryDayResult.AuthRequired -> diaryAuthRequired()
+            DiaryDayResult.AuthRequired -> demoAuthRequired()
             else -> {
                 val error = if (result == DiaryDayResult.Offline) R.string.diary_offline else R.string.diary_entries_error
                 setDiary(current.copy(detail = detail.copy(entries = entries.copy(error = error))))
@@ -251,7 +383,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         val draft = editor.draft ?: return
         if (detail.operationInProgress || !editor.canSave) return
         val date = detail.date
-        val generation = ++diaryGeneration
+        val generation = ++demoGeneration
         setDiary(diary.copy(detail = detail.copy(
             titleEditor = editor.copy(operation = DiaryTitleOperation.SAVE, readback = null),
         )))
@@ -265,13 +397,13 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
                     val active = currentDiaryDetail(generation, date) ?: return@launch
                     when (result) {
                         is DiaryDayTitleWriteResult.Accepted -> readDiaryTitle(generation, date, result.title)
-                        DiaryDayTitleWriteResult.AuthRequired, DiaryDayTitleWriteResult.StaleCommand -> diaryAuthRequired()
+                        DiaryDayTitleWriteResult.AuthRequired, DiaryDayTitleWriteResult.StaleCommand -> demoAuthRequired()
                         DiaryDayTitleWriteResult.InvalidRequest -> finishDiaryTitle(active, DiaryTitleFeedback.INVALID)
                         DiaryDayTitleWriteResult.Unavailable -> finishDiaryTitle(active, DiaryTitleFeedback.UNAVAILABLE)
                         DiaryDayTitleWriteResult.Unconfirmed -> finishDiaryTitle(active, DiaryTitleFeedback.UNCONFIRMED)
                     }
                 }
-                DiaryDayTitlePreparationResult.AuthRequired -> diaryAuthRequired()
+                DiaryDayTitlePreparationResult.AuthRequired -> demoAuthRequired()
                 DiaryDayTitlePreparationResult.InvalidRequest -> finishDiaryTitle(current, DiaryTitleFeedback.INVALID)
                 DiaryDayTitlePreparationResult.Error -> finishDiaryTitle(current, DiaryTitleFeedback.PREPARATION_FAILED)
             }
@@ -285,7 +417,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         if (detail.operationInProgress || editor.feedback != DiaryTitleFeedback.UNCONFIRMED) {
             return
         }
-        val generation = ++diaryGeneration
+        val generation = ++demoGeneration
         setDiary(diary.copy(detail = detail.copy(
             titleEditor = editor.copy(operation = DiaryTitleOperation.REREAD, readback = null),
         )))
@@ -298,7 +430,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         val diary = currentDiaryDetail(generation, date) ?: return
         val detail = diary.detail ?: return
         if (result == DiaryDayResult.AuthRequired) {
-            diaryAuthRequired()
+            demoAuthRequired()
             return
         }
         val editor = if (acceptedTitle != null) {
@@ -342,7 +474,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         val editor = detail.entryEditor
         val draft = editor.draft ?: return
         if (detail.operationInProgress || !editor.canSubmit) return
-        val generation = ++diaryGeneration
+        val generation = ++demoGeneration
         setDiaryEntryEditor(diary, editor.copy(saving = true, feedback = null))
         viewModelScope.launch { sendDiaryEntry(generation, detail.date, draft, editor.command) }
     }
@@ -357,7 +489,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
             when (prepared) {
                 is DiaryEntryPreparationResult.Ready -> prepared.command
                 DiaryEntryPreparationResult.AuthRequired -> {
-                    diaryAuthRequired()
+                    demoAuthRequired()
                     return
                 }
                 DiaryEntryPreparationResult.InvalidRequest, DiaryEntryPreparationResult.Error -> {
@@ -387,7 +519,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
                 setDiary(current.copy(detail = updated))
                 readDiaryEntries(generation, date)
             }
-            DiaryEntryWriteResult.AuthRequired, DiaryEntryWriteResult.StaleCommand -> diaryAuthRequired()
+            DiaryEntryWriteResult.AuthRequired, DiaryEntryWriteResult.StaleCommand -> demoAuthRequired()
             DiaryEntryWriteResult.InvalidRequest, DiaryEntryWriteResult.IdReused ->
                 setDiaryEntryEditor(current, DiaryEntryEditor(draft = draft, feedback = DiaryEntryFeedback.REJECTED))
             DiaryEntryWriteResult.Unconfirmed ->
@@ -426,7 +558,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         val detail = diary.detail ?: return
         val editor = detail.clarificationEditor ?: return
         if (detail.operationInProgress || editor.entryId != entryId || !editor.canSubmit) return
-        val generation = ++diaryGeneration
+        val generation = ++demoGeneration
         setDiaryClarificationEditor(diary, editor.copy(saving = true, error = null))
         viewModelScope.launch { sendDiaryClarification(generation, detail.date, editor) }
     }
@@ -443,7 +575,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
             when (prepared) {
                 is DiaryClarificationPreparationResult.Ready -> prepared.command
                 DiaryClarificationPreparationResult.AuthRequired -> {
-                    diaryAuthRequired()
+                    demoAuthRequired()
                     return
                 }
                 DiaryClarificationPreparationResult.InvalidRequest, DiaryClarificationPreparationResult.Error -> {
@@ -466,7 +598,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
                 )))
                 readDiaryClarification(generation, date, entryId)
             }
-            DiaryClarificationResult.AuthRequired, DiaryClarificationResult.StaleCommand -> diaryAuthRequired()
+            DiaryClarificationResult.AuthRequired, DiaryClarificationResult.StaleCommand -> demoAuthRequired()
             DiaryClarificationResult.Unavailable -> setDiaryClarificationEditor(
                 current, editor.copy(command = null, error = R.string.diary_clarification_unavailable),
             )
@@ -485,7 +617,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         if (detail.operationInProgress ||
             readback.entryId != entryId || readback.phase != DiaryClarificationReadPhase.FAILED
         ) return
-        val generation = ++diaryGeneration
+        val generation = ++demoGeneration
         val reading = readback.copy(phase = DiaryClarificationReadPhase.READING)
         setDiary(diary.copy(detail = detail.copy(clarificationReadback = reading)))
         viewModelScope.launch { readDiaryClarification(generation, detail.date, entryId) }
@@ -504,7 +636,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
             if (readback.entryId != entryId || readback.phase != DiaryClarificationReadPhase.READING) return
             when (result) {
                 DiaryDayResult.AuthRequired -> {
-                    diaryAuthRequired()
+                    demoAuthRequired()
                     return
                 }
                 is DiaryDayResult.Loaded -> {
@@ -537,7 +669,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
 
     fun backFromDiary() {
         val diary = mutableState.value.diary ?: return
-        ++diaryGeneration
+        ++demoGeneration
         setDiary(if (diary.detail == null) null else diary.copy(detail = null))
     }
 
@@ -546,7 +678,7 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
     }
 
     private fun currentDiary(generation: Long): DiaryState? =
-        mutableState.value.diary.takeIf { generation == diaryGeneration }
+        mutableState.value.diary.takeIf { generation == demoGeneration }
 
     private suspend fun currentDiaryDetail(generation: Long, date: String): DiaryState? {
         currentCoroutineContext().ensureActive()
@@ -576,21 +708,22 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
         setDiary(diary.copy(days = diary.days.copy(items = items), detail = detail.copy(title = title)))
     }
 
-    private fun diaryAuthRequired() {
-        ++diaryGeneration
+    private fun demoAuthRequired() {
+        ++demoGeneration
         val screen = mutableState.value
         mutableState.value = screen.copy(
             history = screen.history?.copy(status = HistoryStatus.AUTH_REQUIRED),
             diary = null,
+            habits = null,
         )
     }
 
     private fun perform(operation: suspend () -> HistoryState) {
         val previous = mutableState.value
         if (previous.busy) return
-        // Clear diary UI before a session operation can wait behind an in-flight read.
-        ++diaryGeneration
-        mutableState.value = previous.copy(busy = true, diary = null)
+        // Clear demo UI before a session operation can wait behind an in-flight read.
+        ++demoGeneration
+        mutableState.value = previous.copy(busy = true, diary = null, habits = null)
         viewModelScope.launch {
             mutableState.value = HistoryScreenState(operation(), busy = false)
         }
@@ -598,5 +731,6 @@ internal class HistoryViewModel(private val client: HistoryClient) : ViewModel()
 
     private companion object {
         const val diaryPageSize = 2
+        const val habitPageSize = 2
     }
 }

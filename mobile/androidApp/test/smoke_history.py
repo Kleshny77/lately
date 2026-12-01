@@ -17,6 +17,7 @@ from diary_fixture import (
     CLARIFICATION_ENTRY, CLARIFICATION_TEXTS, ENTRY_TRANSCRIPTS, FIXTURE_RECORDS,
     TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary,
 )
+from habit_fixture import habit_relay
 
 
 RUNNER = "personal.lately.android.demo.test/androidx.test.runner.AndroidJUnitRunner"
@@ -27,6 +28,7 @@ DIARY_TEST = "app.history.android.LiveDemoDiaryTest"
 DIARY_TITLE_TEST = "app.history.android.LiveDemoDiaryTitleTest"
 DIARY_ENTRY_TEST = "app.history.android.LiveDemoDiaryEntryTest"
 DIARY_CLARIFICATION_TEST = "app.history.android.LiveDemoDiaryClarificationTest"
+HABIT_WEEK_TEST = "app.history.android.LiveDemoHabitWeekTest"
 MEALS = {"Демо: йогурт", "Демо: яблоко", "Демо: творог"}
 
 
@@ -207,6 +209,25 @@ def run_diary_test(serial, relay_port, relay, credential, test_class, argument_p
         raise RuntimeError("Тест не отпустил задержанный ответ после выхода.")
 
 
+def smoke_habits(serial, port, credential):
+    def request(method, path, status, payload=None, token=None):
+        return demo_request(port, method, path, status, payload, token, None)
+
+    with habit_relay(port, request, credential) as (relay_port, relay):
+        result = adb(serial, "shell", "am", "instrument", "-w", "-r",
+                     "-e", "class", HABIT_WEEK_TEST, "-e", "habit_origin", f"http://10.0.2.2:{relay_port}",
+                     "-e", "habit_credential", credential, RUNNER, timeout=180)
+        try:
+            verify_instrumentation(serial, result, credential, {HABIT_WEEK_TEST},
+                                   "Compose-тест недели привычки не прошёл.")
+            relay.verify()
+        finally:
+            print("Habit relay: list page sizes", [size for _, size in relay.list_reads],
+                  "history statuses", [status for _, _, status in relay.history_reads],
+                  "released replies", len(relay.released))
+    print("Android habit week verified: empty list, pagination, seven dates per habit, back and sign-out.")
+
+
 def verify_instrumentation(serial, result, credential, expected_classes, error_message):
     output = result.stdout.replace(credential, "[temporary demo key]")
     errors = result.stderr.replace(credential, "[temporary demo key]")
@@ -228,6 +249,7 @@ def main():
     parser.add_argument("--api", required=True)
     parser.add_argument("--key-file", required=True, type=Path)
     parser.add_argument("--with-diary", action="store_true")
+    parser.add_argument("--with-habits", action="store_true")
     args = parser.parse_args()
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", args.api)
     if match is None or int(match[1]) > 65535 or not re.fullmatch(r"emulator-\d+", args.serial):
@@ -243,6 +265,8 @@ def main():
         smoke(args.serial, port, credential)
         if args.with_diary:
             smoke_diary(args.serial, port, credential)
+        if args.with_habits:
+            smoke_habits(args.serial, port, credential)
     except (DemoError, OSError, RuntimeError, UnicodeError) as error:
         print(error, file=sys.stderr)
         return 1
