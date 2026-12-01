@@ -4,8 +4,10 @@ import android.content.Intent
 import android.os.SystemClock
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -32,7 +34,69 @@ class LiveDemoHabitWeekTest {
     val compose = createEmptyComposeRule()
 
     @Test
-    fun readsTwoWeeksAndDiscardsResponsesAfterLeaving() {
+    fun readsTwoWeeksAndDiscardsResponsesAfterLeaving() = withDemo { origin ->
+        await("The empty habit list did not appear") { hasTag("habit_empty") }
+        node("habit_empty").assertIsDisplayed()
+        post(origin, "seed")
+        node("habit_back").performClick()
+        openHabits()
+        openSecondPage()
+
+        selectHabit(SIMPLE_ID)
+        verifyWeek(SIMPLE_ID, listOf("0", "2", "0", "0", "1", "0", "0"), goal = null)
+        node("habit_back").performClick()
+
+        post(origin, "hold/$SIMPLE_ID")
+        selectHabit(SIMPLE_ID)
+        await("The habit did not enter the loading state") { hasTag("habit_week_loading") }
+        withHeldReply(origin) {
+            node("habit_back").performClick()
+            selectHabit(COMPOUND_ID)
+            if (hasTag(TODAY_COUNT)) node(TODAY_COUNT).assertTextEquals("1")
+        }
+        verifyWeek(COMPOUND_ID, listOf("0", "0", "1", "0", "0", "2", "0"), goal = "2")
+        node("habit_week_$SIMPLE_ID").assertDoesNotExist()
+        node("habit_back").performClick()
+
+        post(origin, "hold/$COMPOUND_ID")
+        selectHabit(COMPOUND_ID)
+        signOutBeforeReply(origin, COMPOUND_ID)
+    }
+
+    @Test
+    fun marksSimpleHabitAndRetriesTheSameCompletion() = withDemo { origin ->
+        openSecondPage()
+        selectHabit(COMPOUND_ID)
+        verifyToday(COMPOUND_ID, "1")
+        node("habit_mark").assertDoesNotExist()
+        node("habit_back").performClick()
+
+        selectHabit(SIMPLE_ID)
+        verifyToday(SIMPLE_ID, "0")
+        showInWeek(SIMPLE_ID, NEIGHBOR_COUNT).assertTextEquals("2")
+        showInWeek(SIMPLE_ID, "habit_mark").assertIsEnabled().performClick()
+        await("The failed refresh should leave a read-only retry") { hasTag("habit_mark_refresh_failed") }
+        showInWeek(SIMPLE_ID, "habit_mark_saved").assertIsDisplayed()
+        node("habit_mark_retry").assertDoesNotExist()
+        showInWeek(SIMPLE_ID, TODAY_COUNT).assertTextEquals("0")
+        showInWeek(SIMPLE_ID, "habit_mark_reload").performClick()
+        verifyToday(SIMPLE_ID, "1")
+        showInWeek(SIMPLE_ID, NEIGHBOR_COUNT).assertTextEquals("2")
+
+        showInWeek(SIMPLE_ID, "habit_mark").assertIsEnabled().performClick()
+        await("A lost successful reply should leave a pending completion") { hasTag("habit_mark_unconfirmed") }
+        showInWeek(SIMPLE_ID, TODAY_COUNT).assertTextEquals("1")
+        post(origin, "allow_retry")
+        showInWeek(SIMPLE_ID, "habit_mark_retry").performClick()
+        verifyToday(SIMPLE_ID, "2")
+        node("habit_mark_unconfirmed").assertDoesNotExist()
+
+        showInWeek(SIMPLE_ID, "habit_mark").assertIsEnabled().performClick()
+        await("There should be a read after the last saved mark") { hasTag("habit_mark_refreshing") }
+        signOutBeforeReply(origin, SIMPLE_ID)
+    }
+
+    private fun withDemo(test: (String) -> Unit) {
         val args = InstrumentationRegistry.getArguments()
         val suppliedOrigin = args.getString("habit_origin")
         assumeTrue("Live demo requires habit_origin", suppliedOrigin != null)
@@ -49,46 +113,39 @@ class LiveDemoHabitWeekTest {
         ActivityScenario.launch<MainActivity>(intent).use {
             signIn(origin, credential)
             openHabits()
-            await("The empty habit list did not appear") { hasTag("habit_empty") }
-            node("habit_empty").assertIsDisplayed()
-            post(origin, "seed")
-            node("habit_back").performClick()
-            openHabits()
-
-            await("The first page of habits did not load") { hasTag("habit_more") }
-            node("habit_item_$COMPOUND_ID").assertDoesNotExist()
-            node("habit_more").performScrollTo().performClick()
-            await("The habit cursor did not load the next page") { hasTag("habit_item_$COMPOUND_ID") }
-
-            selectHabit(SIMPLE_ID)
-            verifyWeek(SIMPLE_ID, listOf("0", "2", "0", "0", "1", "0", "0"), goal = null)
-            node("habit_back").performClick()
-
-            post(origin, "hold/$SIMPLE_ID")
-            selectHabit(SIMPLE_ID)
-            await("The habit did not enter the loading state") { hasTag("habit_week_loading") }
-            withHeldReply(origin) {
-                node("habit_back").performClick()
-                selectHabit(COMPOUND_ID)
-                val count = "habit_count_2025-01-01"
-                if (hasTag(count)) node(count).assertTextEquals("1")
-            }
-            verifyWeek(COMPOUND_ID, listOf("0", "0", "1", "0", "0", "2", "0"), goal = "2")
-            node("habit_week_$SIMPLE_ID").assertDoesNotExist()
-            node("habit_back").performClick()
-
-            post(origin, "hold/$COMPOUND_ID")
-            selectHabit(COMPOUND_ID)
-            withHeldReply(origin) {
-                node("habit_sign_out").performClick()
-                await("The habit UI stayed visible during logout", timeout = 3_000) {
-                    !hasTag("habit_week_$COMPOUND_ID") && !hasTag("habit_list")
-                }
-            }
-            await("Logout did not return to sign-in") { hasTag("sign_in") }
-            node("habit_week_$COMPOUND_ID").assertDoesNotExist()
-            node("habit_list").assertDoesNotExist()
+            test(origin)
         }
+    }
+
+    private fun openSecondPage() {
+        await("The first page of habits did not load") { hasTag("habit_more") }
+        node("habit_item_$COMPOUND_ID").assertDoesNotExist()
+        node("habit_more").performScrollTo().performClick()
+        await("The habit cursor did not load the next page") { hasTag("habit_item_$COMPOUND_ID") }
+    }
+
+    private fun verifyToday(habitId: String, count: String) {
+        await("The day did not load") { hasTag(TODAY_COUNT) }
+        showInWeek(habitId, TODAY_COUNT)
+        val result = hasTestTag(TODAY_COUNT) and hasText(count)
+        await("The count did not become $count") { compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    private fun showInWeek(habitId: String, tag: String) = node(tag).also {
+        node("habit_week_$habitId").performScrollToNode(hasTestTag(tag))
+        it.performScrollTo()
+    }
+
+    private fun signOutBeforeReply(origin: String, habitId: String) {
+        withHeldReply(origin) {
+            node("habit_sign_out").performClick()
+            await("The habit UI stayed visible during logout", timeout = 3_000) {
+                !hasTag("habit_week_$habitId") && !hasTag("habit_list")
+            }
+        }
+        await("Logout did not return to sign-in") { hasTag("sign_in") }
+        node("habit_week_$habitId").assertDoesNotExist()
+        node("habit_list").assertDoesNotExist()
     }
 
     private fun signIn(origin: String, credential: String) {
@@ -188,6 +245,8 @@ class LiveDemoHabitWeekTest {
     private companion object {
         const val SIMPLE_ID = "40000000-0000-4000-8000-000000000001"
         const val COMPOUND_ID = "40000000-0000-4000-8000-000000000002"
+        const val TODAY_COUNT = "habit_count_2025-01-01"
+        const val NEIGHBOR_COUNT = "habit_count_2024-12-31"
         val DATES = listOf("2024-12-30", "2024-12-31", "2025-01-01", "2025-01-02", "2025-01-03", "2025-01-04", "2025-01-05")
     }
 }

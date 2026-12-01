@@ -76,4 +76,12 @@
     <string name="habit_list_error">Не удалось загрузить привычки.</string>
     <string name="habit_week_error">Не удалось загрузить неделю.</string>
     <string name="habit_week_unavailable">Привычка недоступна.</string>
+    <string name="habit_mark">Отметить сегодня</string>
+    <string name="habit_mark_unconfirmed">Сохранение отметки не подтверждено.</string>
+    <string name="habit_mark_retry">Повторить отметку</string>
+    <string name="habit_mark_saved">Отметка сохранена.</string>
+    <string name="habit_mark_refresh_failed">Не удалось перечитать неделю.</string>
+    <string name="habit_mark_reload">Перечитать неделю</string>
+    <string name="habit_mark_rejected">Сервер отклонил отметку.</string>
+    <string name="habit_mark_uses_parts">У этой привычки отмечаются части.</string>
 </resources>

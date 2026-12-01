@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import app.history.core.HabitKind
 
 @Composable
 internal fun HabitDemoScreen(modifier: Modifier, habits: HabitDemoState, presenter: HistoryViewModel) {
@@ -63,6 +64,9 @@ private fun HabitList(modifier: Modifier, habits: HabitDemoState, presenter: His
 private fun HabitWeek(modifier: Modifier, week: HabitWeekState, presenter: HistoryViewModel) {
     LazyColumn(modifier.testTag("habit_week_${week.habit.id}")) {
         val error = week.error
+        if (week.habit.kind == HabitKind.SIMPLE && (week.canMark || week.mark != null)) {
+            item { HabitMarkControls(week, presenter) }
+        }
         when {
             week.loading -> item {
                 LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_week_loading"))
@@ -89,6 +93,55 @@ private fun HabitWeek(modifier: Modifier, week: HabitWeekState, presenter: Histo
                     }
                 }
                 HorizontalDivider()
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitMarkControls(week: HabitWeekState, presenter: HistoryViewModel) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        when (val mark = week.mark) {
+            is HabitMarkState.Saving ->
+                LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_mark_saving"))
+            is HabitMarkState.Unconfirmed -> {
+                Text(stringResource(R.string.habit_mark_unconfirmed), Modifier.testTag("habit_mark_unconfirmed"))
+                TextButton(
+                    onClick = { presenter.retryHabitMark(week.habit.id) },
+                    modifier = Modifier.testTag("habit_mark_retry"),
+                ) {
+                    Text(stringResource(R.string.habit_mark_retry))
+                }
+            }
+            HabitMarkState.Refreshing, HabitMarkState.RefreshFailed, HabitMarkState.Saved -> {
+                Text(stringResource(R.string.habit_mark_saved), Modifier.testTag("habit_mark_saved"))
+                when (mark) {
+                    HabitMarkState.Refreshing ->
+                        LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_mark_refreshing"))
+                    HabitMarkState.RefreshFailed -> {
+                        Text(
+                            stringResource(R.string.habit_mark_refresh_failed),
+                            Modifier.testTag("habit_mark_refresh_failed"),
+                        )
+                        TextButton(
+                            onClick = { presenter.reloadAfterHabitMark(week.habit.id) },
+                            modifier = Modifier.testTag("habit_mark_reload"),
+                        ) {
+                            Text(stringResource(R.string.habit_mark_reload))
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            is HabitMarkState.Rejected -> Text(stringResource(mark.message), Modifier.testTag("habit_mark_error"))
+            null -> Unit
+        }
+        if (week.canMark) {
+            TextButton(
+                onClick = { presenter.markHabitToday(week.habit.id) },
+                modifier = Modifier.testTag("habit_mark"),
+            ) {
+                Text(stringResource(R.string.habit_mark))
             }
         }
     }
