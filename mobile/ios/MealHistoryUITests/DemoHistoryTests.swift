@@ -648,6 +648,105 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testMarksSimpleHabitAndRetriesTheSameCompletion() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_HABIT_MARK_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_HABIT_MARK_FIXTURE=1 для проверки отметок привычки")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace,
+            "LATELY_IOS_HABIT_TODAY": "2025-01-01",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        try openHabits(in: app)
+
+        let simple = "40000000-0000-4000-8000-000000000001"
+        let compound = "40000000-0000-4000-8000-000000000002"
+        let elements = app.descendants(matching: .any)
+        let mark = app.buttons["habit.mark"]
+        let saved = app.staticTexts["habit.mark.saved"]
+        let refreshFailed = app.staticTexts["habit.mark.refreshFailed"]
+        let unconfirmed = app.staticTexts["habit.mark.unconfirmed"]
+        let count = app.staticTexts["habit.count.2025-01-01"]
+        let neighbor = app.staticTexts["habit.count.2024-12-31"]
+
+        func select(_ id: String) throws {
+            let row = elements["habit.item.\(id)"].firstMatch
+            guard row.waitForExistence(timeout: 10) else { throw EntryRelayError("Привычка не появилась") }
+            row.tap()
+            let week = elements["habit.week.\(id)"].firstMatch
+            guard week.waitForExistence(timeout: 5) else { throw EntryRelayError("Неделя привычки не открылась") }
+        }
+
+        func verifyCount(_ expected: String) throws {
+            guard count.waitForExistence(timeout: 8) else { throw EntryRelayError("Дата отметки не загрузилась") }
+            let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: count)
+            guard XCTWaiter.wait(for: [match], timeout: 8) == .completed else {
+                throw EntryRelayError("Число отметок не совпало: ожидалось \(expected), показано \(count.label)")
+            }
+        }
+
+        func markToday() throws {
+            guard mark.waitForExistence(timeout: 5), mark.isEnabled else {
+                throw EntryRelayError("Отметить простую привычку сейчас нельзя")
+            }
+            mark.tap()
+        }
+
+        let more = app.buttons["habit.list.more"]
+        guard more.waitForExistence(timeout: 8) else { throw EntryRelayError("Нет второй страницы привычек") }
+        more.tap()
+        try select(compound)
+        try verifyCount("1")
+        XCTAssertFalse(mark.exists)
+        let back = app.navigationBars["Зубы"].buttons["BackButton"]
+        guard back.exists else { throw EntryRelayError("Кнопка возврата к привычкам не найдена") }
+        back.tap()
+
+        try select(simple)
+        try verifyCount("0")
+        XCTAssertEqual(neighbor.label, "2")
+
+        try markToday()
+        guard refreshFailed.waitForExistence(timeout: 8) else { throw EntryRelayError("Сбой чтения не появился") }
+        XCTAssertTrue(saved.exists)
+        XCTAssertFalse(app.buttons["habit.mark.retry"].exists)
+        XCTAssertEqual(count.label, "0")
+        app.buttons["habit.mark.reload"].tap()
+        try verifyCount("1")
+        XCTAssertEqual(neighbor.label, "2")
+
+        try markToday()
+        guard unconfirmed.waitForExistence(timeout: 10) else { throw EntryRelayError("Обрыв не оставил точный повтор") }
+        XCTAssertEqual(count.label, "1")
+        _ = try await habitFixtureRequest(endpoint, action: "allow_retry", method: "POST", status: 204)
+        app.buttons["habit.mark.retry"].tap()
+        try verifyCount("2")
+        XCTAssertFalse(unconfirmed.exists)
+
+        try markToday()
+        try await waitForHabitFixture(endpoint) { $0.waiting }
+        let logout = app.navigationBars["Витамины"].buttons["habit.signOut"]
+        guard logout.exists else { throw EntryRelayError("Кнопка выхода из недели не найдена") }
+        logout.tap()
+        let week = elements["habit.week.\(simple)"].firstMatch
+        XCTAssertTrue(week.waitForNonExistence(timeout: 4))
+        let held = try await habitFixtureRequest(endpoint, action: "status", status: 200)
+        XCTAssertFalse(try JSONDecoder().decode(EntryRelayStatus.self, from: held).completed)
+        _ = try await habitFixtureRequest(endpoint, action: "release", method: "POST", status: 204)
+        try await waitForHabitFixture(endpoint) { $0.completed }
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(week.exists)
+        XCTAssertFalse(mark.exists)
+    }
+
+    @MainActor
     private func openHabits(in app: XCUIApplication) throws {
         let actions = app.buttons["history.actions"]
         let open = app.buttons["habit.open"]
