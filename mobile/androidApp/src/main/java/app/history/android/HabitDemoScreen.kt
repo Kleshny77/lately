@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
@@ -39,14 +40,22 @@ private fun HabitList(modifier: Modifier, habits: HabitDemoState, presenter: His
     LazyColumn(modifier.testTag("habit_list")) {
         val creation = habits.creation
         if (creation != null) {
-            item { HabitCreationEditor(creation, presenter) }
+            habitCreationEditor(creation, presenter)
         } else if (habits.canStartCreation) {
             item {
                 TextButton(
-                    onClick = presenter::openHabitCreation,
+                    onClick = { presenter.openHabitCreation(HabitKind.SIMPLE) },
                     modifier = Modifier.padding(horizontal = 16.dp).testTag("habit_create_open"),
                 ) {
                     Text(stringResource(R.string.habit_create_open))
+                }
+            }
+            item {
+                TextButton(
+                    onClick = { presenter.openHabitCreation(HabitKind.COMPOUND) },
+                    modifier = Modifier.padding(horizontal = 16.dp).testTag("habit_create_compound_open"),
+                ) {
+                    Text(stringResource(R.string.habit_create_compound_open))
                 }
             }
         }
@@ -80,18 +89,56 @@ private fun HabitList(modifier: Modifier, habits: HabitDemoState, presenter: His
     }
 }
 
-@Composable
-private fun HabitCreationEditor(draft: HabitCreationDraft, presenter: HistoryViewModel) {
-    val focus = LocalFocusManager.current
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+private fun LazyListScope.habitCreationEditor(draft: HabitCreationDraft, presenter: HistoryViewModel) {
+    val compound = draft.kind == HabitKind.COMPOUND
+    item {
+        val tag = if (compound) "habit_create_compound_name" else "habit_create_name"
         OutlinedTextField(
             value = draft.name,
             onValueChange = presenter::changeHabitCreationName,
-            modifier = Modifier.fillMaxWidth().testTag("habit_create_name"),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(tag),
             label = { Text(stringResource(R.string.habit_create_name)) },
             enabled = draft.canEdit,
             singleLine = true,
         )
+    }
+    if (compound) {
+        itemsIndexed(draft.parts, key = { _, part -> "creation-part-${part.id}" }) { index, part ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                OutlinedTextField(
+                    value = part.name,
+                    onValueChange = { presenter.changeHabitCreationPart(part.id, it) },
+                    modifier = Modifier.weight(1f).testTag("habit_create_compound_part_$index"),
+                    label = { Text(stringResource(R.string.habit_create_compound_part, index + 1)) },
+                    enabled = draft.canEdit,
+                    singleLine = true,
+                )
+                TextButton(
+                    onClick = { presenter.removeHabitCreationPart(part.id) },
+                    enabled = draft.canEdit && draft.parts.size > 2,
+                    modifier = Modifier.testTag("habit_create_compound_remove_part_$index"),
+                ) {
+                    Text(stringResource(R.string.habit_create_compound_remove_part))
+                }
+            }
+        }
+        item {
+            TextButton(
+                onClick = presenter::addHabitCreationPart,
+                enabled = draft.canEdit,
+                modifier = Modifier.padding(horizontal = 16.dp).testTag("habit_create_compound_add_part"),
+            ) {
+                Text(stringResource(R.string.habit_create_compound_add_part))
+            }
+        }
+    }
+    item { HabitCreationActions(draft, presenter) }
+}
+
+@Composable
+private fun HabitCreationActions(draft: HabitCreationDraft, presenter: HistoryViewModel) {
+    val focus = LocalFocusManager.current
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         when {
             draft.saving ->
                 LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_create_saving"))
@@ -103,7 +150,7 @@ private fun HabitCreationEditor(draft: HabitCreationDraft, presenter: HistoryVie
             }
             else -> {
                 draft.error?.let { error ->
-                    val tag = if (error == R.string.habit_create_invalid) "habit_create_invalid" else "habit_create_id_reused"
+                    val tag = if (error == R.string.habit_create_id_reused) "habit_create_id_reused" else "habit_create_invalid"
                     Text(stringResource(error), Modifier.testTag(tag))
                 }
                 Row {
