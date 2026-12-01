@@ -872,6 +872,102 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testCreatesSimpleHabitAndKeepsTheSameRequest() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_HABIT_CREATE_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_HABIT_CREATE_FIXTURE=1 для проверки создания привычки")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace,
+            "LATELY_IOS_HABIT_TODAY": "2025-01-01",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        try openHabits(in: app)
+
+        let elements = app.descendants(matching: .any)
+        let empty = elements["habit.empty"].firstMatch
+        let open = app.buttons["habit.create.open"]
+        let nameField = app.textFields["habit.create.name"]
+        let save = app.buttons["habit.create.save"]
+        let retry = app.buttons["habit.create.retry"]
+        let count = app.staticTexts["habit.count.2025-01-01"]
+        let first = "Крем для рук"
+
+        func submit(_ name: String) throws {
+            XCTAssertTrue(open.waitForExistence(timeout: 8))
+            open.tap()
+            XCTAssertTrue(nameField.waitForExistence(timeout: 5))
+            XCTAssertTrue(save.exists)
+            XCTAssertFalse(save.isEnabled)
+            nameField.tap()
+            nameField.typeText(name)
+            XCTAssertEqual(nameField.value as? String, name)
+            try scrollToDiaryRow(save, in: app)
+            XCTAssertTrue(save.isEnabled)
+            save.tap()
+        }
+
+        func verifyCount(_ expected: String) throws {
+            try scrollToDiaryRow(count, in: app)
+            let value = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: count)
+            guard XCTWaiter.wait(for: [value], timeout: 8) == .completed else {
+                throw EntryRelayError("Ожидалось \(expected) отметок, показано \(count.label)")
+            }
+        }
+
+        XCTAssertTrue(empty.waitForExistence(timeout: 8))
+        try submit(first)
+        XCTAssertTrue(app.staticTexts["habit.create.unconfirmed"].waitForExistence(timeout: 12))
+        XCTAssertFalse(nameField.exists && nameField.isEnabled)
+        let data = try await habitFixtureRequest(endpoint, action: "created", status: 200)
+        let receipt = try JSONDecoder().decode(HabitCreationFixtureReceipt.self, from: data)
+        let week = elements["habit.week.\(receipt.id)"].firstMatch
+        XCTAssertFalse(week.exists)
+        _ = try await habitFixtureRequest(endpoint, action: "allow_retry", method: "POST", status: 204)
+        XCTAssertTrue(retry.isEnabled)
+        retry.tap()
+
+        XCTAssertTrue(week.waitForExistence(timeout: 8))
+        try verifyCount("0")
+        let mark = app.buttons["habit.mark"]
+        try scrollToDiaryRow(mark, in: app)
+        mark.tap()
+        try verifyCount("1")
+
+        app.navigationBars[first].buttons["BackButton"].tap()
+        let row = elements["habit.item.\(receipt.id)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", first)).count, 1)
+        XCTAssertFalse(empty.exists)
+
+        try submit("Прогулка")
+        try await waitForHabitFixture(endpoint) { $0.waiting }
+        let logout = app.navigationBars["Привычки"].buttons["habit.signOut"]
+        XCTAssertTrue(logout.exists)
+        XCTAssertTrue(elements["habit.create.saving"].firstMatch.exists)
+        logout.tap()
+        XCTAssertTrue(elements["habit.list"].firstMatch.waitForNonExistence(timeout: 4))
+        let held = try await habitFixtureRequest(endpoint, action: "status", status: 200)
+        XCTAssertFalse(try JSONDecoder().decode(EntryRelayStatus.self, from: held).completed)
+        _ = try await habitFixtureRequest(endpoint, action: "release", method: "POST", status: 204)
+        try await waitForHabitFixture(endpoint) { $0.completed }
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.navigationBars["Прогулка"].exists)
+        XCTAssertFalse(elements["habit.list"].firstMatch.exists)
+        XCTAssertFalse(nameField.exists)
+    }
+
+    private struct HabitCreationFixtureReceipt: Decodable {
+        let id: String
+    }
+
+    @MainActor
     private func openHabits(in app: XCUIApplication) throws {
         let actions = app.buttons["history.actions"]
         let open = app.buttons["habit.open"]
@@ -886,7 +982,7 @@ final class DemoHistoryTests: XCTestCase {
             }
         }
         guard open.waitForExistence(timeout: 4) else { throw EntryRelayError("Пункт «Привычки» не появился") }
-        open.tap()
+        open.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         guard close.waitForExistence(timeout: 5) else { throw EntryRelayError("Экран привычек не открылся") }
     }
 
@@ -999,7 +1095,7 @@ final class DemoHistoryTests: XCTestCase {
         }
         XCTAssertEqual(address.value as? String, endpoint.address)
         let credential = app.secureTextFields["login.credential"]
-        credential.tap()
+        credential.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5)).tap()
         credential.typeText(endpoint.credential)
         app.buttons["login.submit"].tap()
 
