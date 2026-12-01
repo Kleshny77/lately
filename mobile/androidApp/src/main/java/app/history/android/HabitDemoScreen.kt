@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -67,6 +68,19 @@ private fun HabitWeek(modifier: Modifier, week: HabitWeekState, presenter: Histo
         if (week.habit.kind == HabitKind.SIMPLE && (week.canMark || week.mark != null)) {
             item { HabitMarkControls(week, presenter) }
         }
+        val parts = week.parts
+        if (parts != null) {
+            habitParts(week.habit.id, parts, presenter)
+        } else if (week.canOpenParts) {
+            item {
+                TextButton(
+                    onClick = { presenter.openHabitParts(week.habit.id) },
+                    modifier = Modifier.padding(horizontal = 16.dp).testTag("habit_parts_open"),
+                ) {
+                    Text(stringResource(R.string.habit_parts_open))
+                }
+            }
+        }
         when {
             week.loading -> item {
                 LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_week_loading"))
@@ -94,6 +108,117 @@ private fun HabitWeek(modifier: Modifier, week: HabitWeekState, presenter: Histo
                 }
                 HorizontalDivider()
             }
+        }
+    }
+}
+
+private fun LazyListScope.habitParts(habitId: String, parts: HabitPartsState, presenter: HistoryViewModel) {
+    item {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(R.string.habit_parts),
+                    modifier = Modifier.testTag("habit_parts"),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Text(parts.date, Modifier.testTag("habit_parts_date"))
+            }
+            TextButton(
+                onClick = { presenter.closeHabitParts(habitId) },
+                modifier = Modifier.testTag("habit_parts_close"),
+            ) {
+                Text(stringResource(R.string.habit_parts_close))
+            }
+        }
+    }
+    val mark = parts.mark
+    if (mark != null) {
+        item { HabitPartMarkControls(habitId, mark, presenter) }
+    }
+    val day = parts.day
+    val error = parts.error
+    when {
+        parts.loading -> item {
+            LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_parts_loading"))
+        }
+        error == R.string.habit_parts_unavailable -> item {
+            Text(
+                stringResource(R.string.habit_parts_unavailable),
+                Modifier.padding(16.dp).testTag("habit_parts_unavailable"),
+            )
+        }
+        error != null -> item {
+            val errorTag = if (error == R.string.habit_parts_offline) "habit_parts_offline" else "habit_parts_error"
+            HabitReadError(error, errorTag, "habit_parts_reload") { presenter.reloadHabitParts(habitId) }
+        }
+        day != null -> {
+            if (day.goal == null) {
+                item {
+                    Text(
+                        stringResource(R.string.habit_parts_not_started),
+                        Modifier.padding(16.dp).testTag("habit_parts_not_started"),
+                    )
+                }
+            }
+            items(day.parts, key = { "part_${it.id}" }) { part ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Text(part.name, Modifier.testTag("habit_part_${part.id}"))
+                    if (part.completed) {
+                        Text(
+                            stringResource(R.string.habit_part_completed),
+                            Modifier.testTag("habit_part_completed_${part.id}"),
+                        )
+                    } else if (parts.canMark) {
+                        TextButton(
+                            onClick = { presenter.markHabitPart(habitId, part.id) },
+                            modifier = Modifier.testTag("habit_part_mark_${part.id}"),
+                        ) {
+                            Text(stringResource(R.string.habit_part_mark))
+                        }
+                    }
+                }
+                HorizontalDivider()
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitPartMarkControls(habitId: String, mark: HabitPartMarkState, presenter: HistoryViewModel) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        when (mark) {
+            is HabitPartMarkState.Saving ->
+                LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_part_mark_saving"))
+            is HabitPartMarkState.Unconfirmed -> {
+                Text(stringResource(R.string.habit_mark_unconfirmed), Modifier.testTag("habit_part_mark_unconfirmed"))
+                TextButton(
+                    onClick = { presenter.retryHabitPartMark(habitId) },
+                    modifier = Modifier.testTag("habit_part_mark_retry"),
+                ) {
+                    Text(stringResource(R.string.habit_mark_retry))
+                }
+            }
+            is HabitPartMarkState.Refreshing, is HabitPartMarkState.RefreshFailed, HabitPartMarkState.Saved -> {
+                Text(stringResource(R.string.habit_mark_saved), Modifier.testTag("habit_part_mark_saved"))
+                when (mark) {
+                    is HabitPartMarkState.Refreshing ->
+                        LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_part_mark_refreshing"))
+                    is HabitPartMarkState.RefreshFailed -> {
+                        Text(
+                            stringResource(R.string.habit_part_mark_refresh_failed),
+                            Modifier.testTag("habit_part_mark_refresh_failed"),
+                        )
+                        TextButton(
+                            onClick = { presenter.reloadAfterHabitPartMark(habitId) },
+                            modifier = Modifier.testTag("habit_part_mark_reload"),
+                        ) {
+                            Text(stringResource(R.string.habit_part_mark_reload))
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            is HabitPartMarkState.Rejected -> Text(stringResource(mark.message), Modifier.testTag("habit_part_mark_error"))
         }
     }
 }

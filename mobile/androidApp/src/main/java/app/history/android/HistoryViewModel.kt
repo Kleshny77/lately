@@ -18,11 +18,14 @@ import app.history.core.DiaryEntryWriteResult
 import app.history.core.HabitCalendar
 import app.history.core.HabitCalendarWindow
 import app.history.core.HabitCompletionMarkResult
+import app.history.core.HabitDayParts
+import app.history.core.HabitDayPartsResult
 import app.history.core.HabitHistoryPeriod
 import app.history.core.HabitHistoryResult
 import app.history.core.HabitKind
 import app.history.core.HabitListEntry
 import app.history.core.HabitListResult
+import app.history.core.HabitPartMarkResult
 import app.history.core.HistoryClient
 import app.history.core.HistoryState
 import app.history.core.HistoryStatus
@@ -60,10 +63,14 @@ internal data class HabitWeekState(
     val loading: Boolean = false,
     val error: Int? = null,
     val mark: HabitMarkState? = null,
+    val parts: HabitPartsState? = null,
 ) {
     val canMark: Boolean
         get() = habit.kind == HabitKind.SIMPLE && !loading && error == null && days.isNotEmpty() &&
             (mark == null || mark == HabitMarkState.Saved || mark is HabitMarkState.Rejected)
+
+    val canOpenParts: Boolean
+        get() = habit.kind == HabitKind.COMPOUND && parts == null && !loading && error == null && days.isNotEmpty()
 }
 
 internal data class HabitMarkCommand(
@@ -81,6 +88,44 @@ internal sealed interface HabitMarkState {
     data object RefreshFailed : HabitMarkState
     data object Saved : HabitMarkState
     data class Rejected(val message: Int) : HabitMarkState
+}
+
+internal data class HabitPartsState(
+    val date: String,
+    val day: HabitDayParts? = null,
+    val loading: Boolean = false,
+    val error: Int? = null,
+    val mark: HabitPartMarkState? = null,
+) {
+    val canMark: Boolean
+        get() = !loading && error == null && day?.goal != null &&
+            (mark == null || mark == HabitPartMarkState.Saved || mark is HabitPartMarkState.Rejected)
+}
+
+internal data class HabitPartMarkCommand(
+    val habitId: String,
+    val partId: String,
+    val date: String,
+    val window: HabitCalendarWindow,
+    val generation: Long,
+)
+
+internal sealed interface HabitPartMarkState {
+    data class Saving(val command: HabitPartMarkCommand) : HabitPartMarkState
+    data class Unconfirmed(val command: HabitPartMarkCommand) : HabitPartMarkState
+    data class Refreshing(val command: HabitPartMarkCommand) : HabitPartMarkState
+    data class RefreshFailed(val command: HabitPartMarkCommand) : HabitPartMarkState
+    data object Saved : HabitPartMarkState
+    data class Rejected(val message: Int) : HabitPartMarkState
+
+    val pendingCommand: HabitPartMarkCommand?
+        get() = when (this) {
+            is Saving -> command
+            is Unconfirmed -> command
+            is Refreshing -> command
+            is RefreshFailed -> command
+            Saved, is Rejected -> null
+        }
 }
 
 internal data class DiaryState(
@@ -188,7 +233,7 @@ internal class HistoryViewModel(
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(HistoryScreenState())
     private var demoGeneration = 0L
-    private var habitMarkJob: Job? = null
+    private var habitDetailJob: Job? = null
     val state = mutableState.asStateFlow()
 
     init {
@@ -267,7 +312,7 @@ internal class HistoryViewModel(
         val habits = mutableState.value.habits ?: return
         val week = habits.week ?: return
         val window = week.window ?: return
-        if (week.loading || week.mark != null) return
+        if (week.loading || week.mark != null || week.parts != null) return
         val habitId = week.habit.id
         val generation = ++demoGeneration
         setHabits(habits.copy(week = week.copy(loading = true, error = null)))
@@ -295,7 +340,7 @@ internal class HistoryViewModel(
     private fun startHabitMark(habits: HabitDemoState, week: HabitWeekState, command: HabitMarkCommand) {
         // Reserve the command before another tap can start a separate completion.
         setHabits(habits.copy(week = week.copy(mark = HabitMarkState.Saving(command))))
-        habitMarkJob = viewModelScope.launch { sendHabitMark(command) }
+        habitDetailJob = viewModelScope.launch { sendHabitMark(command) }
     }
 
     private suspend fun sendHabitMark(command: HabitMarkCommand) {
@@ -333,7 +378,7 @@ internal class HistoryViewModel(
         if (week.habit.id != habitId || week.mark != HabitMarkState.RefreshFailed) return
         val generation = ++demoGeneration
         setHabits(habits.copy(week = week.copy(mark = HabitMarkState.Refreshing)))
-        habitMarkJob = viewModelScope.launch { readHabitWeek(habitId, window, generation, afterMark = true) }
+        habitDetailJob = viewModelScope.launch { readHabitWeek(habitId, window, generation, afterMark = true) }
     }
 
     private suspend fun readHabitWeek(habitId: String, window: HabitCalendarWindow, generation: Long, afterMark: Boolean) {
@@ -345,7 +390,7 @@ internal class HistoryViewModel(
             demoAuthRequired()
             return
         }
-        val days = (result as? HabitHistoryResult.Loaded)?.history?.periods?.takeIf { matchesHabitWeek(it, window) }
+        val days = loadedHabitDays(result, window)
         val updated = when {
             days != null -> week.copy(
                 days = days, loading = false, mark = if (afterMark) HabitMarkState.Saved else week.mark,
@@ -363,16 +408,204 @@ internal class HistoryViewModel(
         setHabits(current.copy(week = updated))
     }
 
+    fun openHabitParts(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        if (week.habit.id != habitId || !week.canOpenParts) return
+        val date = habitToday().toString()
+        if (HabitCalendar.currentWeek(date) == null) return
+        startHabitPartsRead(habits, week, date)
+    }
+
+    fun reloadHabitParts(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val parts = week.parts ?: return
+        if (week.habit.id != habitId || parts.loading || parts.error == null) return
+        startHabitPartsRead(habits, week, parts.date)
+    }
+
+    private fun startHabitPartsRead(habits: HabitDemoState, week: HabitWeekState, date: String) {
+        val habitId = week.habit.id
+        val generation = ++demoGeneration
+        setHabits(habits.copy(week = week.copy(parts = HabitPartsState(date, loading = true))))
+        habitDetailJob = viewModelScope.launch {
+            if (currentHabitParts(generation, habitId, date) == null) return@launch
+            val result = client.habitDayParts(habitId, date)
+            val current = currentHabitParts(generation, habitId, date) ?: return@launch
+            val selected = current.week ?: return@launch
+            val parts = selected.parts?.copy(loading = false) ?: return@launch
+            val updated = when (result) {
+                is HabitDayPartsResult.Loaded -> {
+                    if (validHabitParts(result.day, date)) parts.copy(day = result.day)
+                    else parts.copy(error = R.string.habit_parts_error)
+                }
+                HabitDayPartsResult.AuthRequired -> {
+                    demoAuthRequired()
+                    return@launch
+                }
+                HabitDayPartsResult.Offline -> parts.copy(error = R.string.habit_parts_offline)
+                HabitDayPartsResult.Unavailable, HabitDayPartsResult.NoParts ->
+                    parts.copy(error = R.string.habit_parts_unavailable)
+                else -> parts.copy(error = R.string.habit_parts_error)
+            }
+            setHabits(current.copy(week = selected.copy(parts = updated)))
+        }
+    }
+
+    fun closeHabitParts(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val parts = week.parts ?: return
+        if (week.habit.id != habitId) return
+        val generation = ++demoGeneration
+        cancelHabitDetailJob()
+        val command = parts.mark?.pendingCommand
+        if (command == null) {
+            setHabits(habits.copy(week = week.copy(parts = null)))
+            return
+        }
+        // A dismissed write may have reached the server. Observe the week under a new generation.
+        val window = command.window
+        val days = if (week.window == window) week.days else emptyList()
+        val updated = week.copy(window = window, days = days, loading = true, error = null, parts = null)
+        setHabits(habits.copy(week = updated))
+        habitDetailJob = viewModelScope.launch { readHabitWeek(habitId, window, generation, afterMark = false) }
+    }
+
+    fun markHabitPart(habitId: String, partId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val parts = week.parts ?: return
+        val day = parts.day ?: return
+        if (week.habit.id != habitId || !parts.canMark ||
+            day.parts.none { it.id == partId && !it.completed }
+        ) return
+        val date = habitToday().toString()
+        val window = HabitCalendar.currentWeek(date) ?: return
+        if (date != parts.date) {
+            // The previously loaded flags describe another day.
+            startHabitPartsRead(habits, week, date)
+            return
+        }
+        val command = HabitPartMarkCommand(habitId, partId, date, window, ++demoGeneration)
+        startHabitPartMark(habits, week, parts, command)
+    }
+
+    fun retryHabitPartMark(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val parts = week.parts ?: return
+        val command = (parts.mark as? HabitPartMarkState.Unconfirmed)?.command ?: return
+        if (week.habit.id != habitId || command.generation != demoGeneration) return
+        startHabitPartMark(habits, week, parts, command)
+    }
+
+    private fun startHabitPartMark(
+        habits: HabitDemoState, week: HabitWeekState, parts: HabitPartsState, command: HabitPartMarkCommand,
+    ) {
+        setHabits(habits.copy(week = week.copy(parts = parts.copy(mark = HabitPartMarkState.Saving(command)))))
+        habitDetailJob = viewModelScope.launch { sendHabitPartMark(command) }
+    }
+
+    private suspend fun sendHabitPartMark(command: HabitPartMarkCommand) {
+        val (habitId, partId, date, _, generation) = command
+        if (currentHabitParts(generation, habitId, date)?.week?.parts?.mark != HabitPartMarkState.Saving(command)) return
+        val result = client.markHabitPart(habitId, partId, date)
+        val current = currentHabitParts(generation, habitId, date) ?: return
+        val week = current.week ?: return
+        val parts = week.parts ?: return
+        val mark = when (result) {
+            HabitPartMarkResult.Accepted -> HabitPartMarkState.Refreshing(command)
+            HabitPartMarkResult.AuthRequired -> {
+                demoAuthRequired()
+                return
+            }
+            HabitPartMarkResult.Unavailable -> HabitPartMarkState.Rejected(R.string.habit_part_mark_unavailable)
+            HabitPartMarkResult.NotStarted -> HabitPartMarkState.Rejected(R.string.habit_parts_not_started)
+            HabitPartMarkResult.InvalidRequest -> HabitPartMarkState.Rejected(R.string.habit_mark_rejected)
+            HabitPartMarkResult.Unconfirmed -> HabitPartMarkState.Unconfirmed(command)
+        }
+        setHabits(current.copy(week = week.copy(parts = parts.copy(mark = mark))))
+        if (result == HabitPartMarkResult.Accepted) readAfterHabitPartMark(command)
+    }
+
+    fun reloadAfterHabitPartMark(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val parts = week.parts ?: return
+        val command = (parts.mark as? HabitPartMarkState.RefreshFailed)?.command ?: return
+        if (week.habit.id != habitId || command.generation != demoGeneration) return
+        setHabits(habits.copy(week = week.copy(parts = parts.copy(mark = HabitPartMarkState.Refreshing(command)))))
+        habitDetailJob = viewModelScope.launch { readAfterHabitPartMark(command) }
+    }
+
+    private suspend fun readAfterHabitPartMark(command: HabitPartMarkCommand) {
+        val (habitId, partId, date, window, generation) = command
+        if (currentHabitParts(generation, habitId, date) == null) return
+        val result = client.habitDayParts(habitId, date)
+        val current = currentHabitParts(generation, habitId, date) ?: return
+        if (result == HabitDayPartsResult.AuthRequired) {
+            demoAuthRequired()
+            return
+        }
+        val day = (result as? HabitDayPartsResult.Loaded)?.day
+        if (day == null || !validHabitParts(day, date) || day.parts.none { it.id == partId && it.completed }) {
+            failHabitPartRead(current, command)
+            return
+        }
+
+        val history = client.habitHistory(habitId, window.from, window.to, window.grouping)
+        val observed = currentHabitParts(generation, habitId, date) ?: return
+        if (history == HabitHistoryResult.AuthRequired) {
+            demoAuthRequired()
+            return
+        }
+        val days = loadedHabitDays(history, window)
+        val period = days?.firstOrNull { it.firstDay == date }
+        if (days == null || period == null || period.completedCount != day.completedCount ||
+            period.goalTotal != day.goal?.toString()
+        ) {
+            failHabitPartRead(observed, command)
+            return
+        }
+        val week = observed.week ?: return
+        val parts = week.parts?.copy(day = day, mark = HabitPartMarkState.Saved) ?: return
+        // Publish the verified pair together, keeping the previous values until both reads match.
+        setHabits(observed.copy(week = week.copy(window = window, days = days, parts = parts)))
+    }
+
+    private fun failHabitPartRead(current: HabitDemoState, command: HabitPartMarkCommand) {
+        val week = current.week ?: return
+        val parts = week.parts?.copy(mark = HabitPartMarkState.RefreshFailed(command)) ?: return
+        setHabits(current.copy(week = week.copy(parts = parts)))
+    }
+
+    private suspend fun currentHabitParts(generation: Long, habitId: String, date: String): HabitDemoState? =
+        currentHabits(generation, habitId)?.takeIf { it.week?.parts?.date == date }
+
+    private fun validHabitParts(day: HabitDayParts, date: String): Boolean {
+        val ids = day.parts.map { it.id }
+        if (day.date != date || ids.toSet().size != ids.size ||
+            ids.any { id -> runCatching { UUID.fromString(id).toString() }.getOrNull() != id } ||
+            day.completedCount != day.parts.count { it.completed }.toLong()
+        ) return false
+        return if (day.goal == null) day.completedCount == 0L else day.goal == day.parts.size
+    }
+
+    private fun loadedHabitDays(result: HabitHistoryResult, window: HabitCalendarWindow): List<HabitHistoryPeriod>? =
+        (result as? HabitHistoryResult.Loaded)?.history?.periods?.takeIf { matchesHabitWeek(it, window) }
+
     fun backFromHabits() {
         val habits = mutableState.value.habits ?: return
         ++demoGeneration
-        cancelHabitMark()
+        cancelHabitDetailJob()
         setHabits(if (habits.week == null) null else habits.copy(week = null))
     }
 
-    private fun cancelHabitMark() {
-        habitMarkJob?.cancel()
-        habitMarkJob = null
+    private fun cancelHabitDetailJob() {
+        habitDetailJob?.cancel()
+        habitDetailJob = null
     }
 
     private fun setHabits(habits: HabitDemoState?) {
@@ -810,7 +1043,7 @@ internal class HistoryViewModel(
 
     private fun demoAuthRequired() {
         ++demoGeneration
-        cancelHabitMark()
+        cancelHabitDetailJob()
         val screen = mutableState.value
         mutableState.value = screen.copy(
             history = screen.history?.copy(status = HistoryStatus.AUTH_REQUIRED),
@@ -824,7 +1057,7 @@ internal class HistoryViewModel(
         if (previous.busy) return
         // Clear demo UI before a session operation can wait behind an in-flight read.
         ++demoGeneration
-        cancelHabitMark()
+        cancelHabitDetailJob()
         mutableState.value = previous.copy(busy = true, diary = null, habits = null)
         viewModelScope.launch {
             mutableState.value = HistoryScreenState(operation(), busy = false)
