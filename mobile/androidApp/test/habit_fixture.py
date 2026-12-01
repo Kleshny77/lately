@@ -1,4 +1,4 @@
-"""Seed and read real habit history while holding selected emulator responses."""
+"""Exercise real habit history and writes while controlling selected emulator responses."""
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, urlencode, urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from demo import sign_in, verify_session_revoked
 
@@ -20,6 +20,8 @@ SIMPLE = "40000000-0000-4000-8000-000000000001"
 COMPOUND = "40000000-0000-4000-8000-000000000002"
 DATES = tuple((date(2024, 12, 30) + timedelta(days=index)).isoformat() for index in range(7))
 WINDOW = {"from": DATES[0], "to": DATES[-1], "group_by": "day"}
+TODAY = DATES[2]
+COMPLETIONS = f"{HABITS}/{SIMPLE}/completions/"
 EXPECTED = {
     SIMPLE: ("Витамины", "simple", (0, 2, 0, 0, 1, 0, 0), None),
     COMPOUND: ("Зубы", "compound", (0, 0, 1, 0, 0, 2, 0), "2"),
@@ -35,7 +37,7 @@ class HeldHistory:
 
 
 class HabitRelay:
-    def __init__(self, backend_port, request, credential):
+    def __init__(self, backend_port, request, credential, *, mark=False):
         self.backend_port = backend_port
         self.request = request
         self.credential = credential
@@ -44,6 +46,12 @@ class HabitRelay:
         self.released = []
         self.history_reads = []
         self.list_reads = []
+        self.mark = mark
+        self.mark_writes = []
+        self.mark_paths = []
+        self.mark_replies_dropped = 0
+        self.mark_retry_allowed = False
+        self.mark_read_fails = False
 
     def seed(self):
         token = sign_in(self.request, self.credential, expected_account="local-development")
@@ -69,7 +77,8 @@ class HabitRelay:
         if url.path.startswith(CONTROL):
             self.control(handler, url.path.removeprefix(CONTROL))
             return
-        if url.path.startswith(HABITS) and method != "GET":
+        completion_put = self.mark and method == "PUT" and url.path.startswith(COMPLETIONS)
+        if url.path.startswith(HABITS) and method != "GET" and not completion_put:
             handler.respond(405)
             return
         size = int(handler.headers.get("Content-Length", "0"))
@@ -81,15 +90,35 @@ class HabitRelay:
                 status, body, mime = response.status, response.read(), response.getheader("Content-Type")
 
         hold = None
+        drop = False
         with self.lock:
+            if completion_put:
+                self.mark_writes.append((url.path, payload, status))
+                if status == 204:
+                    if url.path not in self.mark_paths:
+                        self.mark_paths.append(url.path)
+                        if len(self.mark_paths) == 1:
+                            self.mark_read_fails = True
+                        if len(self.mark_paths) == 3:
+                            self.hold = HeldHistory(SIMPLE)
+                    if len(self.mark_paths) >= 2 and url.path == self.mark_paths[1] and not self.mark_retry_allowed:
+                        drop = True
+                        self.mark_replies_dropped += 1
             if url.path == HABITS and status == 200:
                 self.list_reads.append((parse_qs(url.query), len(json.loads(body)["habits"])))
             if url.path.startswith(f"{HABITS}/") and url.path.endswith("/history"):
                 habit = url.path.split("/")[-2]
+                if self.mark_read_fails and habit == SIMPLE and status == 200:
+                    self.mark_read_fails = False
+                    status, body, mime = 500, b'{"code":"storage_error"}', "application/json"
                 self.history_reads.append((habit, parse_qs(url.query), status))
                 if self.hold and self.hold.habit == habit and not self.hold.waiting.is_set() and status == 200:
                     hold = self.hold
                     hold.waiting.set()
+        if drop:
+            # Keep even automatic transport retries under the outage until the UI retries.
+            handler.close_connection = True
+            return
         if hold:
             hold.released.wait(timeout=25)
         try:
@@ -110,6 +139,11 @@ class HabitRelay:
             return
         with self.lock:
             hold = self.hold
+            if self.mark and handler.command == "POST" and action == "allow_retry":
+                if self.mark_replies_dropped and not self.mark_retry_allowed:
+                    self.mark_retry_allowed = True
+                    handler.respond(204)
+                    return
             if handler.command == "GET" and action == "status":
                 status = {"waiting": bool(hold and hold.waiting.is_set() and not hold.completed.is_set()),
                           "completed": bool(hold and hold.completed.is_set())}
@@ -138,7 +172,31 @@ class HabitRelay:
             raise RuntimeError("Эмулятор запросил неожиданную привычку или диапазон недели.")
         if self.released != [SIMPLE, COMPOUND]:
             raise RuntimeError("Эмулятор не освободил оба задержанных ответа.")
+        self.verify_saved_history()
 
+    def verify_marks(self):
+        dropped = self.mark_replies_dropped
+        if not dropped or not self.mark_retry_allowed or len(self.mark_paths) != 3:
+            raise RuntimeError("Ожидались три отдельные отметки и потерянный ответ перед ручным повтором.")
+        first, replay, last = self.mark_paths
+        expected_paths = [first] + [replay] * (dropped + 1) + [last]
+        if [path for path, _, _ in self.mark_writes] != expected_paths:
+            raise RuntimeError("Эмулятор повторил не ту отметку или отправил лишнюю команду записи.")
+        for path, body, status in self.mark_writes:
+            completion_id = path.removeprefix(COMPLETIONS)
+            if (path != COMPLETIONS + str(UUID(completion_id)) or status != 204
+                    or json.loads(body or b"{}") != {"date": TODAY}):
+                raise RuntimeError("Записана неожиданная привычка, дата или команда отметки.")
+        if any(write != self.mark_writes[1] for write in self.mark_writes[2:-1]):
+            raise RuntimeError("При повторе отметки изменилось тело запроса.")
+
+        query = {key: [value] for key, value in WINDOW.items()}
+        expected = [(COMPOUND, 200), (SIMPLE, 200), (SIMPLE, 500), (SIMPLE, 200), (SIMPLE, 200), (SIMPLE, 200)]
+        if self.history_reads != [(habit, query, status) for habit, status in expected] or self.released != [SIMPLE]:
+            raise RuntimeError("Не подтверждены адресное восстановление чтения или выход до последнего ответа.")
+        self.verify_saved_history(today_marks=3)
+
+    def verify_saved_history(self, *, today_marks=None):
         token = sign_in(self.request, self.credential, expected_account="local-development")
         try:
             for habit, (_, _, counts, goal) in EXPECTED.items():
@@ -147,6 +205,8 @@ class HabitRelay:
                 if response["group_by"] != "day" or len(periods) != len(DATES):
                     raise RuntimeError("На стенде ожидалось семь дневных результатов.")
                 for period, day, count in zip(periods, DATES, counts, strict=True):
+                    if today_marks is not None and habit == SIMPLE and day == TODAY:
+                        count = today_marks
                     actual = (period["period_start"], period["first_day"], period["last_day"],
                               period["completed_count"], period["goal_total"])
                     if actual != (day, day, day, count, goal):
@@ -156,8 +216,8 @@ class HabitRelay:
 
 
 @contextmanager
-def habit_relay(backend_port, request, credential):
-    relay = HabitRelay(backend_port, request, credential)
+def habit_relay(backend_port, request, credential, *, mark=False):
+    relay = HabitRelay(backend_port, request, credential, mark=mark)
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, status, body=b"", mime=None):

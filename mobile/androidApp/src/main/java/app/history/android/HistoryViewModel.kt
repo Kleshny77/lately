@@ -17,8 +17,10 @@ import app.history.core.DiaryEntryPreparationResult
 import app.history.core.DiaryEntryWriteResult
 import app.history.core.HabitCalendar
 import app.history.core.HabitCalendarWindow
+import app.history.core.HabitCompletionMarkResult
 import app.history.core.HabitHistoryPeriod
 import app.history.core.HabitHistoryResult
+import app.history.core.HabitKind
 import app.history.core.HabitListEntry
 import app.history.core.HabitListResult
 import app.history.core.HistoryClient
@@ -26,6 +28,7 @@ import app.history.core.HistoryState
 import app.history.core.HistoryStatus
 import java.time.LocalDate
 import java.util.UUID
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,7 +59,29 @@ internal data class HabitWeekState(
     val days: List<HabitHistoryPeriod> = emptyList(),
     val loading: Boolean = false,
     val error: Int? = null,
+    val mark: HabitMarkState? = null,
+) {
+    val canMark: Boolean
+        get() = habit.kind == HabitKind.SIMPLE && !loading && error == null && days.isNotEmpty() &&
+            (mark == null || mark == HabitMarkState.Saved || mark is HabitMarkState.Rejected)
+}
+
+internal data class HabitMarkCommand(
+    val habitId: String,
+    val completionId: String,
+    val date: String,
+    val window: HabitCalendarWindow,
+    val generation: Long,
 )
+
+internal sealed interface HabitMarkState {
+    data class Saving(val command: HabitMarkCommand) : HabitMarkState
+    data class Unconfirmed(val command: HabitMarkCommand) : HabitMarkState
+    data object Refreshing : HabitMarkState
+    data object RefreshFailed : HabitMarkState
+    data object Saved : HabitMarkState
+    data class Rejected(val message: Int) : HabitMarkState
+}
 
 internal data class DiaryState(
     val days: DiaryPage<DiaryDayListItem> = DiaryPage(),
@@ -163,6 +188,7 @@ internal class HistoryViewModel(
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(HistoryScreenState())
     private var demoGeneration = 0L
+    private var habitMarkJob: Job? = null
     val state = mutableState.asStateFlow()
 
     init {
@@ -241,38 +267,112 @@ internal class HistoryViewModel(
         val habits = mutableState.value.habits ?: return
         val week = habits.week ?: return
         val window = week.window ?: return
-        if (week.loading) return
+        if (week.loading || week.mark != null) return
         val habitId = week.habit.id
         val generation = ++demoGeneration
         setHabits(habits.copy(week = week.copy(loading = true, error = null)))
-        viewModelScope.launch {
-            if (currentHabits(generation, habitId) == null) return@launch
-            val result = client.habitHistory(habitId, window.from, window.to, window.grouping)
-            val current = currentHabits(generation, habitId) ?: return@launch
-            val selected = current.week?.copy(loading = false) ?: return@launch
-            val updated = when (result) {
-                is HabitHistoryResult.Loaded ->
-                    if (matchesHabitWeek(result.history.periods, window)) {
-                        selected.copy(days = result.history.periods)
-                    } else {
-                        selected.copy(error = R.string.habit_week_error)
-                    }
-                HabitHistoryResult.AuthRequired -> {
-                    demoAuthRequired()
-                    return@launch
-                }
-                HabitHistoryResult.Unavailable -> selected.copy(error = R.string.habit_week_unavailable)
-                HabitHistoryResult.Offline -> selected.copy(error = R.string.habit_offline)
-                else -> selected.copy(error = R.string.habit_week_error)
-            }
-            setHabits(current.copy(week = updated))
+        viewModelScope.launch { readHabitWeek(habitId, window, generation, afterMark = false) }
+    }
+
+    fun markHabitToday(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        if (week.habit.id != habitId || !week.canMark) return
+        val date = habitToday().toString()
+        val window = HabitCalendar.currentWeek(date) ?: return
+        val command = HabitMarkCommand(habitId, UUID.randomUUID().toString(), date, window, ++demoGeneration)
+        startHabitMark(habits, week, command)
+    }
+
+    fun retryHabitMark(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val command = (week.mark as? HabitMarkState.Unconfirmed)?.command ?: return
+        if (command.generation != demoGeneration || command.habitId != habitId || week.habit.id != habitId) return
+        startHabitMark(habits, week, command)
+    }
+
+    private fun startHabitMark(habits: HabitDemoState, week: HabitWeekState, command: HabitMarkCommand) {
+        // Reserve the command before another tap can start a separate completion.
+        setHabits(habits.copy(week = week.copy(mark = HabitMarkState.Saving(command))))
+        habitMarkJob = viewModelScope.launch { sendHabitMark(command) }
+    }
+
+    private suspend fun sendHabitMark(command: HabitMarkCommand) {
+        val habitId = command.habitId
+        val generation = command.generation
+        if (currentHabits(generation, habitId)?.week?.mark != HabitMarkState.Saving(command)) return
+        val result = client.markHabitCompletion(habitId, command.completionId, command.date)
+        val current = currentHabits(generation, habitId) ?: return
+        val week = current.week ?: return
+        if (result == HabitCompletionMarkResult.Accepted) {
+            val days = if (week.window == command.window) week.days else emptyList()
+            val refreshing = week.copy(window = command.window, days = days, mark = HabitMarkState.Refreshing)
+            setHabits(current.copy(week = refreshing))
+            readHabitWeek(habitId, command.window, generation, afterMark = true)
+            return
         }
+        val mark = when (result) {
+            HabitCompletionMarkResult.AuthRequired -> {
+                demoAuthRequired()
+                return
+            }
+            HabitCompletionMarkResult.Unavailable -> HabitMarkState.Rejected(R.string.habit_week_unavailable)
+            HabitCompletionMarkResult.UsesParts -> HabitMarkState.Rejected(R.string.habit_mark_uses_parts)
+            HabitCompletionMarkResult.InvalidRequest, HabitCompletionMarkResult.CompletionIdReused ->
+                HabitMarkState.Rejected(R.string.habit_mark_rejected)
+            else -> HabitMarkState.Unconfirmed(command)
+        }
+        setHabits(current.copy(week = week.copy(mark = mark)))
+    }
+
+    fun reloadAfterHabitMark(habitId: String) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val window = week.window ?: return
+        if (week.habit.id != habitId || week.mark != HabitMarkState.RefreshFailed) return
+        val generation = ++demoGeneration
+        setHabits(habits.copy(week = week.copy(mark = HabitMarkState.Refreshing)))
+        habitMarkJob = viewModelScope.launch { readHabitWeek(habitId, window, generation, afterMark = true) }
+    }
+
+    private suspend fun readHabitWeek(habitId: String, window: HabitCalendarWindow, generation: Long, afterMark: Boolean) {
+        if (currentHabits(generation, habitId) == null) return
+        val result = client.habitHistory(habitId, window.from, window.to, window.grouping)
+        val current = currentHabits(generation, habitId) ?: return
+        val week = current.week ?: return
+        if (result == HabitHistoryResult.AuthRequired) {
+            demoAuthRequired()
+            return
+        }
+        val days = (result as? HabitHistoryResult.Loaded)?.history?.periods?.takeIf { matchesHabitWeek(it, window) }
+        val updated = when {
+            days != null -> week.copy(
+                days = days, loading = false, mark = if (afterMark) HabitMarkState.Saved else week.mark,
+            )
+            afterMark -> week.copy(mark = HabitMarkState.RefreshFailed)
+            else -> {
+                val error = when (result) {
+                    HabitHistoryResult.Unavailable -> R.string.habit_week_unavailable
+                    HabitHistoryResult.Offline -> R.string.habit_offline
+                    else -> R.string.habit_week_error
+                }
+                week.copy(loading = false, error = error)
+            }
+        }
+        setHabits(current.copy(week = updated))
     }
 
     fun backFromHabits() {
         val habits = mutableState.value.habits ?: return
         ++demoGeneration
+        cancelHabitMark()
         setHabits(if (habits.week == null) null else habits.copy(week = null))
+    }
+
+    private fun cancelHabitMark() {
+        habitMarkJob?.cancel()
+        habitMarkJob = null
     }
 
     private fun setHabits(habits: HabitDemoState?) {
@@ -710,6 +810,7 @@ internal class HistoryViewModel(
 
     private fun demoAuthRequired() {
         ++demoGeneration
+        cancelHabitMark()
         val screen = mutableState.value
         mutableState.value = screen.copy(
             history = screen.history?.copy(status = HistoryStatus.AUTH_REQUIRED),
@@ -723,6 +824,7 @@ internal class HistoryViewModel(
         if (previous.busy) return
         // Clear demo UI before a session operation can wait behind an in-flight read.
         ++demoGeneration
+        cancelHabitMark()
         mutableState.value = previous.copy(busy = true, diary = null, habits = null)
         viewModelScope.launch {
             mutableState.value = HistoryScreenState(operation(), busy = false)
