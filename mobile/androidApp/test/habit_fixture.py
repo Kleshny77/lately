@@ -21,6 +21,9 @@ COMPOUND = "40000000-0000-4000-8000-000000000002"
 DATES = tuple((date(2024, 12, 30) + timedelta(days=index)).isoformat() for index in range(7))
 WINDOW = {"from": DATES[0], "to": DATES[-1], "group_by": "day"}
 TODAY = DATES[2]
+PART_MARK_DATE = DATES[3]
+PARTS = f"{HABITS}/{COMPOUND}/parts"
+COMPOUND_HISTORY = f"{HABITS}/{COMPOUND}/history"
 COMPLETIONS = f"{HABITS}/{SIMPLE}/completions/"
 EXPECTED = {
     SIMPLE: ("Витамины", "simple", (0, 2, 0, 0, 1, 0, 0), None),
@@ -37,7 +40,7 @@ class HeldHistory:
 
 
 class HabitRelay:
-    def __init__(self, backend_port, request, credential, *, mark=False):
+    def __init__(self, backend_port, request, credential, *, mark=False, part_ids=None):
         self.backend_port = backend_port
         self.request = request
         self.credential = credential
@@ -47,6 +50,10 @@ class HabitRelay:
         self.history_reads = []
         self.list_reads = []
         self.mark = mark
+        self.part_ids = part_ids
+        self.seeded_part_ids = None
+        self.part_paths = tuple(f"{PARTS}/{part}/completions/{PART_MARK_DATE}" for part in part_ids or ())
+        self.part_reads = []
         self.mark_writes = []
         self.mark_paths = []
         self.mark_replies_dropped = 0
@@ -66,6 +73,7 @@ class HabitRelay:
             for day in (DATES[1], DATES[1], DATES[4]):
                 self.request("PUT", f"{HABITS}/{SIMPLE}/completions/{uuid4()}", 204, {"date": day}, token)
             morning, evening = (part["id"] for part in compound["parts"])
+            self.seeded_part_ids = morning, evening
             for part, day in ((morning, DATES[2]), (morning, DATES[5]), (evening, DATES[5])):
                 self.request("PUT", f"{HABITS}/{COMPOUND}/parts/{part}/completions/{day}", 204, token=token)
         finally:
@@ -78,7 +86,8 @@ class HabitRelay:
             self.control(handler, url.path.removeprefix(CONTROL))
             return
         completion_put = self.mark and method == "PUT" and url.path.startswith(COMPLETIONS)
-        if url.path.startswith(HABITS) and method != "GET" and not completion_put:
+        part_put = method == "PUT" and url.path in self.part_paths
+        if url.path.startswith(HABITS) and method != "GET" and not (completion_put or part_put):
             handler.respond(405)
             return
         size = int(handler.headers.get("Content-Length", "0"))
@@ -104,6 +113,14 @@ class HabitRelay:
                     if len(self.mark_paths) >= 2 and url.path == self.mark_paths[1] and not self.mark_retry_allowed:
                         drop = True
                         self.mark_replies_dropped += 1
+            if part_put:
+                self.mark_writes.append((url.path, payload, status))
+                drop = self.prepare_part_reply(url.path, status)
+            if self.part_ids and method == "GET" and url.path == PARTS:
+                if self.mark_read_fails and status == 200:
+                    self.mark_read_fails = False
+                    status, body, mime = 500, b'{"code":"storage_error"}', "application/json"
+                self.part_reads.append((url.path, parse_qs(url.query), status))
             if url.path == HABITS and status == 200:
                 self.list_reads.append((parse_qs(url.query), len(json.loads(body)["habits"])))
             if url.path.startswith(f"{HABITS}/") and url.path.endswith("/history"):
@@ -112,6 +129,8 @@ class HabitRelay:
                     self.mark_read_fails = False
                     status, body, mime = 500, b'{"code":"storage_error"}', "application/json"
                 self.history_reads.append((habit, parse_qs(url.query), status))
+                if self.part_ids and url.path == COMPOUND_HISTORY:
+                    self.part_reads.append((url.path, parse_qs(url.query), status))
                 if self.hold and self.hold.habit == habit and not self.hold.waiting.is_set() and status == 200:
                     hold = self.hold
                     hold.waiting.set()
@@ -132,6 +151,19 @@ class HabitRelay:
                         self.released.append(hold.habit)
                     hold.completed.set()
 
+    def prepare_part_reply(self, path, status):
+        if status != 204:
+            return False
+        morning, evening = self.part_paths
+        if path == evening:
+            self.hold = HeldHistory(COMPOUND)
+        elif path == morning and not self.mark_retry_allowed:
+            self.mark_replies_dropped += 1
+            return True
+        else:
+            self.mark_read_fails = True
+        return False
+
     def control(self, handler, action):
         if handler.command == "POST" and action == "seed":
             self.seed()
@@ -139,7 +171,11 @@ class HabitRelay:
             return
         with self.lock:
             hold = self.hold
-            if self.mark and handler.command == "POST" and action == "allow_retry":
+            if self.part_ids and handler.command == "GET" and action == "parts":
+                ids = dict(zip(("morning", "evening"), self.part_ids, strict=True))
+                handler.respond(200, json.dumps(ids).encode(), "application/json")
+                return
+            if (self.mark or self.part_ids) and handler.command == "POST" and action == "allow_retry":
                 if self.mark_replies_dropped and not self.mark_retry_allowed:
                     self.mark_retry_allowed = True
                     handler.respond(204)
@@ -196,7 +232,40 @@ class HabitRelay:
             raise RuntimeError("Не подтверждены адресное восстановление чтения или выход до последнего ответа.")
         self.verify_saved_history(today_marks=3)
 
-    def verify_saved_history(self, *, today_marks=None):
+    def verify_part_marks(self):
+        dropped = self.mark_replies_dropped
+        if not dropped or not self.mark_retry_allowed:
+            raise RuntimeError("Ожидался потерянный ответ перед ручным повтором части.")
+        morning, evening = self.part_paths
+        expected_writes = [(morning, None, 204)] * (dropped + 1) + [(evening, None, 204)]
+        if self.mark_writes != expected_writes:
+            raise RuntimeError("Изменились адрес, дата, тело повтора или число запросов записи.")
+        week_query = {key: [value] for key, value in WINDOW.items()}
+        part_query = {"date": [PART_MARK_DATE]}
+        week_read = (COMPOUND_HISTORY, week_query, 200)
+        part_read = (PARTS, part_query, 200)
+        expected_reads = [
+            week_read, part_read, (PARTS, part_query, 500), part_read, week_read,
+            part_read, week_read, week_read, part_read,
+        ]
+        if self.part_reads != expected_reads or self.released != [COMPOUND]:
+            raise RuntimeError("Не подтверждены повтор чтения или обновление недели после закрытия частей.")
+        self.verify_saved_history(today_marks=3, compound_part_marked=True)
+
+        token = sign_in(self.request, self.credential, expected_account="local-development")
+        try:
+            for day, expected in ((PART_MARK_DATE, (True, True)), (TODAY, (True, False))):
+                snapshot = self.request("GET", f"{PARTS}?date={day}", 200, token=token)
+                actual = (snapshot["date"], snapshot["goal"], snapshot["completed_count"])
+                if actual != (day, 2, sum(expected)):
+                    raise RuntimeError("Не совпали дата, цель или счётчик частей.")
+                parts = [(part["id"], part["name"], part["completed"]) for part in snapshot["parts"]]
+                if parts != list(zip(self.part_ids, ("Утро", "Вечер"), expected, strict=True)):
+                    raise RuntimeError("Ожидались две части в исходном порядке и неизменённый соседний день.")
+        finally:
+            verify_session_revoked(self.request, token)
+
+    def verify_saved_history(self, *, today_marks=None, compound_part_marked=False):
         token = sign_in(self.request, self.credential, expected_account="local-development")
         try:
             for habit, (_, _, counts, goal) in EXPECTED.items():
@@ -207,6 +276,8 @@ class HabitRelay:
                 for period, day, count in zip(periods, DATES, counts, strict=True):
                     if today_marks is not None and habit == SIMPLE and day == TODAY:
                         count = today_marks
+                    if compound_part_marked and habit == COMPOUND and day == PART_MARK_DATE:
+                        count = 2
                     actual = (period["period_start"], period["first_day"], period["last_day"],
                               period["completed_count"], period["goal_total"])
                     if actual != (day, day, day, count, goal):
@@ -216,8 +287,8 @@ class HabitRelay:
 
 
 @contextmanager
-def habit_relay(backend_port, request, credential, *, mark=False):
-    relay = HabitRelay(backend_port, request, credential, mark=mark)
+def habit_relay(backend_port, request, credential, *, mark=False, part_ids=None):
+    relay = HabitRelay(backend_port, request, credential, mark=mark, part_ids=part_ids)
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, status, body=b"", mime=None):
