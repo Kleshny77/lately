@@ -214,18 +214,32 @@ def smoke_habits(serial, port, credential):
         return demo_request(port, method, path, status, payload, token, None)
 
     with habit_relay(port, request, credential) as (relay_port, relay):
-        result = adb(serial, "shell", "am", "instrument", "-w", "-r",
-                     "-e", "class", HABIT_WEEK_TEST, "-e", "habit_origin", f"http://10.0.2.2:{relay_port}",
-                     "-e", "habit_credential", credential, RUNNER, timeout=180)
         try:
-            verify_instrumentation(serial, result, credential, {HABIT_WEEK_TEST},
-                                   "Compose-тест недели привычки не прошёл.")
+            run_habit_test(serial, relay_port, credential, "readsTwoWeeksAndDiscardsResponsesAfterLeaving")
             relay.verify()
         finally:
             print("Habit relay: list page sizes", [size for _, size in relay.list_reads],
                   "history statuses", [status for _, _, status in relay.history_reads],
                   "released replies", len(relay.released))
     print("Android habit week verified: empty list, pagination, seven dates per habit, back and sign-out.")
+
+    with habit_relay(port, request, credential, mark=True) as (relay_port, relay):
+        try:
+            run_habit_test(serial, relay_port, credential, "marksSimpleHabitAndRetriesTheSameCompletion")
+            relay.verify_marks()
+        finally:
+            print("Habit mark relay: PUT statuses", [status for _, _, status in relay.mark_writes],
+                  "dropped replies", relay.mark_replies_dropped,
+                  "GET statuses", [status for _, _, status in relay.history_reads],
+                  "released replies", len(relay.released))
+    print("Android habit mark verified: three distinct marks, exact retry, read-only recovery and sign-out.")
+
+
+def run_habit_test(serial, relay_port, credential, method):
+    result = adb(serial, "shell", "am", "instrument", "-w", "-r", "-e", "class", f"{HABIT_WEEK_TEST}#{method}",
+                 "-e", "habit_origin", f"http://10.0.2.2:{relay_port}", "-e", "habit_credential", credential,
+                 RUNNER, timeout=180)
+    verify_instrumentation(serial, result, credential, {HABIT_WEEK_TEST}, "Compose-тест привычек не прошёл.")
 
 
 def verify_instrumentation(serial, result, credential, expected_classes, error_message):
