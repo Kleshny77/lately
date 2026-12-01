@@ -3,6 +3,8 @@ package app.history.android
 import android.icu.lang.UCharacter
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.history.core.CompoundHabitCreationCommand
+import app.history.core.CompoundHabitCreationResult
 import app.history.core.DiaryClarificationCommand
 import app.history.core.DiaryClarificationPreparationResult
 import app.history.core.DiaryClarificationResult
@@ -61,16 +63,37 @@ internal data class HabitDemoState(
 }
 
 internal data class HabitCreationDraft(
+    val kind: HabitKind,
     val name: String = "",
+    val parts: List<HabitCreationPart> = if (kind == HabitKind.COMPOUND) List(2) { HabitCreationPart() } else emptyList(),
     val pending: PendingHabitCreation? = null,
     val saving: Boolean = false,
     val error: Int? = null,
 ) {
     val canEdit: Boolean get() = pending == null
-    val canSave: Boolean get() = canEdit && name.any { !UCharacter.isUWhiteSpace(it.code) }
+    val canSave: Boolean
+        get() = canEdit && name.hasText() &&
+            (kind != HabitKind.COMPOUND || (parts.size >= 2 && parts.all { it.name.hasText() }))
+
+    private fun String.hasText(): Boolean = any { !UCharacter.isUWhiteSpace(it.code) }
 }
 
-internal data class PendingHabitCreation(val command: SimpleHabitCreationCommand, val generation: Long)
+internal data class HabitCreationPart(val id: String = UUID.randomUUID().toString(), val name: String = "")
+
+internal sealed interface HabitCreationCommand {
+    data class Simple(val request: SimpleHabitCreationCommand) : HabitCreationCommand
+    data class Compound(val request: CompoundHabitCreationCommand) : HabitCreationCommand
+}
+
+internal data class PendingHabitCreation(val command: HabitCreationCommand, val generation: Long)
+
+private sealed interface HabitCreationOutcome {
+    data class Accepted(val item: HabitListEntry) : HabitCreationOutcome
+    data object AuthRequired : HabitCreationOutcome
+    data object Invalid : HabitCreationOutcome
+    data object IdReused : HabitCreationOutcome
+    data object Unconfirmed : HabitCreationOutcome
+}
 
 internal data class HabitWeekState(
     val habit: HabitListEntry,
@@ -318,16 +341,40 @@ internal class HistoryViewModel(
         }
     }
 
-    fun openHabitCreation() {
+    fun openHabitCreation(kind: HabitKind) {
         val habits = mutableState.value.habits ?: return
         if (!habits.canStartCreation) return
-        setHabits(habits.copy(creation = HabitCreationDraft()))
+        setHabits(habits.copy(creation = HabitCreationDraft(kind)))
     }
 
     fun changeHabitCreationName(name: String) {
         val habits = mutableState.value.habits ?: return
-        if (habits.creation?.canEdit != true) return
-        setHabits(habits.copy(creation = HabitCreationDraft(name = name)))
+        val draft = habits.creation ?: return
+        if (!draft.canEdit) return
+        setHabits(habits.copy(creation = draft.copy(name = name, error = null)))
+    }
+
+    fun addHabitCreationPart() {
+        val habits = mutableState.value.habits ?: return
+        val draft = habits.creation ?: return
+        if (!draft.canEdit || draft.kind != HabitKind.COMPOUND) return
+        setHabits(habits.copy(creation = draft.copy(parts = draft.parts + HabitCreationPart(), error = null)))
+    }
+
+    fun changeHabitCreationPart(partId: String, name: String) {
+        val habits = mutableState.value.habits ?: return
+        val draft = habits.creation ?: return
+        if (!draft.canEdit || draft.parts.none { it.id == partId }) return
+        val parts = draft.parts.map { if (it.id == partId) it.copy(name = name) else it }
+        setHabits(habits.copy(creation = draft.copy(parts = parts, error = null)))
+    }
+
+    fun removeHabitCreationPart(partId: String) {
+        val habits = mutableState.value.habits ?: return
+        val draft = habits.creation ?: return
+        if (!draft.canEdit || draft.parts.size <= 2 || draft.parts.none { it.id == partId }) return
+        val parts = draft.parts.filterNot { it.id == partId }
+        setHabits(habits.copy(creation = draft.copy(parts = parts, error = null)))
     }
 
     fun cancelHabitCreation() {
@@ -342,7 +389,17 @@ internal class HistoryViewModel(
         val habits = mutableState.value.habits ?: return
         val draft = habits.creation ?: return
         if (!draft.canSave) return
-        val command = SimpleHabitCreationCommand(UUID.randomUUID().toString(), draft.name)
+        val habitId = UUID.randomUUID().toString()
+        val command = if (draft.kind == HabitKind.COMPOUND) {
+            val date = habitToday().toString()
+            if (HabitCalendar.currentWeek(date) == null) {
+                setHabits(habits.copy(creation = draft.copy(error = R.string.habit_create_compound_invalid)))
+                return
+            }
+            HabitCreationCommand.Compound(CompoundHabitCreationCommand(habitId, draft.name, date, draft.parts.map { it.name }))
+        } else {
+            HabitCreationCommand.Simple(SimpleHabitCreationCommand(habitId, draft.name))
+        }
         submitHabitCreation(habits, draft, PendingHabitCreation(command, ++demoGeneration))
     }
 
@@ -362,12 +419,12 @@ internal class HistoryViewModel(
 
     private suspend fun sendHabitCreation(pending: PendingHabitCreation) {
         if (currentHabits(pending.generation)?.creation?.pending != pending) return
-        val result = client.createSimpleHabit(pending.command)
+        val result = createHabit(pending.command)
         val current = currentHabits(pending.generation) ?: return
         val draft = current.creation?.takeIf { it.pending == pending } ?: return
         when (result) {
-            is SimpleHabitCreationResult.Accepted -> {
-                val item = HabitListEntry(result.habit.id, result.habit.name, HabitKind.SIMPLE)
+            is HabitCreationOutcome.Accepted -> {
+                val item = result.item
                 val items = if (current.items.any { it.id == item.id }) {
                     current.items.map { if (it.id == item.id) item else it }
                 } else {
@@ -376,12 +433,35 @@ internal class HistoryViewModel(
                 setHabits(current.copy(items = items, creation = null))
                 openHabitWeek(item.id)
             }
-            SimpleHabitCreationResult.AuthRequired -> demoAuthRequired()
-            SimpleHabitCreationResult.InvalidRequest ->
-                setHabits(current.copy(creation = HabitCreationDraft(draft.name, error = R.string.habit_create_invalid)))
-            SimpleHabitCreationResult.IdReused ->
-                setHabits(current.copy(creation = HabitCreationDraft(draft.name, error = R.string.habit_create_id_reused)))
-            SimpleHabitCreationResult.Unconfirmed -> setHabits(current.copy(creation = draft.copy(saving = false)))
+            HabitCreationOutcome.AuthRequired -> demoAuthRequired()
+            HabitCreationOutcome.Invalid -> {
+                val error = if (draft.kind == HabitKind.COMPOUND) R.string.habit_create_compound_invalid
+                else R.string.habit_create_invalid
+                setHabits(current.copy(creation = draft.copy(pending = null, saving = false, error = error)))
+            }
+            HabitCreationOutcome.IdReused -> setHabits(current.copy(creation = draft.copy(
+                pending = null, saving = false, error = R.string.habit_create_id_reused,
+            )))
+            HabitCreationOutcome.Unconfirmed -> setHabits(current.copy(creation = draft.copy(saving = false)))
+        }
+    }
+
+    private suspend fun createHabit(command: HabitCreationCommand): HabitCreationOutcome = when (command) {
+        is HabitCreationCommand.Simple -> when (val result = client.createSimpleHabit(command.request)) {
+            is SimpleHabitCreationResult.Accepted ->
+                HabitCreationOutcome.Accepted(HabitListEntry(result.habit.id, result.habit.name, HabitKind.SIMPLE))
+            SimpleHabitCreationResult.AuthRequired -> HabitCreationOutcome.AuthRequired
+            SimpleHabitCreationResult.InvalidRequest -> HabitCreationOutcome.Invalid
+            SimpleHabitCreationResult.IdReused -> HabitCreationOutcome.IdReused
+            SimpleHabitCreationResult.Unconfirmed -> HabitCreationOutcome.Unconfirmed
+        }
+        is HabitCreationCommand.Compound -> when (val result = client.createCompoundHabit(command.request)) {
+            is CompoundHabitCreationResult.Accepted ->
+                HabitCreationOutcome.Accepted(HabitListEntry(result.habit.id, result.habit.name, HabitKind.COMPOUND))
+            CompoundHabitCreationResult.AuthRequired -> HabitCreationOutcome.AuthRequired
+            CompoundHabitCreationResult.InvalidRequest -> HabitCreationOutcome.Invalid
+            CompoundHabitCreationResult.IdReused -> HabitCreationOutcome.IdReused
+            CompoundHabitCreationResult.Unconfirmed -> HabitCreationOutcome.Unconfirmed
         }
     }
 

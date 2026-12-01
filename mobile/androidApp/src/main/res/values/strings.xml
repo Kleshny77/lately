@@ -103,4 +103,9 @@
     <string name="habit_create_retry">Повторить сохранение</string>
     <string name="habit_create_invalid">Проверьте название привычки.</string>
     <string name="habit_create_id_reused">Конфликт сохранения. Сохраните привычку ещё раз.</string>
+    <string name="habit_create_compound_open">Добавить составную привычку</string>
+    <string name="habit_create_compound_add_part">Добавить часть</string>
+    <string name="habit_create_compound_remove_part">Удалить</string>
+    <string name="habit_create_compound_part">Часть %1$d</string>
+    <string name="habit_create_compound_invalid">Проверьте название привычки и её части.</string>
 </resources>

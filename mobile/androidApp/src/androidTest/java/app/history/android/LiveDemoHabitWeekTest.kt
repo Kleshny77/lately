@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -171,11 +172,6 @@ class LiveDemoHabitWeekTest {
         val save = "habit_create_save"
         val retry = "habit_create_retry"
 
-        fun showInList(tag: String) = node(tag).also {
-            node("habit_list").performScrollToNode(hasTestTag(tag))
-            it.performScrollTo()
-        }
-
         fun submit(title: String) {
             await("The create button did not appear") { hasTag(open) }
             showInList(open).performClick()
@@ -211,6 +207,82 @@ class LiveDemoHabitWeekTest {
         await("The second creation did not enter the saving state") { hasTag("habit_create_saving") }
         signOutBeforeReply(origin, id)
         node(name).assertDoesNotExist()
+    }
+
+    @Test
+    fun createsCompoundHabitAndMarksOnePart() = withDemo { origin ->
+        val open = "habit_create_compound_open"
+        val name = "habit_create_compound_name"
+        val add = "habit_create_compound_add_part"
+        val save = "habit_create_save"
+        val fields = (0..2).map { "habit_create_compound_part_$it" }
+
+        await("The compound creation action did not appear") { hasTag(open) }
+        showInList(open).performClick()
+        showInList(save).assertIsNotEnabled()
+        showInList(name).performTextInput("Зубы")
+        showInList(fields[0]).performTextInput("Утро")
+        showInList(fields[1]).performTextInput(" Утро ")
+        showInList(add).assertIsEnabled().performClick()
+        showInList(save).assertIsNotEnabled()
+        showInList(fields[2]).performTextInput("После обеда")
+        showInList(save).assertIsEnabled().performClick()
+
+        await("The server did not reject duplicate part names") { hasTag("habit_create_invalid") }
+        showInList(fields[2]).assertTextContains("После обеда")
+        val duplicateField = showInList(fields[1])
+        duplicateField.performTextClearance()
+        duplicateField.performTextInput("Вечер")
+        showInList(save).assertIsEnabled().performClick()
+        await("The lost reply did not leave a pending compound habit") { hasTag("habit_create_unconfirmed") }
+        showInList(name).assertIsNotEnabled()
+        showInList(fields[1]).assertIsNotEnabled()
+        showInList(add).assertIsNotEnabled()
+        node(save).assertDoesNotExist()
+        val receipt = request(origin, "created", "GET") { connection ->
+            check(connection.responseCode == 200) { "Could not read the recorded compound habit" }
+            JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+        }
+        val id = receipt.getString("id")
+        val parts = receipt.getJSONArray("parts")
+        check(parts.length() == 3) { "Expected three parts in the receipt" }
+        val partIds = (0 until parts.length()).map { parts.getJSONObject(it).getString("id") }
+        node("habit_week_$id").assertDoesNotExist()
+        post(origin, "allow_retry")
+        showInList("habit_create_retry").assertIsEnabled().performClick()
+
+        await("The new compound habit week did not open") { hasTag("habit_week_$id") }
+        verifyToday(id, "0")
+        showInWeek(id, "habit_goal_2025-01-01").assertTextEquals("3")
+        showInWeek(id, NEIGHBOR_COUNT).assertTextEquals("0")
+        node("habit_goal_2024-12-31").assertDoesNotExist()
+        showInWeek(id, "habit_parts_open").performClick()
+        await("The new parts did not load") { hasTag("habit_part_mark_${partIds.first()}") }
+        val labels = partIds.map { "habit_part_$it" }
+        labels.zip(listOf("Утро", "Вечер", "После обеда")).forEach { (tag, text) ->
+            showInWeek(id, tag).assertTextEquals(text)
+        }
+        val positions = labels.map { node(it).fetchSemanticsNode().boundsInRoot.top }
+        check(positions.zipWithNext().all { (first, next) -> first < next }) { "Habit parts are out of order" }
+
+        showInWeek(id, "habit_part_mark_${partIds.first()}").assertIsEnabled().performClick()
+        await("The recorded part did not refresh") { hasTag("habit_part_completed_${partIds.first()}") }
+        partIds.drop(1).forEach { showInWeek(id, "habit_part_mark_$it").assertIsEnabled() }
+        verifyCount(id, TODAY_COUNT, "1")
+        showInWeek(id, "habit_goal_2025-01-01").assertTextEquals("3")
+        node("habit_back").performClick()
+        await("The created habit did not appear in the list") { hasTag("habit_item_$id") }
+        showInList("habit_item_$id").assertIsDisplayed()
+        compose.onAllNodesWithTag("habit_item_$id").assertCountEquals(1)
+
+        node("habit_sign_out").performClick()
+        await("Logout did not return to sign-in") { hasTag("sign_in") }
+        node("habit_list").assertDoesNotExist()
+    }
+
+    private fun showInList(tag: String) = node(tag).also {
+        node("habit_list").performScrollToNode(hasTestTag(tag))
+        it.performScrollTo()
     }
 
     private fun withDemo(today: String = "2025-01-01", test: (String) -> Unit) {
