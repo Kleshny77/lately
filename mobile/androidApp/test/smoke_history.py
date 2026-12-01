@@ -21,6 +21,7 @@ from diary_fixture import (
 from habit_compound_create_fixture import CompoundHabitCreationRelay
 from habit_create_fixture import FIRST, SECOND, HabitCreationRelay
 from habit_fixture import habit_relay, serve_habit_relay
+from habit_month_fixture import HabitMonthRelay
 
 
 RUNNER = "personal.lately.android.demo.test/androidx.test.runner.AndroidJUnitRunner"
@@ -245,6 +246,7 @@ def smoke_habit_creation(serial):
 
 
 def smoke_habits(serial, port, credential):
+    smoke_habit_month(serial)
     # Both creation tests share their own temporary database and leave a signed-out app.
     smoke_habit_creation(serial)
 
@@ -283,6 +285,24 @@ def smoke_habits(serial, port, credential):
                   "reading sequence", [(path.rsplit("/", 1)[-1], status) for path, _, status in relay.part_reads],
                   "released replies", len(relay.released))
     print("Android habit parts verified: two distinct parts, exact retry, read-only recovery and close.")
+
+
+def smoke_habit_month(serial):
+    demo = Demo(SimpleNamespace(requested=False))
+    try:
+        port, _, credential, _ = demo.start_backend(wal_segment_size_mb=1)
+        relay = HabitMonthRelay(port, demo.request_for(port), credential)
+        relay.seed()
+        with serve_habit_relay(relay) as relay_port:
+            try:
+                run_habit_test(serial, relay_port, credential, "readsHabitMonthAndReturnsToCurrentWeek")
+                relay.verify()
+            finally:
+                print("Habit month relay: reads", relay.reads, "habit writes", len(relay.writes))
+        print("Android habit month verified: clipped rows, full weeks, one-tap return and delayed response.")
+    finally:
+        if not demo.close():
+            raise RuntimeError("Не удалось остановить стенд проверки месяца привычки.")
 
 
 def run_habit_test(serial, relay_port, credential, method):
