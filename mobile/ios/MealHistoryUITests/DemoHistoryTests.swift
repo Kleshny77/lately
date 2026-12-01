@@ -648,6 +648,125 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testReadsHabitMonthAndReturnsToCurrentWeek() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_HABIT_MONTH_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_HABIT_MONTH_FIXTURE=1 для проверки месяца привычки")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace,
+            "LATELY_IOS_HABIT_TODAY": "2025-01-15",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        try openHabits(in: app)
+
+        let habitID = "40000000-0000-4000-8000-000000000002"
+        let elements = app.descendants(matching: .any)
+        let habit = elements["habit.item.\(habitID)"].firstMatch
+        XCTAssertTrue(habit.waitForExistence(timeout: 10))
+        habit.tap()
+
+        let month = app.buttons["habit.month.open"]
+        let currentFromPast = app.buttons["habit.week.current"]
+        let currentFromMonth = app.buttons["habit.month.currentWeek"]
+        let parts = app.buttons["habit.parts.open"]
+        let monthRange = app.staticTexts["habit.month.range"]
+        let weekRange = app.staticTexts["habit.week.range"]
+        let first = app.buttons["habit.month.week.2025-01-01"]
+        let last = app.buttons["habit.month.week.2025-01-27"]
+
+        func checkCount(_ date: String, _ count: String) throws {
+            let day = elements["habit.day.\(date)"].firstMatch
+            if !day.exists { try scrollToDiaryRow(day, in: app) }
+            XCTAssertEqual(app.staticTexts["habit.count.\(date)"].label, count)
+        }
+
+        func checkToday() throws {
+            let day = elements["habit.day.2025-01-13"].firstMatch
+            XCTAssertTrue(day.waitForExistence(timeout: 10))
+            XCTAssertTrue(parts.exists)
+            try checkCount("2025-01-15", "1")
+            XCTAssertFalse(currentFromPast.exists)
+            XCTAssertFalse(currentFromMonth.exists)
+            XCTAssertTrue(month.exists)
+        }
+
+        func assertRange(_ label: String, _ start: String, _ end: String, line: UInt = #line) {
+            XCTAssertTrue(label.hasPrefix(start) && label.hasSuffix(end), label, line: line)
+        }
+
+        try checkToday()
+        month.tap()
+        let failure = elements["habit.month.error"].firstMatch
+        XCTAssertTrue(failure.waitForExistence(timeout: 10))
+        XCTAssertTrue(currentFromMonth.isHittable)
+        XCTAssertFalse(first.exists)
+        app.buttons["habit.month.retry"].tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        assertRange(monthRange.label, "2025-01-01", "2025-01-31")
+        let expected = [
+            ("2025-01-01", "2025-01-05", "Отметки 3, цель 10"),
+            ("2025-01-06", "2025-01-12", "Отметки 0, цель 14"),
+            ("2025-01-13", "2025-01-19", "Отметки 1, цель 14"),
+            ("2025-01-20", "2025-01-26", "Отметки 0, цель 14"),
+            ("2025-01-27", "2025-01-31", "Отметки 2, цель 10"),
+        ]
+        for (start, end, value) in expected {
+            let row = app.buttons["habit.month.week.\(start)"]
+            if !row.isHittable { try scrollToDiaryRow(row, in: app) }
+            assertRange(row.label, start, end)
+            XCTAssertEqual(row.value as? String, value)
+        }
+
+        if !first.isHittable { try scrollToDiaryRow(first, in: app) }
+        first.tap()
+        XCTAssertTrue(weekRange.waitForExistence(timeout: 10))
+        assertRange(weekRange.label, "2024-12-30", "2025-01-05")
+        XCTAssertFalse(parts.exists)
+        try checkCount("2024-12-31", "2")
+        try checkCount("2025-01-01", "1")
+        app.navigationBars["Зубы"].buttons["BackButton"].tap()
+
+        XCTAssertTrue(last.waitForExistence(timeout: 10))
+        if !last.isHittable { try scrollToDiaryRow(last, in: app) }
+        last.tap()
+        XCTAssertTrue(weekRange.waitForExistence(timeout: 10))
+        assertRange(weekRange.label, "2025-01-27", "2025-02-02")
+        XCTAssertFalse(parts.exists)
+        try checkCount("2025-01-31", "2")
+        try checkCount("2025-02-01", "1")
+        XCTAssertTrue(currentFromPast.isHittable)
+        currentFromPast.tap()
+        try checkToday()
+
+        _ = try await habitFixtureRequest(endpoint, action: "hold/month", method: "POST", status: 204)
+        month.tap()
+        try await waitForHabitFixture(endpoint) { $0.waiting }
+        let loading = elements["habit.month.loading"].firstMatch
+        XCTAssertTrue(loading.waitForExistence(timeout: 5))
+        XCTAssertFalse(first.exists)
+        XCTAssertTrue(currentFromMonth.isHittable)
+        currentFromMonth.tap()
+        guard app.navigationBars["Месяц"].waitForNonExistence(timeout: 5) else {
+            throw EntryRelayError("Переход к текущей неделе ждёт ответа месяца")
+        }
+        _ = try await habitFixtureRequest(endpoint, action: "release", method: "POST", status: 204)
+        try await waitForHabitFixture(endpoint) { $0.completed }
+        try checkToday()
+        XCTAssertFalse(monthRange.exists)
+
+        app.navigationBars["Зубы"].buttons["habit.signOut"].tap()
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(elements["habit.week.\(habitID)"].firstMatch.exists)
+    }
+
+    @MainActor
     func testMarksSimpleHabitAndRetriesTheSameCompletion() async throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
@@ -673,6 +792,7 @@ final class DemoHistoryTests: XCTestCase {
         let saved = app.staticTexts["habit.mark.saved"]
         let refreshFailed = app.staticTexts["habit.mark.refreshFailed"]
         let unconfirmed = app.staticTexts["habit.mark.unconfirmed"]
+        let month = app.buttons["habit.month.open"]
         let count = app.staticTexts["habit.count.2025-01-01"]
         let neighbor = app.staticTexts["habit.count.2024-12-31"]
 
@@ -712,23 +832,30 @@ final class DemoHistoryTests: XCTestCase {
         try select(simple)
         try verifyCount("0")
         XCTAssertEqual(neighbor.label, "2")
+        XCTAssertTrue(month.isEnabled)
 
         try markToday()
         guard refreshFailed.waitForExistence(timeout: 8) else { throw EntryRelayError("Сбой чтения не появился") }
         XCTAssertTrue(saved.exists)
         XCTAssertFalse(app.buttons["habit.mark.retry"].exists)
         XCTAssertEqual(count.label, "0")
+        XCTAssertTrue(month.exists)
+        XCTAssertFalse(month.isEnabled)
         app.buttons["habit.mark.reload"].tap()
         try verifyCount("1")
         XCTAssertEqual(neighbor.label, "2")
+        XCTAssertTrue(month.isEnabled)
 
         try markToday()
         guard unconfirmed.waitForExistence(timeout: 10) else { throw EntryRelayError("Обрыв не оставил точный повтор") }
         XCTAssertEqual(count.label, "1")
+        XCTAssertTrue(month.exists)
+        XCTAssertFalse(month.isEnabled)
         _ = try await habitFixtureRequest(endpoint, action: "allow_retry", method: "POST", status: 204)
         app.buttons["habit.mark.retry"].tap()
         try verifyCount("2")
         XCTAssertFalse(unconfirmed.exists)
+        XCTAssertTrue(month.isEnabled)
 
         try markToday()
         try await waitForHabitFixture(endpoint) { $0.waiting }
