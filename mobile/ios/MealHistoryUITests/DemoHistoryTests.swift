@@ -968,6 +968,124 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testCreatesCompoundHabitAndMarksOnePart() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_HABIT_COMPOUND_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_HABIT_COMPOUND_FIXTURE=1 для проверки составной привычки")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        let today = "2025-01-01"
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace,
+            "LATELY_IOS_HABIT_TODAY": today,
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        try openHabits(in: app)
+
+        let elements = app.descendants(matching: .any)
+        let empty = elements["habit.empty"].firstMatch
+        let open = app.buttons["habit.create.compound.open"]
+        let name = app.textFields["habit.create.compound.name"]
+        let addPart = app.buttons["habit.create.compound.addPart"]
+        let save = app.buttons["habit.create.save"]
+        let retry = app.buttons["habit.create.retry"]
+        let parts = (0..<3).map { app.textFields["habit.create.compound.part.\($0)"] }
+        let count = app.staticTexts["habit.count.\(today)"]
+
+        func tap(_ element: XCUIElement) throws {
+            try scrollToDiaryRow(element, in: app)
+            element.tap()
+        }
+
+        func enter(_ value: String, in field: XCUIElement, replacing: Bool = false) throws {
+            try scrollToDiaryRow(field, in: app)
+            field.coordinate(withNormalizedOffset: CGVector(dx: replacing ? 0.9 : 0.12, dy: 0.5)).tap()
+            if replacing, let previous = field.value as? String {
+                field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count))
+            }
+            field.typeText(value)
+            XCTAssertEqual(field.value as? String, value)
+        }
+
+        func verifyCount(_ expected: String) throws {
+            try scrollToDiaryRow(count, in: app)
+            let value = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: count)
+            guard XCTWaiter.wait(for: [value], timeout: 8) == .completed else {
+                throw EntryRelayError("Ожидалось \(expected) отметок, показано \(count.label)")
+            }
+        }
+
+        XCTAssertTrue(empty.waitForExistence(timeout: 8))
+        try tap(open)
+        try enter("Зубы", in: name)
+        try enter("Утро", in: parts[0])
+        try enter(" Утро ", in: parts[1])
+        try tap(addPart)
+        try scrollToDiaryRow(save, in: app)
+        XCTAssertFalse(save.isEnabled)
+        try enter("После обеда", in: parts[2])
+        try tap(save)
+
+        XCTAssertTrue(app.staticTexts["habit.create.invalid"].waitForExistence(timeout: 8))
+        XCTAssertEqual(parts[2].value as? String, "После обеда")
+        try enter("Вечер", in: parts[1], replacing: true)
+        try tap(save)
+        XCTAssertTrue(app.staticTexts["habit.create.unconfirmed"].waitForExistence(timeout: 12))
+        XCTAssertFalse(name.isEnabled)
+        XCTAssertFalse(parts[1].isEnabled)
+        XCTAssertFalse(addPart.isEnabled)
+        let data = try await habitFixtureRequest(endpoint, action: "created", status: 200)
+        let receipt = try JSONDecoder().decode(CompoundCreationFixtureReceipt.self, from: data)
+        XCTAssertEqual(receipt.parts.map(\.name), ["Утро", "Вечер", "После обеда"])
+        let week = elements["habit.week.\(receipt.id)"].firstMatch
+        XCTAssertFalse(week.exists)
+        _ = try await habitFixtureRequest(endpoint, action: "allow_retry", method: "POST", status: 204)
+        try tap(retry)
+
+        XCTAssertTrue(week.waitForExistence(timeout: 8))
+        try verifyCount("0")
+        XCTAssertEqual(app.staticTexts["habit.goal.\(today)"].label, "3")
+        XCTAssertFalse(app.staticTexts["habit.goal.2024-12-31"].exists)
+        try tap(app.buttons["habit.parts.open"])
+        let labels = receipt.parts.map { app.staticTexts["habit.part.\($0.id)"] }
+        let order = try labels.map { label in
+            try scrollToDiaryRow(label, in: app)
+            return label.label
+        }
+        XCTAssertEqual(order, receipt.parts.map(\.name))
+        XCTAssertLessThan(labels[0].frame.minY, labels[1].frame.minY)
+        XCTAssertLessThan(labels[1].frame.minY, labels[2].frame.minY)
+
+        let morning = receipt.parts[0].id
+        try tap(app.buttons["habit.part.mark.\(morning)"])
+        let done = app.staticTexts["habit.part.completed.\(morning)"]
+        XCTAssertTrue(done.waitForExistence(timeout: 8))
+        for part in receipt.parts.dropFirst() {
+            XCTAssertTrue(app.buttons["habit.part.mark.\(part.id)"].isEnabled)
+        }
+        try verifyCount("1")
+        XCTAssertEqual(app.staticTexts["habit.goal.\(today)"].label, "3")
+        app.navigationBars["Зубы"].buttons["BackButton"].tap()
+        XCTAssertTrue(elements["habit.item.\(receipt.id)"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "Зубы")).count, 1)
+    }
+
+    private struct CompoundCreationFixtureReceipt: Decodable {
+        let id: String
+        let parts: [Part]
+
+        struct Part: Decodable {
+            let id: String
+            let name: String
+        }
+    }
+
+    @MainActor
     private func openHabits(in app: XCUIApplication) throws {
         let actions = app.buttons["history.actions"]
         let open = app.buttons["habit.open"]
