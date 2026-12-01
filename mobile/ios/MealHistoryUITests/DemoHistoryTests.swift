@@ -747,14 +747,143 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testMarksPartOfHabitAndRetriesTheSameDate() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard let acceptance = env["LATELY_IOS_HABIT_PART_FIXTURE"], ["logout", "close"].contains(acceptance) else {
+            throw XCTSkip("Для проверки частей привычки задайте LATELY_IOS_HABIT_PART_FIXTURE: logout или close")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let fixture = try await habitFixtureRequest(endpoint, action: "parts", status: 200)
+        let parts = try JSONDecoder().decode(HabitPartFixtureIDs.self, from: fixture)
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace,
+            "LATELY_IOS_HABIT_TODAY": "2025-01-01",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        try openHabits(in: app)
+
+        let simple = "40000000-0000-4000-8000-000000000001"
+        let compound = "40000000-0000-4000-8000-000000000002"
+        let elements = app.descendants(matching: .any)
+        let open = app.buttons["habit.parts.open"]
+        let morning = app.buttons["habit.part.mark.\(parts.morning)"]
+        let evening = app.buttons["habit.part.mark.\(parts.evening)"]
+        let morningDone = app.staticTexts["habit.part.completed.\(parts.morning)"]
+        let unconfirmed = app.staticTexts["habit.part.mark.unconfirmed"]
+        let retry = app.buttons["habit.part.mark.retry"]
+        let reload = app.buttons["habit.part.mark.reload"]
+        let count = app.staticTexts["habit.count.2025-01-01"]
+        let neighbor = app.staticTexts["habit.count.2024-12-31"]
+
+        func select(_ id: String) throws {
+            let row = elements["habit.item.\(id)"].firstMatch
+            guard row.waitForExistence(timeout: 10) else { throw EntryRelayError("Привычка не появилась") }
+            row.tap()
+            let week = elements["habit.week.\(id)"].firstMatch
+            guard week.waitForExistence(timeout: 5) else { throw EntryRelayError("Неделя привычки не открылась") }
+        }
+
+        func verifyCount(_ expected: String, neighbor expectedNeighbor: String) throws {
+            try scrollToDiaryRow(count, in: app)
+            let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: count)
+            guard XCTWaiter.wait(for: [match], timeout: 8) == .completed else {
+                throw EntryRelayError("Ожидалось \(expected) отметок, показано \(count.label)")
+            }
+            XCTAssertEqual(neighbor.label, expectedNeighbor)
+        }
+
+        func tap(_ button: XCUIElement) throws {
+            try scrollToDiaryRow(button, in: app)
+            XCTAssertTrue(button.isEnabled)
+            button.tap()
+        }
+
+        try select(simple)
+        XCTAssertTrue(app.buttons["habit.mark"].waitForExistence(timeout: 8))
+        XCTAssertFalse(open.exists)
+        app.navigationBars["Витамины"].buttons["BackButton"].tap()
+        let more = app.buttons["habit.list.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 8))
+        more.tap()
+
+        try select(compound)
+        try verifyCount("0", neighbor: "1")
+        XCTAssertFalse(app.buttons["habit.mark"].exists)
+        try tap(open)
+        XCTAssertTrue(morning.waitForExistence(timeout: 8))
+        XCTAssertTrue(evening.exists)
+        XCTAssertLessThan(morning.frame.minY, evening.frame.minY)
+        XCTAssertFalse(morningDone.exists)
+
+        try tap(morning)
+        XCTAssertTrue(unconfirmed.waitForExistence(timeout: 12))
+        XCTAssertFalse(morningDone.exists)
+        XCTAssertFalse(reload.exists)
+        _ = try await habitFixtureRequest(endpoint, action: "allow_retry", method: "POST", status: 204)
+        try tap(retry)
+        XCTAssertTrue(reload.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["habit.part.mark.saved"].exists)
+        XCTAssertFalse(retry.exists)
+
+        try tap(reload)
+        XCTAssertTrue(morningDone.waitForExistence(timeout: 8))
+        XCTAssertFalse(morning.exists)
+        XCTAssertTrue(evening.isEnabled)
+        try verifyCount("1", neighbor: "1")
+
+        try tap(evening)
+        try await waitForHabitFixture(endpoint) { $0.waiting }
+        let closingParts = acceptance == "close"
+        let close = app.buttons["habit.parts.close"]
+        let logout = app.navigationBars["Зубы"].buttons["habit.signOut"]
+        let week = elements["habit.week.\(compound)"].firstMatch
+        if closingParts {
+            try tap(close)
+            XCTAssertTrue(close.waitForNonExistence(timeout: 4))
+        } else {
+            XCTAssertTrue(logout.exists)
+            logout.tap()
+            XCTAssertTrue(week.waitForNonExistence(timeout: 4))
+        }
+        let held = try await habitFixtureRequest(endpoint, action: "status", status: 200)
+        XCTAssertFalse(try JSONDecoder().decode(EntryRelayStatus.self, from: held).completed)
+        _ = try await habitFixtureRequest(endpoint, action: "release", method: "POST", status: 204)
+        try await waitForHabitFixture(endpoint) { $0.completed }
+
+        if closingParts {
+            try verifyCount("2", neighbor: "1")
+            XCTAssertTrue(open.exists)
+            XCTAssertFalse(close.exists)
+        } else {
+            XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+            XCTAssertFalse(week.exists)
+        }
+        XCTAssertFalse(evening.exists)
+    }
+
+    private struct HabitPartFixtureIDs: Decodable {
+        let morning: String
+        let evening: String
+    }
+
+    @MainActor
     private func openHabits(in app: XCUIApplication) throws {
         let actions = app.buttons["history.actions"]
         let open = app.buttons["habit.open"]
         let close = app.buttons["habit.close"]
         guard actions.waitForExistence(timeout: 5) else { throw EntryRelayError("Меню «Действия» не найдено") }
         actions.tap()
-        if !open.waitForExistence(timeout: 3), dismissSavePasswordPrompt(in: app, installMonitor: false) {
-            actions.tap()
+        if !open.waitForExistence(timeout: 3) {
+            dismissSavePasswordPrompt(in: app, installMonitor: false)
+            // The password interruption can consume the first tap on the menu.
+            if !open.exists {
+                actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
         }
         guard open.waitForExistence(timeout: 4) else { throw EntryRelayError("Пункт «Привычки» не появился") }
         open.tap()

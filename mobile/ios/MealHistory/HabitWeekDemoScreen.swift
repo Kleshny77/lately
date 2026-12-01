@@ -27,6 +27,48 @@ fileprivate enum HabitMarkState {
     case rejected(String)
 }
 
+fileprivate struct HabitPartCommand {
+    let habitID: String
+    let partID: String
+    let date: String
+    let window: HabitCalendarWindow
+    let generation: Int
+}
+
+fileprivate enum HabitPartMarkState {
+    case saving(HabitPartCommand)
+    case unconfirmed(HabitPartCommand)
+    case refreshing(HabitPartCommand)
+    case refreshFailed(HabitPartCommand)
+    case saved
+    case rejected(String)
+
+    var pendingCommand: HabitPartCommand? {
+        switch self {
+        case let .saving(command), let .unconfirmed(command), let .refreshing(command), let .refreshFailed(command):
+            return command
+        case .saved, .rejected:
+            return nil
+        }
+    }
+}
+
+fileprivate struct HabitPartsRead {
+    let date: String
+    var day: HabitDayParts?
+    var loading = false
+    var issue: HabitReadIssue?
+    var mark: HabitPartMarkState?
+
+    var canMark: Bool {
+        guard !loading, issue == nil, day?.goal != nil else { return false }
+        switch mark {
+        case .saving, .unconfirmed, .refreshing, .refreshFailed: return false
+        default: return true
+        }
+    }
+}
+
 struct HabitWeekRead {
     let habitID: String
     var window: HabitCalendarWindow?
@@ -34,6 +76,7 @@ struct HabitWeekRead {
     var loading = false
     var issue: HabitReadIssue?
     fileprivate var mark: HabitMarkState?
+    fileprivate var parts: HabitPartsRead?
 
     fileprivate var canMark: Bool {
         guard !loading, issue == nil, !days.isEmpty else { return false }
@@ -49,7 +92,7 @@ struct HabitWeekRead {
 final class HabitWeekDemo {
     private let client: HistoryClient?
     private var generation = 0
-    @ObservationIgnored private var markTask: Task<Void, Never>?
+    @ObservationIgnored private var detailTask: Task<Void, Never>?
     private(set) var isPresented = false
     private(set) var needsSignIn = false
     private(set) var habits: [HabitListEntry] = []
@@ -62,8 +105,8 @@ final class HabitWeekDemo {
         didSet {
             guard oldValue != path else { return }
             generation += 1
-            markTask?.cancel()
-            markTask = nil
+            detailTask?.cancel()
+            detailTask = nil
             listLoading = false
             week = path.last.map { HabitWeekRead(habitID: $0, window: Self.todayAndWeek()?.window) }
         }
@@ -139,17 +182,24 @@ final class HabitWeekDemo {
     func loadWeek(habitID: String) async {
         let requestGeneration = generation
         guard let client, let selected = week, selected.habitID == habitID,
-              !selected.loading, selected.mark == nil, isCurrent(habitID, requestGeneration) else { return }
+              !selected.loading, selected.mark == nil, selected.parts == nil,
+              isCurrent(habitID, requestGeneration) else { return }
         guard let window = selected.window else {
             week?.issue = .failed
             return
         }
         week?.loading = true
         week?.issue = nil
+        await readVisibleWeek(client, habitID: habitID, window: window, generation: requestGeneration)
+    }
+
+    private func readVisibleWeek(
+        _ client: HistoryClient, habitID: String, window: HabitCalendarWindow, generation: Int
+    ) async {
         defer {
-            if isCurrent(habitID, requestGeneration) { week?.loading = false }
+            if isCurrent(habitID, generation) { week?.loading = false }
         }
-        await readWeek(client, habitID: habitID, window: window, generation: requestGeneration, afterMark: false)
+        await readWeek(client, habitID: habitID, window: window, generation: generation, afterMark: false)
     }
 
     func markToday(habitID: String) {
@@ -162,14 +212,14 @@ final class HabitWeekDemo {
         )
         // Reserve the command before another tap or a navigation change can occur.
         week?.mark = .saving(command)
-        markTask = Task { await sendMark(command, client: client) }
+        detailTask = Task { await sendMark(command, client: client) }
     }
 
     func retryMark(habitID: String) {
         guard let client, case let .unconfirmed(command)? = week?.mark, command.habitID == habitID,
               isCurrent(habitID, command.generation) else { return }
         week?.mark = .saving(command)
-        markTask = Task { await sendMark(command, client: client) }
+        detailTask = Task { await sendMark(command, client: client) }
     }
 
     private func sendMark(_ command: HabitCompletionCommand, client: HistoryClient) async {
@@ -177,7 +227,7 @@ final class HabitWeekDemo {
         let requestGeneration = command.generation
         guard isCurrent(habitID, requestGeneration) else { return }
         defer {
-            if isCurrent(habitID, requestGeneration) { markTask = nil }
+            if isCurrent(habitID, requestGeneration) { detailTask = nil }
         }
         let result = try? await client.markHabitCompletion(
             habitId: habitID, completionId: command.completionID, date: command.date
@@ -209,9 +259,9 @@ final class HabitWeekDemo {
         guard let client, let window = week?.window, case .refreshFailed? = week?.mark,
               isCurrent(habitID, requestGeneration) else { return }
         week?.mark = .refreshing
-        markTask = Task {
+        detailTask = Task {
             defer {
-                if isCurrent(habitID, requestGeneration) { markTask = nil }
+                if isCurrent(habitID, requestGeneration) { detailTask = nil }
             }
             await readWeek(client, habitID: habitID, window: window, generation: requestGeneration, afterMark: true)
         }
@@ -246,6 +296,183 @@ final class HabitWeekDemo {
         } else {
             week?.issue = issue
         }
+    }
+
+    func openParts(habitID: String) {
+        guard isCurrent(habitID, generation), let selected = week, selected.habitID == habitID,
+              !selected.loading, selected.issue == nil, !selected.days.isEmpty, selected.parts == nil,
+              habits.contains(where: { $0.id == habitID && $0.kind == .compound }),
+              let today = Self.todayAndWeek() else { return }
+        week?.parts = HabitPartsRead(date: today.date)
+        loadParts(habitID: habitID)
+    }
+
+    func closeParts(habitID: String) {
+        guard isCurrent(habitID, generation), var selected = week, let parts = selected.parts else { return }
+        generation += 1
+        detailTask?.cancel()
+        detailTask = nil
+        selected.parts = nil
+        guard let client, let command = parts.mark?.pendingCommand else {
+            week = selected
+            return
+        }
+        // A dismissed write may have reached the server. Re-read the visible week with a new generation.
+        let window = command.window
+        let requestGeneration = generation
+        if selected.window?.from != window.from || selected.window?.to != window.to {
+            selected.days = []
+        }
+        selected.window = window
+        selected.loading = true
+        selected.issue = nil
+        week = selected
+        detailTask = Task {
+            defer {
+                if isCurrent(habitID, requestGeneration) { detailTask = nil }
+            }
+            await readVisibleWeek(client, habitID: habitID, window: window, generation: requestGeneration)
+        }
+    }
+
+    func loadParts(habitID: String) {
+        let requestGeneration = generation
+        guard let client, let parts = week?.parts, !parts.loading, parts.mark == nil,
+              isCurrent(habitID, requestGeneration) else { return }
+        week?.parts?.loading = true
+        week?.parts?.issue = nil
+        detailTask = Task {
+            guard isCurrentParts(habitID, parts.date, requestGeneration) else { return }
+            let result = try? await client.habitDayParts(habitId: habitID, date: parts.date)
+            guard isCurrentParts(habitID, parts.date, requestGeneration) else { return }
+            detailTask = nil
+            week?.parts?.loading = false
+            switch result {
+            case let loaded as HabitDayPartsResult.Loaded where Self.validParts(loaded.day, date: parts.date):
+                week?.parts?.day = loaded.day
+            case is HabitDayPartsResult.AuthRequired:
+                requireSignIn()
+            case is HabitDayPartsResult.Unavailable, is HabitDayPartsResult.NoParts:
+                week?.parts?.issue = .unavailable
+            case is HabitDayPartsResult.Offline:
+                week?.parts?.issue = .offline
+            default:
+                week?.parts?.issue = .failed
+            }
+        }
+    }
+
+    func markPart(habitID: String, partID: String) {
+        guard let client, let parts = week?.parts, parts.canMark, isCurrent(habitID, generation),
+              parts.day?.parts.contains(where: { $0.id == partID && !$0.completed }) == true,
+              let today = Self.todayAndWeek() else { return }
+        if parts.date != today.date {
+            // Recheck today's part state before offering a mark if the local day changed.
+            closeParts(habitID: habitID)
+            openParts(habitID: habitID)
+            return
+        }
+        let command = HabitPartCommand(
+            habitID: habitID, partID: partID, date: today.date, window: today.window, generation: generation
+        )
+        week?.parts?.mark = .saving(command)
+        detailTask = Task { await sendPartMark(command, client: client) }
+    }
+
+    func retryPartMark(habitID: String) {
+        guard let client, case let .unconfirmed(command)? = week?.parts?.mark, command.habitID == habitID,
+              isCurrentParts(habitID, command.date, command.generation) else { return }
+        week?.parts?.mark = .saving(command)
+        detailTask = Task { await sendPartMark(command, client: client) }
+    }
+
+    private func sendPartMark(_ command: HabitPartCommand, client: HistoryClient) async {
+        guard isCurrentParts(command.habitID, command.date, command.generation) else { return }
+        defer {
+            if isCurrentParts(command.habitID, command.date, command.generation) { detailTask = nil }
+        }
+        let result = try? await client.markHabitPart(habitId: command.habitID, partId: command.partID, date: command.date)
+        guard isCurrentParts(command.habitID, command.date, command.generation) else { return }
+        switch result {
+        case is HabitPartMarkResult.Accepted:
+            week?.parts?.mark = .refreshing(command)
+            await readAfterPartMark(command, client: client)
+        case is HabitPartMarkResult.AuthRequired:
+            requireSignIn()
+        case is HabitPartMarkResult.Unavailable:
+            week?.parts?.mark = .rejected("Часть недоступна.")
+        case is HabitPartMarkResult.NotStarted:
+            week?.parts?.mark = .rejected("Привычка ещё не началась.")
+        case is HabitPartMarkResult.InvalidRequest:
+            week?.parts?.mark = .rejected("Сервер отклонил отметку.")
+        default:
+            week?.parts?.mark = .unconfirmed(command)
+        }
+    }
+
+    func reloadAfterPartMark(habitID: String) {
+        guard let client, case let .refreshFailed(command)? = week?.parts?.mark, command.habitID == habitID,
+              isCurrentParts(habitID, command.date, command.generation) else { return }
+        week?.parts?.mark = .refreshing(command)
+        detailTask = Task {
+            defer {
+                if isCurrentParts(habitID, command.date, command.generation) { detailTask = nil }
+            }
+            await readAfterPartMark(command, client: client)
+        }
+    }
+
+    private func readAfterPartMark(_ command: HabitPartCommand, client: HistoryClient) async {
+        let habitID = command.habitID, date = command.date, requestGeneration = command.generation
+        guard isCurrentParts(habitID, date, requestGeneration) else { return }
+        let parts = try? await client.habitDayParts(habitId: habitID, date: date)
+        guard isCurrentParts(habitID, date, requestGeneration) else { return }
+        if parts is HabitDayPartsResult.AuthRequired {
+            requireSignIn()
+            return
+        }
+        guard let loadedParts = parts as? HabitDayPartsResult.Loaded, Self.validParts(loadedParts.day, date: date),
+              loadedParts.day.parts.contains(where: { $0.id == command.partID && $0.completed }) else {
+            week?.parts?.mark = .refreshFailed(command)
+            return
+        }
+        let window = command.window
+        let history = try? await client.habitHistory(
+            habitId: habitID, from: window.from, to: window.to, grouping: window.grouping
+        )
+        guard isCurrentParts(habitID, date, requestGeneration) else { return }
+        if history is HabitHistoryResult.AuthRequired {
+            requireSignIn()
+            return
+        }
+        guard let loadedWeek = history as? HabitHistoryResult.Loaded,
+              Self.matchesWeek(loadedWeek.history.periods, window: window),
+              let period = loadedWeek.history.periods.first(where: { $0.firstDay == date }),
+              period.completedCount == loadedParts.day.completedCount,
+              period.goalTotal == loadedParts.day.goal?.stringValue, var updated = week else {
+            week?.parts?.mark = .refreshFailed(command)
+            return
+        }
+        // Publish only the validated pair so the list and the total describe the same progress.
+        updated.window = window
+        updated.days = loadedWeek.history.periods
+        updated.parts?.day = loadedParts.day
+        updated.parts?.mark = .saved
+        week = updated
+    }
+
+    private func isCurrentParts(_ habitID: String, _ date: String, _ requestGeneration: Int) -> Bool {
+        isCurrent(habitID, requestGeneration) && week?.parts?.date == date
+    }
+
+    private static func validParts(_ day: HabitDayParts, date: String) -> Bool {
+        guard day.date == date, Set(day.parts.map(\.id)).count == day.parts.count,
+              day.parts.allSatisfy({ UUID(uuidString: $0.id)?.uuidString.lowercased() == $0.id }),
+              day.completedCount == Int64(day.parts.filter(\.completed).count) else { return false }
+        if let goal = day.goal {
+            return goal.intValue == day.parts.count
+        }
+        return day.completedCount == 0
     }
 
     private static func todayAndWeek() -> (date: String, window: HabitCalendarWindow)? {
@@ -362,6 +589,12 @@ struct HabitWeekDemoScreen: View {
             if let week = demo.week, week.habitID == habit.id {
                 if habit.kind == .simple {
                     markControls(demo, week: week)
+                } else if habit.kind == .compound {
+                    if let parts = week.parts {
+                        partsControls(demo, habitID: habit.id, parts: parts)
+                    } else if !week.loading && week.issue == nil && !week.days.isEmpty {
+                        markAction("Части сегодня", id: "habit.parts.open") { demo.openParts(habitID: habit.id) }
+                    }
                 }
                 if week.loading {
                     ProgressView("Загрузка недели…")
@@ -388,6 +621,86 @@ struct HabitWeekDemoScreen: View {
             ToolbarItem(placement: .topBarTrailing) { signOut }
         }
         .task(id: habit.id) { await demo.loadWeek(habitID: habit.id) }
+    }
+
+    @ViewBuilder
+    private func partsControls(_ demo: HabitWeekDemo, habitID: String, parts: HabitPartsRead) -> some View {
+        Section {
+            HStack {
+                Text("Части")
+                    .accessibilityIdentifier("habit.parts")
+                Spacer()
+                Text(verbatim: parts.date)
+                    .accessibilityIdentifier("habit.parts.date")
+            }
+            markAction("Закрыть части", id: "habit.parts.close") { demo.closeParts(habitID: habitID) }
+            partMarkControls(demo, habitID: habitID, mark: parts.mark)
+
+            if parts.loading {
+                ProgressView("Загрузка частей…")
+                    .accessibilityIdentifier("habit.parts.loading")
+            } else if let issue = parts.issue {
+                if issue == .unavailable {
+                    Text("Части недоступны.")
+                        .accessibilityIdentifier("habit.parts.unavailable")
+                } else {
+                    Text(issue == .offline ? "Части недоступны без связи с сервером." : "Не удалось загрузить части.")
+                        .accessibilityIdentifier(issue == .offline ? "habit.parts.offline" : "habit.parts.error")
+                    markAction("Перечитать части", id: "habit.parts.reload") { demo.loadParts(habitID: habitID) }
+                }
+            } else if let day = parts.day {
+                if day.goal == nil {
+                    Text("Привычка ещё не началась.")
+                        .accessibilityIdentifier("habit.parts.notStarted")
+                }
+                ForEach(day.parts, id: \.id) { part in
+                    VStack(alignment: .leading) {
+                        Text(verbatim: part.name)
+                            .accessibilityIdentifier("habit.part.\(part.id)")
+                        if part.completed {
+                            Text("Отмечено")
+                                .accessibilityIdentifier("habit.part.completed.\(part.id)")
+                        } else if parts.canMark {
+                            markAction("Отметить", id: "habit.part.mark.\(part.id)") {
+                                demo.markPart(habitID: habitID, partID: part.id)
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func partMarkControls(_ demo: HabitWeekDemo, habitID: String, mark: HabitPartMarkState?) -> some View {
+        switch mark {
+        case .saving:
+            ProgressView("Сохранение части…")
+                .accessibilityIdentifier("habit.part.mark.saving")
+        case .unconfirmed:
+            Text("Сохранение отметки не подтверждено.")
+                .accessibilityIdentifier("habit.part.mark.unconfirmed")
+            markAction("Повторить отметку", id: "habit.part.mark.retry") { demo.retryPartMark(habitID: habitID) }
+        case .refreshing, .refreshFailed, .saved:
+            Text("Отметка сохранена.")
+                .accessibilityIdentifier("habit.part.mark.saved")
+            if case .refreshing? = mark {
+                ProgressView("Перечитывание частей и недели…")
+                    .accessibilityIdentifier("habit.part.mark.refreshing")
+            } else if case .refreshFailed? = mark {
+                Text("Не удалось перечитать части и неделю.")
+                    .accessibilityIdentifier("habit.part.mark.refreshFailed")
+                markAction("Перечитать части и неделю", id: "habit.part.mark.reload") {
+                    demo.reloadAfterPartMark(habitID: habitID)
+                }
+            }
+        case let .rejected(message):
+            Text(verbatim: message)
+                .accessibilityIdentifier("habit.part.mark.error")
+        case nil:
+            EmptyView()
+        }
     }
 
     @ViewBuilder
