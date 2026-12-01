@@ -10,17 +10,42 @@ enum HabitReadIssue: Equatable {
     case failed
 }
 
+fileprivate enum HabitCreationCommand {
+    case simple(SimpleHabitCreationCommand)
+    case compound(CompoundHabitCreationCommand)
+}
+
+fileprivate enum HabitCreationOutcome {
+    case accepted(HabitListEntry)
+    case authRequired
+    case invalid
+    case idReused
+    case unconfirmed
+}
+
+fileprivate struct HabitCreationPart: Identifiable {
+    let id = UUID()
+    var name = ""
+}
+
 fileprivate struct HabitCreationDraft {
     enum Phase {
         case editing
         case saving
-        case unconfirmed(SimpleHabitCreationCommand)
+        case unconfirmed(HabitCreationCommand)
         case invalid
         case idReused
     }
 
+    let kind: HabitKind
     var name = ""
+    var parts: [HabitCreationPart]
     var phase: Phase = .editing
+
+    init(kind: HabitKind) {
+        self.kind = kind
+        parts = kind == .compound ? [HabitCreationPart(), HabitCreationPart()] : []
+    }
 
     var canEdit: Bool {
         switch phase {
@@ -29,7 +54,13 @@ fileprivate struct HabitCreationDraft {
         }
     }
 
-    var canSave: Bool { canEdit && name.unicodeScalars.contains { !$0.properties.isWhitespace } }
+    var canSave: Bool {
+        canEdit && Self.hasText(name) && (kind != .compound || parts.count >= 2 && parts.allSatisfy { Self.hasText($0.name) })
+    }
+
+    private static func hasText(_ text: String) -> Bool {
+        text.unicodeScalars.contains { !$0.properties.isWhitespace }
+    }
 }
 
 fileprivate struct HabitCompletionCommand {
@@ -214,14 +245,39 @@ final class HabitWeekDemo {
         }
     }
 
-    func openCreation() {
+    fileprivate func openCreation(_ kind: HabitKind) {
         guard isCurrent(nil, generation), listLoaded, !listLoading, creation == nil else { return }
-        creation = HabitCreationDraft()
+        creation = HabitCreationDraft(kind: kind)
     }
 
     func changeCreationName(_ name: String) {
-        guard isCurrent(nil, generation), creation?.canEdit == true else { return }
-        creation = HabitCreationDraft(name: name)
+        guard isCurrent(nil, generation), var draft = creation, draft.canEdit else { return }
+        draft.name = name
+        draft.phase = .editing
+        creation = draft
+    }
+
+    func addCreationPart() {
+        guard isCurrent(nil, generation), var draft = creation, draft.canEdit, draft.kind == .compound else { return }
+        draft.parts.append(HabitCreationPart())
+        draft.phase = .editing
+        creation = draft
+    }
+
+    func changeCreationPart(_ id: UUID, name: String) {
+        guard isCurrent(nil, generation), var draft = creation, draft.canEdit,
+              let index = draft.parts.firstIndex(where: { $0.id == id }) else { return }
+        draft.parts[index].name = name
+        draft.phase = .editing
+        creation = draft
+    }
+
+    func removeCreationPart(_ id: UUID) {
+        guard isCurrent(nil, generation), var draft = creation, draft.canEdit, draft.parts.count > 2,
+              let index = draft.parts.firstIndex(where: { $0.id == id }) else { return }
+        draft.parts.remove(at: index)
+        draft.phase = .editing
+        creation = draft
     }
 
     func cancelCreation() {
@@ -231,8 +287,19 @@ final class HabitWeekDemo {
 
     func saveCreation() {
         guard let draft = creation, draft.canSave else { return }
-        let command = SimpleHabitCreationCommand(habitId: UUID().uuidString.lowercased(), name: draft.name)
-        submitCreation(command)
+        let habitID = UUID().uuidString.lowercased()
+        if draft.kind == .compound {
+            guard let today = Self.todayAndWeek() else {
+                creation?.phase = .invalid
+                return
+            }
+            let command = CompoundHabitCreationCommand(
+                habitId: habitID, name: draft.name, startDate: today.date, parts: draft.parts.map(\.name)
+            )
+            submitCreation(.compound(command))
+        } else {
+            submitCreation(.simple(SimpleHabitCreationCommand(habitId: habitID, name: draft.name)))
+        }
     }
 
     func retryCreation() {
@@ -240,32 +307,54 @@ final class HabitWeekDemo {
         submitCreation(command)
     }
 
-    private func submitCreation(_ command: SimpleHabitCreationCommand) {
+    private func submitCreation(_ command: HabitCreationCommand) {
         let requestGeneration = generation
         guard let client, isCurrent(nil, requestGeneration) else { return }
         creation?.phase = .saving
         creationTask = Task {
             guard isCurrent(nil, requestGeneration) else { return }
-            let result = try? await client.createSimpleHabit(command: command)
+            let result = await sendCreation(command, client: client)
             guard isCurrent(nil, requestGeneration) else { return }
             creationTask = nil
             switch result {
-            case let accepted as SimpleHabitCreationResult.Accepted:
-                let item = HabitListEntry(id: accepted.habit.id, name: accepted.habit.name, kind: .simple)
+            case let .accepted(item):
                 if let index = habits.firstIndex(where: { $0.id == item.id }) {
                     habits[index] = item
                 } else {
                     habits.insert(item, at: 0)
                 }
                 path = [item.id]
-            case is SimpleHabitCreationResult.AuthRequired:
+            case .authRequired:
                 requireSignIn()
-            case is SimpleHabitCreationResult.InvalidRequest:
+            case .invalid:
                 creation?.phase = .invalid
-            case is SimpleHabitCreationResult.IdReused:
+            case .idReused:
                 creation?.phase = .idReused
-            default:
+            case .unconfirmed:
                 creation?.phase = .unconfirmed(command)
+            }
+        }
+    }
+
+    private func sendCreation(_ command: HabitCreationCommand, client: HistoryClient) async -> HabitCreationOutcome {
+        switch command {
+        case let .simple(request):
+            switch try? await client.createSimpleHabit(command: request) {
+            case let accepted as SimpleHabitCreationResult.Accepted:
+                return .accepted(HabitListEntry(id: accepted.habit.id, name: accepted.habit.name, kind: .simple))
+            case is SimpleHabitCreationResult.AuthRequired: return .authRequired
+            case is SimpleHabitCreationResult.InvalidRequest: return .invalid
+            case is SimpleHabitCreationResult.IdReused: return .idReused
+            default: return .unconfirmed
+            }
+        case let .compound(request):
+            switch try? await client.createCompoundHabit(command: request) {
+            case let accepted as CompoundHabitCreationResult.Accepted:
+                return .accepted(HabitListEntry(id: accepted.habit.id, name: accepted.habit.name, kind: .compound))
+            case is CompoundHabitCreationResult.AuthRequired: return .authRequired
+            case is CompoundHabitCreationResult.InvalidRequest: return .invalid
+            case is CompoundHabitCreationResult.IdReused: return .idReused
+            default: return .unconfirmed
             }
         }
     }
@@ -608,7 +697,8 @@ final class HabitWeekDemo {
 
 struct HabitWeekDemoScreen: View {
     let presenter: HistoryPresenter
-    @FocusState private var creationNameFocused: Bool
+    private enum CreationField: Hashable { case name, part(UUID) }
+    @FocusState private var creationFocus: CreationField?
 
     var body: some View {
         @Bindable var demo = presenter.habitWeek
@@ -651,7 +741,8 @@ struct HabitWeekDemoScreen: View {
             if let draft = demo.creation {
                 creationEditor(demo, draft: draft)
             } else if demo.listLoaded && !demo.listLoading {
-                markAction("Добавить простую привычку", id: "habit.create.open") { demo.openCreation() }
+                markAction("Добавить простую привычку", id: "habit.create.open") { demo.openCreation(.simple) }
+                markAction("Добавить составную привычку", id: "habit.create.compound.open") { demo.openCreation(.compound) }
             }
             ForEach(demo.habits, id: \.id) { habit in
                 NavigationLink(value: habit.id) {
@@ -690,9 +781,13 @@ struct HabitWeekDemoScreen: View {
                 get: { demo.creation?.name ?? "" },
                 set: { demo.changeCreationName($0) }
             ))
-            .focused($creationNameFocused)
+            .focused($creationFocus, equals: .name)
             .disabled(!draft.canEdit)
-            .accessibilityIdentifier("habit.create.name")
+            .accessibilityIdentifier(draft.kind == .compound ? "habit.create.compound.name" : "habit.create.name")
+
+            if draft.kind == .compound {
+                creationParts(demo, draft: draft)
+            }
 
             switch draft.phase {
             case .saving:
@@ -703,7 +798,7 @@ struct HabitWeekDemoScreen: View {
                     .accessibilityIdentifier("habit.create.unconfirmed")
                 markAction("Повторить сохранение", id: "habit.create.retry") { demo.retryCreation() }
             case .invalid:
-                Text("Проверьте название привычки.")
+                Text(draft.kind == .compound ? "Проверьте название привычки и её части." : "Проверьте название привычки.")
                     .accessibilityIdentifier("habit.create.invalid")
             case .idReused:
                 Text("Не удалось создать привычку. Сохраните ещё раз.")
@@ -713,16 +808,41 @@ struct HabitWeekDemoScreen: View {
             }
             if draft.canEdit {
                 markAction("Сохранить привычку", id: "habit.create.save") {
-                    creationNameFocused = false
+                    creationFocus = nil
                     demo.saveCreation()
                 }
                 .disabled(!draft.canSave)
                 markAction("Отмена", id: "habit.create.cancel") {
-                    creationNameFocused = false
+                    creationFocus = nil
                     demo.cancelCreation()
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func creationParts(_ demo: HabitWeekDemo, draft: HabitCreationDraft) -> some View {
+        ForEach(Array(draft.parts.enumerated()), id: \.element.id) { index, part in
+            HStack {
+                TextField("Часть \(index + 1)", text: Binding(
+                    get: { demo.creation?.parts.first(where: { $0.id == part.id })?.name ?? "" },
+                    set: { demo.changeCreationPart(part.id, name: $0) }
+                ))
+                .focused($creationFocus, equals: .part(part.id))
+                .disabled(!draft.canEdit)
+                .accessibilityIdentifier("habit.create.compound.part.\(index)")
+                Button("Удалить", systemImage: "minus.circle") {
+                    if creationFocus == .part(part.id) { creationFocus = nil }
+                    demo.removeCreationPart(part.id)
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .disabled(!draft.canEdit || draft.parts.count <= 2)
+                .accessibilityIdentifier("habit.create.compound.removePart.\(index)")
+            }
+        }
+        markAction("Добавить часть", id: "habit.create.compound.addPart") { demo.addCreationPart() }
+            .disabled(!draft.canEdit)
     }
 
     private func habitWeek(_ demo: HabitWeekDemo, habit: HabitListEntry) -> some View {
