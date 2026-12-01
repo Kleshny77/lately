@@ -76,6 +76,11 @@
     <string name="habit_list_error">Не удалось загрузить привычки.</string>
     <string name="habit_week_error">Не удалось загрузить неделю.</string>
     <string name="habit_week_unavailable">Привычка недоступна.</string>
+    <string name="habit_month_open">Месяц</string>
+    <string name="habit_month_error">Не удалось загрузить месяц.</string>
+    <string name="habit_month_offline">Месяц недоступен без связи с сервером.</string>
+    <string name="habit_week_current">Текущая неделя</string>
+    <string name="habit_range">%1$s – %2$s</string>
     <string name="habit_mark">Отметить сегодня</string>
     <string name="habit_mark_unconfirmed">Сохранение отметки не подтверждено.</string>
     <string name="habit_mark_retry">Повторить отметку</string>

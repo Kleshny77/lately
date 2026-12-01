@@ -67,6 +67,90 @@ class LiveDemoHabitWeekTest {
     }
 
     @Test
+    fun readsHabitMonthAndReturnsToCurrentWeek() = withDemo { origin ->
+        fun openMonth() {
+            node("habit_month_open").assertIsEnabled().performClick()
+            await("The month did not open") { hasTag("habit_month") }
+        }
+
+        fun monthRow(firstDay: String) = node("habit_month_week_$firstDay").also {
+            node("habit_month").performScrollToNode(hasTestTag("habit_month_week_$firstDay"))
+            it.performScrollTo()
+        }
+
+        fun monthValue(field: String, firstDay: String) =
+            compose.onNodeWithTag("habit_month_week_${field}_$firstDay", useUnmergedTree = true)
+
+        fun verifyCurrentWeek() {
+            await("The current week did not load") { hasTag("habit_week_$COMPOUND_ID") && !hasTag("habit_week_loading") }
+            showInWeek(COMPOUND_ID, TODAY_COUNT).assertTextEquals("1")
+            node("habit_selected_week_range").assertDoesNotExist()
+            showInWeek(COMPOUND_ID, "habit_parts_open").assertIsEnabled()
+        }
+
+        fun verifySelectedWeek(first: String, last: String, edgeDay: String, edgeCount: String) {
+            await("The full selected week did not load") { hasTag("habit_day_$first") }
+            node("habit_selected_week_range").assertTextEquals("$first – $last")
+            showInWeek(COMPOUND_ID, "habit_count_$edgeDay").assertTextEquals(edgeCount)
+            node("habit_parts_open").assertDoesNotExist()
+            node("habit_mark").assertDoesNotExist()
+        }
+
+        selectHabit(COMPOUND_ID)
+        verifyCurrentWeek()
+        openMonth()
+        await("The failed month read did not show an error") { hasTag("habit_month_error") }
+        node("habit_month_current").assertIsDisplayed()
+        node("habit_month_retry").performClick()
+        await("The first clipped week did not load") { hasTag("habit_month_week_2025-01-01") }
+        node("habit_month_range").assertTextEquals("2025-01-01 – 2025-01-31")
+
+        val firstDays = listOf("01", "06", "13", "20", "27")
+        val lastDays = listOf("05", "12", "19", "26", "31")
+        val counts = listOf("3", "0", "1", "0", "2")
+        val goals = listOf("10", "14", "14", "14", "10")
+        for (index in firstDays.indices) {
+            val first = "2025-01-${firstDays[index]}"
+            val last = "2025-01-${lastDays[index]}"
+            monthRow(first).assertIsDisplayed()
+            monthValue("range", first).assertTextEquals("$first – $last")
+            monthValue("count", first).assertTextEquals(counts[index])
+            monthValue("goal", first).assertTextEquals(goals[index])
+        }
+
+        monthRow("2025-01-01").performClick()
+        verifySelectedWeek("2024-12-30", "2025-01-05", "2024-12-31", "2")
+        node("habit_back").performClick()
+        await("Back did not restore January") { hasTag("habit_month_week_2025-01-01") }
+        node("habit_month_range").assertTextEquals("2025-01-01 – 2025-01-31")
+
+        monthRow("2025-01-27").performClick()
+        verifySelectedWeek("2025-01-27", "2025-02-02", "2025-02-01", "1")
+        node("habit_selected_week_current").assertIsDisplayed().performClick()
+        verifyCurrentWeek()
+
+        post(origin, "hold/month")
+        openMonth()
+        withHeldReply(origin) {
+            node("habit_month_loading").assertIsDisplayed()
+            node("habit_month_current").assertIsDisplayed().performClick()
+            await("Reading the current week waited for the month reply", timeout = 8_000) {
+                !hasTag("habit_month") && hasTag("habit_week_$COMPOUND_ID") && hasTag(TODAY_COUNT)
+            }
+            node(TODAY_COUNT).assertTextEquals("1")
+        }
+        verifyCurrentWeek()
+        node("habit_month").assertDoesNotExist()
+        openMonth()
+        node("habit_back").performClick()
+        verifyCurrentWeek()
+        node("habit_back").performClick()
+        await("Back from the current week did not return to the habit list") { hasTag("habit_list") }
+        node("habit_sign_out").performClick()
+        await("Logout did not return to sign-in") { hasTag("sign_in") }
+    }
+
+    @Test
     fun marksSimpleHabitAndRetriesTheSameCompletion() = withDemo { origin ->
         openSecondPage()
         selectHabit(COMPOUND_ID)
@@ -77,22 +161,27 @@ class LiveDemoHabitWeekTest {
         selectHabit(SIMPLE_ID)
         verifyToday(SIMPLE_ID, "0")
         showInWeek(SIMPLE_ID, NEIGHBOR_COUNT).assertTextEquals("2")
+        node("habit_month_open").assertIsEnabled()
         showInWeek(SIMPLE_ID, "habit_mark").assertIsEnabled().performClick()
         await("The failed refresh should leave a read-only retry") { hasTag("habit_mark_refresh_failed") }
+        node("habit_month_open").assertIsNotEnabled()
         showInWeek(SIMPLE_ID, "habit_mark_saved").assertIsDisplayed()
         node("habit_mark_retry").assertDoesNotExist()
         showInWeek(SIMPLE_ID, TODAY_COUNT).assertTextEquals("0")
         showInWeek(SIMPLE_ID, "habit_mark_reload").performClick()
         verifyToday(SIMPLE_ID, "1")
         showInWeek(SIMPLE_ID, NEIGHBOR_COUNT).assertTextEquals("2")
+        node("habit_month_open").assertIsEnabled()
 
         showInWeek(SIMPLE_ID, "habit_mark").assertIsEnabled().performClick()
         await("A lost successful reply should leave a pending completion") { hasTag("habit_mark_unconfirmed") }
+        node("habit_month_open").assertIsNotEnabled()
         showInWeek(SIMPLE_ID, TODAY_COUNT).assertTextEquals("1")
         post(origin, "allow_retry")
         showInWeek(SIMPLE_ID, "habit_mark_retry").performClick()
         verifyToday(SIMPLE_ID, "2")
         node("habit_mark_unconfirmed").assertDoesNotExist()
+        node("habit_month_open").assertIsEnabled()
 
         showInWeek(SIMPLE_ID, "habit_mark").assertIsEnabled().performClick()
         await("There should be a read after the last saved mark") { hasTag("habit_mark_refreshing") }
@@ -131,11 +220,13 @@ class LiveDemoHabitWeekTest {
 
         showInWeek(COMPOUND_ID, morningButton).assertIsEnabled().performClick()
         await("The lost reply did not leave a pending part mark") { hasTag("habit_part_mark_unconfirmed") }
+        node("habit_month_open").assertIsNotEnabled()
         node(morningDone).assertDoesNotExist()
         node("habit_part_mark_reload").assertDoesNotExist()
         post(origin, "allow_retry")
         showInWeek(COMPOUND_ID, "habit_part_mark_retry").performClick()
         await("The failed part read did not offer read-only recovery") { hasTag("habit_part_mark_refresh_failed") }
+        node("habit_month_open").assertIsNotEnabled()
         showInWeek(COMPOUND_ID, "habit_part_mark_saved").assertIsDisplayed()
         node("habit_part_mark_retry").assertDoesNotExist()
 
@@ -144,6 +235,7 @@ class LiveDemoHabitWeekTest {
         node(morningButton).assertDoesNotExist()
         verifyCount(COMPOUND_ID, PART_MARK_COUNT, "1")
         showInWeek(COMPOUND_ID, TODAY_COUNT).assertTextEquals("1")
+        node("habit_month_open").assertIsEnabled()
         showInWeek(COMPOUND_ID, eveningButton).assertIsEnabled().performClick()
 
         withHeldReply(origin) {
