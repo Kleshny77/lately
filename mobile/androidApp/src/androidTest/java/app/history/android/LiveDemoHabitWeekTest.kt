@@ -1,0 +1,193 @@
+package app.history.android
+
+import android.content.Intent
+import android.os.SystemClock
+import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.URL
+import org.json.JSONObject
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class LiveDemoHabitWeekTest {
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    @Test
+    fun readsTwoWeeksAndDiscardsResponsesAfterLeaving() {
+        val args = InstrumentationRegistry.getArguments()
+        val suppliedOrigin = args.getString("habit_origin")
+        assumeTrue("Live demo requires habit_origin", suppliedOrigin != null)
+        val origin = checkNotNull(suppliedOrigin)
+        val port = Regex("""http://10\.0\.2\.2:([1-9][0-9]{0,4})""").matchEntire(origin)
+            ?.groupValues?.get(1)?.toIntOrNull()
+        check(port != null && port in 1..65535) { "Invalid habit demo address" }
+        val credential = args.getString("habit_credential").orEmpty()
+        check(Regex("[A-Za-z0-9_-]{24,128}").matches(credential)) { "Missing or invalid habit demo key" }
+
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val intent = Intent(context, MainActivity::class.java)
+            .putExtra("app.history.android.HABIT_DEMO_TODAY", "2025-01-01")
+        ActivityScenario.launch<MainActivity>(intent).use {
+            signIn(origin, credential)
+            openHabits()
+            await("The empty habit list did not appear") { hasTag("habit_empty") }
+            node("habit_empty").assertIsDisplayed()
+            post(origin, "seed")
+            node("habit_back").performClick()
+            openHabits()
+
+            await("The first page of habits did not load") { hasTag("habit_more") }
+            node("habit_item_$COMPOUND_ID").assertDoesNotExist()
+            node("habit_more").performScrollTo().performClick()
+            await("The habit cursor did not load the next page") { hasTag("habit_item_$COMPOUND_ID") }
+
+            selectHabit(SIMPLE_ID)
+            verifyWeek(SIMPLE_ID, listOf("0", "2", "0", "0", "1", "0", "0"), goal = null)
+            node("habit_back").performClick()
+
+            post(origin, "hold/$SIMPLE_ID")
+            selectHabit(SIMPLE_ID)
+            await("The habit did not enter the loading state") { hasTag("habit_week_loading") }
+            withHeldReply(origin) {
+                node("habit_back").performClick()
+                selectHabit(COMPOUND_ID)
+                val count = "habit_count_2025-01-01"
+                if (hasTag(count)) node(count).assertTextEquals("1")
+            }
+            verifyWeek(COMPOUND_ID, listOf("0", "0", "1", "0", "0", "2", "0"), goal = "2")
+            node("habit_week_$SIMPLE_ID").assertDoesNotExist()
+            node("habit_back").performClick()
+
+            post(origin, "hold/$COMPOUND_ID")
+            selectHabit(COMPOUND_ID)
+            withHeldReply(origin) {
+                node("habit_sign_out").performClick()
+                await("The habit UI stayed visible during logout", timeout = 3_000) {
+                    !hasTag("habit_week_$COMPOUND_ID") && !hasTag("habit_list")
+                }
+            }
+            await("Logout did not return to sign-in") { hasTag("sign_in") }
+            node("habit_week_$COMPOUND_ID").assertDoesNotExist()
+            node("habit_list").assertDoesNotExist()
+        }
+    }
+
+    private fun signIn(origin: String, credential: String) {
+        await("Fresh sign-in form did not open") { hasTag("sign_in") }
+        // Keep the temporary demo key out of Compose error details.
+        runCatching {
+            for ((tag, value) in listOf("server_address" to origin, "credential" to credential)) {
+                val field = node(tag)
+                field.performClick()
+                field.performTextClearance()
+                field.performTextInput(value)
+            }
+            node("sign_in").performScrollTo().performClick()
+        }.getOrElse { throw AssertionError("Could not submit the habit demo key") }
+    }
+
+    private fun openHabits() {
+        await("The habit demo did not become available") { hasTag("habit_open") }
+        node("habit_open").performClick()
+        await("The habit list did not open") { hasTag("habit_list") }
+    }
+
+    private fun selectHabit(id: String) {
+        val tag = "habit_item_$id"
+        await("The selected habit is missing from the list") { hasTag(tag) }
+        node(tag).performScrollTo().performClick()
+        await("The selected habit week did not open") { hasTag("habit_week_$id") }
+    }
+
+    private fun verifyWeek(id: String, counts: List<String>, goal: String?) {
+        val week = node("habit_week_$id")
+        await("The first day of the week did not load") { hasTag("habit_day_${DATES.first()}") }
+        for ((date, count) in DATES.zip(counts)) {
+            val dateTag = "habit_day_$date"
+            week.performScrollToNode(hasTestTag(dateTag))
+            node(dateTag).performScrollTo().assertIsDisplayed().assertTextEquals(date)
+            node("habit_count_$date").assertTextEquals(count)
+            val target = node("habit_goal_$date")
+            if (goal == null) target.assertDoesNotExist() else target.assertTextEquals(goal)
+        }
+    }
+
+    private fun withHeldReply(origin: String, leave: () -> Unit) {
+        awaitRelay(origin, "waiting")
+        try {
+            leave()
+            check(!fixtureStatus(origin).getBoolean("completed")) { "The delayed reply arrived before leaving" }
+        } finally {
+            post(origin, "release")
+        }
+        awaitRelay(origin, "completed")
+    }
+
+    private fun awaitRelay(origin: String, field: String) {
+        val deadline = SystemClock.elapsedRealtime() + 8_000
+        do {
+            if (fixtureStatus(origin).getBoolean(field)) return
+            SystemClock.sleep(100)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        throw AssertionError("The habit relay did not report $field")
+    }
+
+    private fun fixtureStatus(origin: String): JSONObject = request(origin, "status", "GET") { connection ->
+        check(connection.responseCode == 200) { "Could not read the habit relay status" }
+        JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+    }
+
+    private fun post(origin: String, action: String) = request(origin, action, "POST") { connection ->
+        check(connection.responseCode == 204) { "Could not update the habit relay" }
+    }
+
+    private fun <T> request(origin: String, action: String, method: String, read: (HttpURLConnection) -> T): T {
+        val connection = URL("$origin/__habit_smoke/$action").openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        connection.requestMethod = method
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 2_000
+        connection.readTimeout = 4_000
+        try {
+            return read(connection)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun node(tag: String) = compose.onNodeWithTag(tag)
+
+    private fun hasTag(tag: String): Boolean = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+
+    private fun await(failure: String, timeout: Long = 15_000, ready: () -> Boolean) {
+        try {
+            compose.waitUntil(timeoutMillis = timeout, condition = ready)
+        } catch (_: ComposeTimeoutException) {
+            throw AssertionError(failure)
+        }
+    }
+
+    private companion object {
+        const val SIMPLE_ID = "40000000-0000-4000-8000-000000000001"
+        const val COMPOUND_ID = "40000000-0000-4000-8000-000000000002"
+        val DATES = listOf("2024-12-30", "2024-12-31", "2025-01-01", "2025-01-02", "2025-01-03", "2025-01-04", "2025-01-05")
+    }
+}

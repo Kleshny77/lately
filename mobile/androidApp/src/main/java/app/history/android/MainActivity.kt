@@ -15,17 +15,22 @@ import androidx.compose.material3.lightColorScheme
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.history.core.PlatformHistory
+import java.time.LocalDate
+
+private const val habitDemoTodayExtra = "app.history.android.HABIT_DEMO_TODAY"
 
 class MainActivity : ComponentActivity() {
     private val presenter by viewModels<HistoryViewModel> {
         viewModelFactory {
             initializer {
+                val fixedHabitToday = debugHabitToday()
                 HistoryViewModel(
                     PlatformHistory().create(
                         databasePath = noBackupFilesDir.resolve("meal-history.sqlite").absolutePath,
                         vault = KeystoreSessionVault(applicationContext),
                         allowLocalHttp = BuildConfig.DEBUG,
                     ),
+                    habitToday = { fixedHabitToday ?: LocalDate.now() },
                 )
             }
         }
@@ -45,5 +50,12 @@ class MainActivity : ComponentActivity() {
                 HistoryScreen(presenter)
             }
         }
+    }
+
+    private fun debugHabitToday(): LocalDate? {
+        if (!BuildConfig.DEBUG) return null
+        val raw = intent.getStringExtra(habitDemoTodayExtra) ?: return null
+        if (raw.length != 10) return null
+        return runCatching { LocalDate.parse(raw) }.getOrNull()?.takeIf { it.year in 1..9999 && it.toString() == raw }
     }
 }
