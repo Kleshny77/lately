@@ -12,6 +12,10 @@ enum PlatformStorage {
         }
         return "http://127.0.0.1:8080"
     }
+    static var habitTodayOverride: String? {
+        guard testNamespace != nil else { return nil }
+        return ProcessInfo.processInfo.environment["LATELY_IOS_HABIT_TODAY"]
+    }
     private static let allowLocalHttp = true
     #elseif DEBUG
     static var defaultEndpoint: String { deviceDemo?.origin ?? "" }
