@@ -96,4 +96,11 @@
     <string name="habit_part_mark_unavailable">Часть недоступна.</string>
     <string name="habit_part_mark_refresh_failed">Не удалось перечитать части и неделю.</string>
     <string name="habit_part_mark_reload">Перечитать части и неделю</string>
+    <string name="habit_create_open">Добавить простую привычку</string>
+    <string name="habit_create_name">Название</string>
+    <string name="habit_create_save">Сохранить привычку</string>
+    <string name="habit_create_unconfirmed">Сохранение привычки не подтверждено.</string>
+    <string name="habit_create_retry">Повторить сохранение</string>
+    <string name="habit_create_invalid">Проверьте название привычки.</string>
+    <string name="habit_create_id_reused">Конфликт сохранения. Сохраните привычку ещё раз.</string>
 </resources>

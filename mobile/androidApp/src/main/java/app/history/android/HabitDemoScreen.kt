@@ -13,10 +13,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -35,10 +37,23 @@ internal fun HabitDemoScreen(modifier: Modifier, habits: HabitDemoState, present
 @Composable
 private fun HabitList(modifier: Modifier, habits: HabitDemoState, presenter: HistoryViewModel) {
     LazyColumn(modifier.testTag("habit_list")) {
+        val creation = habits.creation
+        if (creation != null) {
+            item { HabitCreationEditor(creation, presenter) }
+        } else if (habits.canStartCreation) {
+            item {
+                TextButton(
+                    onClick = presenter::openHabitCreation,
+                    modifier = Modifier.padding(horizontal = 16.dp).testTag("habit_create_open"),
+                ) {
+                    Text(stringResource(R.string.habit_create_open))
+                }
+            }
+        }
         items(habits.items, key = { it.id }) { habit ->
             ListItem(
                 modifier = Modifier.testTag("habit_item_${habit.id}")
-                    .clickable(enabled = !habits.loading) { presenter.openHabitWeek(habit.id) },
+                    .clickable(enabled = !habits.loading && creation == null) { presenter.openHabitWeek(habit.id) },
                 headlineContent = { Text(habit.name) },
             )
             HorizontalDivider()
@@ -47,15 +62,71 @@ private fun HabitList(modifier: Modifier, habits: HabitDemoState, presenter: His
             val error = habits.error
             when {
                 habits.loading -> LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_list_loading"))
-                error != null -> HabitReadError(error, "habit_list_error", "habit_list_retry", presenter::loadHabitList)
+                error != null -> HabitReadError(
+                    error, "habit_list_error", "habit_list_retry",
+                    retry = if (creation == null) presenter::loadHabitList else null,
+                )
                 habits.nextAfter != null -> TextButton(
                     onClick = presenter::loadHabitList,
+                    enabled = habits.canLoad,
                     modifier = Modifier.fillMaxWidth().testTag("habit_more"),
                 ) {
                     Text(stringResource(R.string.habit_more))
                 }
-                habits.loaded && habits.items.isEmpty() ->
+                habits.loaded && habits.items.isEmpty() && creation == null ->
                     Text(stringResource(R.string.habit_empty), Modifier.padding(16.dp).testTag("habit_empty"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitCreationEditor(draft: HabitCreationDraft, presenter: HistoryViewModel) {
+    val focus = LocalFocusManager.current
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        OutlinedTextField(
+            value = draft.name,
+            onValueChange = presenter::changeHabitCreationName,
+            modifier = Modifier.fillMaxWidth().testTag("habit_create_name"),
+            label = { Text(stringResource(R.string.habit_create_name)) },
+            enabled = draft.canEdit,
+            singleLine = true,
+        )
+        when {
+            draft.saving ->
+                LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_create_saving"))
+            draft.pending != null -> {
+                Text(stringResource(R.string.habit_create_unconfirmed), Modifier.testTag("habit_create_unconfirmed"))
+                TextButton(onClick = presenter::retryHabitCreation, modifier = Modifier.testTag("habit_create_retry")) {
+                    Text(stringResource(R.string.habit_create_retry))
+                }
+            }
+            else -> {
+                draft.error?.let { error ->
+                    val tag = if (error == R.string.habit_create_invalid) "habit_create_invalid" else "habit_create_id_reused"
+                    Text(stringResource(error), Modifier.testTag(tag))
+                }
+                Row {
+                    TextButton(
+                        onClick = {
+                            focus.clearFocus()
+                            presenter.saveHabitCreation()
+                        },
+                        enabled = draft.canSave,
+                        modifier = Modifier.testTag("habit_create_save"),
+                    ) {
+                        Text(stringResource(R.string.habit_create_save))
+                    }
+                    TextButton(
+                        onClick = {
+                            focus.clearFocus()
+                            presenter.cancelHabitCreation()
+                        },
+                        modifier = Modifier.testTag("habit_create_cancel"),
+                    ) {
+                        Text(stringResource(R.string.diary_entry_cancel))
+                    }
+                }
             }
         }
     }

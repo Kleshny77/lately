@@ -29,6 +29,8 @@ import app.history.core.HabitPartMarkResult
 import app.history.core.HistoryClient
 import app.history.core.HistoryState
 import app.history.core.HistoryStatus
+import app.history.core.SimpleHabitCreationCommand
+import app.history.core.SimpleHabitCreationResult
 import java.time.LocalDate
 import java.util.UUID
 import kotlinx.coroutines.Job
@@ -52,9 +54,23 @@ internal data class HabitDemoState(
     val loaded: Boolean = false,
     val error: Int? = null,
     val week: HabitWeekState? = null,
+    val creation: HabitCreationDraft? = null,
 ) {
-    val canLoad: Boolean get() = week == null && !loading && (!loaded || nextAfter != null)
+    val canLoad: Boolean get() = week == null && creation == null && !loading && (!loaded || nextAfter != null)
+    val canStartCreation: Boolean get() = week == null && creation == null && loaded && !loading
 }
+
+internal data class HabitCreationDraft(
+    val name: String = "",
+    val pending: PendingHabitCreation? = null,
+    val saving: Boolean = false,
+    val error: Int? = null,
+) {
+    val canEdit: Boolean get() = pending == null
+    val canSave: Boolean get() = canEdit && name.any { !UCharacter.isUWhiteSpace(it.code) }
+}
+
+internal data class PendingHabitCreation(val command: SimpleHabitCreationCommand, val generation: Long)
 
 internal data class HabitWeekState(
     val habit: HabitListEntry,
@@ -286,11 +302,15 @@ internal class HistoryViewModel(
             val result = client.habitList(after = habits.nextAfter, limit = habitPageSize)
             val current = currentHabits(generation)?.copy(loading = false) ?: return@launch
             when (result) {
-                is HabitListResult.Loaded -> setHabits(current.copy(
-                    items = current.items + result.page.habits,
-                    nextAfter = result.page.nextAfter,
-                    loaded = true,
-                ))
+                is HabitListResult.Loaded -> {
+                    // A confirmed habit can already be visible when its server page arrives.
+                    val knownIds = current.items.mapTo(mutableSetOf()) { it.id }
+                    setHabits(current.copy(
+                        items = current.items + result.page.habits.filterNot { it.id in knownIds },
+                        nextAfter = result.page.nextAfter,
+                        loaded = true,
+                    ))
+                }
                 HabitListResult.AuthRequired -> demoAuthRequired()
                 HabitListResult.Offline -> setHabits(current.copy(error = R.string.habit_offline))
                 else -> setHabits(current.copy(error = R.string.habit_list_error))
@@ -298,9 +318,76 @@ internal class HistoryViewModel(
         }
     }
 
+    fun openHabitCreation() {
+        val habits = mutableState.value.habits ?: return
+        if (!habits.canStartCreation) return
+        setHabits(habits.copy(creation = HabitCreationDraft()))
+    }
+
+    fun changeHabitCreationName(name: String) {
+        val habits = mutableState.value.habits ?: return
+        if (habits.creation?.canEdit != true) return
+        setHabits(habits.copy(creation = HabitCreationDraft(name = name)))
+    }
+
+    fun cancelHabitCreation() {
+        val habits = mutableState.value.habits ?: return
+        if (habits.creation?.canEdit != true) return
+        ++demoGeneration
+        cancelHabitDetailJob()
+        setHabits(habits.copy(creation = null))
+    }
+
+    fun saveHabitCreation() {
+        val habits = mutableState.value.habits ?: return
+        val draft = habits.creation ?: return
+        if (!draft.canSave) return
+        val command = SimpleHabitCreationCommand(UUID.randomUUID().toString(), draft.name)
+        submitHabitCreation(habits, draft, PendingHabitCreation(command, ++demoGeneration))
+    }
+
+    fun retryHabitCreation() {
+        val habits = mutableState.value.habits ?: return
+        val draft = habits.creation ?: return
+        val pending = draft.pending ?: return
+        if (draft.saving || pending.generation != demoGeneration) return
+        submitHabitCreation(habits, draft, pending)
+    }
+
+    private fun submitHabitCreation(habits: HabitDemoState, draft: HabitCreationDraft, pending: PendingHabitCreation) {
+        // Reserve the command before another tap can submit a new UUID.
+        setHabits(habits.copy(creation = draft.copy(pending = pending, saving = true, error = null)))
+        habitDetailJob = viewModelScope.launch { sendHabitCreation(pending) }
+    }
+
+    private suspend fun sendHabitCreation(pending: PendingHabitCreation) {
+        if (currentHabits(pending.generation)?.creation?.pending != pending) return
+        val result = client.createSimpleHabit(pending.command)
+        val current = currentHabits(pending.generation) ?: return
+        val draft = current.creation?.takeIf { it.pending == pending } ?: return
+        when (result) {
+            is SimpleHabitCreationResult.Accepted -> {
+                val item = HabitListEntry(result.habit.id, result.habit.name, HabitKind.SIMPLE)
+                val items = if (current.items.any { it.id == item.id }) {
+                    current.items.map { if (it.id == item.id) item else it }
+                } else {
+                    listOf(item) + current.items
+                }
+                setHabits(current.copy(items = items, creation = null))
+                openHabitWeek(item.id)
+            }
+            SimpleHabitCreationResult.AuthRequired -> demoAuthRequired()
+            SimpleHabitCreationResult.InvalidRequest ->
+                setHabits(current.copy(creation = HabitCreationDraft(draft.name, error = R.string.habit_create_invalid)))
+            SimpleHabitCreationResult.IdReused ->
+                setHabits(current.copy(creation = HabitCreationDraft(draft.name, error = R.string.habit_create_id_reused)))
+            SimpleHabitCreationResult.Unconfirmed -> setHabits(current.copy(creation = draft.copy(saving = false)))
+        }
+    }
+
     fun openHabitWeek(habitId: String) {
         val habits = mutableState.value.habits ?: return
-        if (habits.loading || habits.week != null) return
+        if (habits.loading || habits.week != null || habits.creation != null) return
         val habit = habits.items.firstOrNull { it.id == habitId } ?: return
         val window = HabitCalendar.currentWeek(habitToday().toString())
         val week = HabitWeekState(habit, window, error = if (window == null) R.string.habit_week_error else null)
