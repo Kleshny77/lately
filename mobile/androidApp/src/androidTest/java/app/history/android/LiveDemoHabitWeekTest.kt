@@ -3,8 +3,10 @@ package app.history.android
 import android.content.Intent
 import android.os.SystemClock
 import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -160,6 +162,55 @@ class LiveDemoHabitWeekTest {
         await("Reopened parts did not show both recorded marks") { hasTag(morningDone) && hasTag(eveningDone) }
         node(morningButton).assertDoesNotExist()
         node(eveningButton).assertDoesNotExist()
+    }
+
+    @Test
+    fun createsSimpleHabitAndKeepsTheSameRequest() = withDemo { origin ->
+        val open = "habit_create_open"
+        val name = "habit_create_name"
+        val save = "habit_create_save"
+        val retry = "habit_create_retry"
+
+        fun showInList(tag: String) = node(tag).also {
+            node("habit_list").performScrollToNode(hasTestTag(tag))
+            it.performScrollTo()
+        }
+
+        fun submit(title: String) {
+            await("The create button did not appear") { hasTag(open) }
+            showInList(open).performClick()
+            showInList(save).assertIsNotEnabled()
+            showInList(name).performTextInput(title)
+            showInList(save).assertIsEnabled().performClick()
+        }
+
+        await("The empty list did not appear") { hasTag("habit_empty") }
+        submit("Крем для рук")
+        await("The lost reply did not leave a pending creation") { hasTag("habit_create_unconfirmed") }
+        node(name).assertIsNotEnabled()
+        node(save).assertDoesNotExist()
+        val id = request(origin, "created", "GET") { connection ->
+            check(connection.responseCode == 200) { "Could not read the recorded habit ID" }
+            JSONObject(connection.inputStream.bufferedReader().use { it.readText() }).getString("id")
+        }
+        node("habit_week_$id").assertDoesNotExist()
+        post(origin, "allow_retry")
+        showInList(retry).assertIsEnabled().performClick()
+
+        await("The new habit week did not open") { hasTag("habit_week_$id") }
+        verifyToday(id, "0")
+        showInWeek(id, "habit_mark").assertIsEnabled().performClick()
+        verifyToday(id, "1")
+        node("habit_back").performClick()
+        await("The created habit did not appear in the list") { hasTag("habit_item_$id") }
+        showInList("habit_item_$id").assertIsDisplayed()
+        compose.onAllNodesWithTag("habit_item_$id").assertCountEquals(1)
+        node("habit_empty").assertDoesNotExist()
+
+        submit("Прогулка")
+        await("The second creation did not enter the saving state") { hasTag("habit_create_saving") }
+        signOutBeforeReply(origin, id)
+        node(name).assertDoesNotExist()
     }
 
     private fun withDemo(today: String = "2025-01-01", test: (String) -> Unit) {

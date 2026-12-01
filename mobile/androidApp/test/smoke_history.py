@@ -7,17 +7,19 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
-from demo import DemoError, MEAL_ID, SNAPSHOT_PATH, demo_request, sign_in, verify_session_revoked
+from demo import Demo, DemoError, MEAL_ID, SNAPSHOT_PATH, demo_request, sign_in, verify_session_revoked
 from diary_fixture import (
     CLARIFICATION_ENTRY, CLARIFICATION_TEXTS, ENTRY_TRANSCRIPTS, FIXTURE_RECORDS,
     TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary,
 )
-from habit_fixture import habit_relay
+from habit_create_fixture import HabitCreationRelay
+from habit_fixture import habit_relay, serve_habit_relay
 
 
 RUNNER = "personal.lately.android.demo.test/androidx.test.runner.AndroidJUnitRunner"
@@ -209,7 +211,28 @@ def run_diary_test(serial, relay_port, relay, credential, test_class, argument_p
         raise RuntimeError("Тест не отпустил задержанный ответ после выхода.")
 
 
+def smoke_habit_creation(serial):
+    demo = Demo(SimpleNamespace(requested=False))
+    try:
+        port, _, credential, _ = demo.start_backend(wal_segment_size_mb=1)
+        relay = HabitCreationRelay(port, demo.request_for(port), credential)
+        with serve_habit_relay(relay) as relay_port:
+            try:
+                run_habit_test(serial, relay_port, credential, "createsSimpleHabitAndKeepsTheSameRequest")
+                relay.verify()
+            finally:
+                print("Habit create relay: PUT statuses", [status for _, _, status in relay.creates],
+                      "dropped replies", relay.drop_count, "week reads", len(relay.reads) - 1,
+                      "sign-out statuses", relay.sign_outs)
+    finally:
+        if not demo.close():
+            raise RuntimeError("Не удалось остановить стенд создания привычки.")
+    print("Android habit creation verified: exact replay, one saved habit, first mark and delayed reply after sign-out.")
+
+
 def smoke_habits(serial, port, credential):
+    # Creation leaves a signed-out app and runs against its own empty database.
+    smoke_habit_creation(serial)
     def request(method, path, status, payload=None, token=None):
         return demo_request(port, method, path, status, payload, token, None)
 

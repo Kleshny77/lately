@@ -32,7 +32,7 @@ EXPECTED = {
 
 
 @dataclass
-class HeldHistory:
+class HeldHabitReply:
     habit: str
     waiting: Event = field(default_factory=Event)
     released: Event = field(default_factory=Event)
@@ -90,13 +90,7 @@ class HabitRelay:
         if url.path.startswith(HABITS) and method != "GET" and not (completion_put or part_put):
             handler.respond(405)
             return
-        size = int(handler.headers.get("Content-Length", "0"))
-        payload = handler.rfile.read(size) if size else None
-        headers = {name: handler.headers[name] for name in ("Authorization", "Content-Type") if name in handler.headers}
-        with closing(HTTPConnection("127.0.0.1", self.backend_port, timeout=8)) as backend:
-            backend.request(method, handler.path, payload, headers)
-            with backend.getresponse() as response:
-                status, body, mime = response.status, response.read(), response.getheader("Content-Type")
+        payload, status, body, mime = forward_habit_request(self.backend_port, handler)
 
         hold = None
         drop = False
@@ -109,7 +103,7 @@ class HabitRelay:
                         if len(self.mark_paths) == 1:
                             self.mark_read_fails = True
                         if len(self.mark_paths) == 3:
-                            self.hold = HeldHistory(SIMPLE)
+                            self.hold = HeldHabitReply(SIMPLE)
                     if len(self.mark_paths) >= 2 and url.path == self.mark_paths[1] and not self.mark_retry_allowed:
                         drop = True
                         self.mark_replies_dropped += 1
@@ -156,7 +150,7 @@ class HabitRelay:
             return False
         morning, evening = self.part_paths
         if path == evening:
-            self.hold = HeldHistory(COMPOUND)
+            self.hold = HeldHabitReply(COMPOUND)
         elif path == morning and not self.mark_retry_allowed:
             self.mark_replies_dropped += 1
             return True
@@ -188,7 +182,7 @@ class HabitRelay:
             if handler.command == "POST" and action.startswith("hold/"):
                 habit = action.removeprefix("hold/")
                 if habit in EXPECTED and (hold is None or hold.completed.is_set()):
-                    self.hold = HeldHistory(habit)
+                    self.hold = HeldHabitReply(habit)
                     handler.respond(204)
                     return
             if (handler.command == "POST" and action == "release" and hold and hold.waiting.is_set()
@@ -286,10 +280,25 @@ class HabitRelay:
             verify_session_revoked(self.request, token)
 
 
+def forward_habit_request(backend_port, handler):
+    size = int(handler.headers.get("Content-Length", "0"))
+    payload = handler.rfile.read(size) if size else None
+    headers = {name: handler.headers[name] for name in ("Authorization", "Content-Type") if name in handler.headers}
+    with closing(HTTPConnection("127.0.0.1", backend_port, timeout=8)) as backend:
+        backend.request(handler.command, handler.path, payload, headers)
+        with backend.getresponse() as response:
+            return payload, response.status, response.read(), response.getheader("Content-Type")
+
+
 @contextmanager
 def habit_relay(backend_port, request, credential, *, mark=False, part_ids=None):
     relay = HabitRelay(backend_port, request, credential, mark=mark, part_ids=part_ids)
+    with serve_habit_relay(relay) as relay_port:
+        yield relay_port, relay
 
+
+@contextmanager
+def serve_habit_relay(relay):
     class Handler(BaseHTTPRequestHandler):
         def respond(self, status, body=b"", mime=None):
             self.send_response(status)
@@ -312,7 +321,7 @@ def habit_relay(backend_port, request, credential, *, mark=False, part_ids=None)
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            yield server.server_port, relay
+            yield server.server_port
         finally:
             if relay.hold:
                 relay.hold.released.set()
