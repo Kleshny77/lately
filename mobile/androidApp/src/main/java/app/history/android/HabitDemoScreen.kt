@@ -3,17 +3,22 @@ package app.history.android
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -21,18 +26,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import app.history.core.HabitCalendarScale
 import app.history.core.HabitKind
 
 @Composable
 internal fun HabitDemoScreen(modifier: Modifier, habits: HabitDemoState, presenter: HistoryViewModel) {
     val week = habits.week
-    val month = habits.month
+    val summary = habits.summary
     when {
         week != null -> HabitWeek(modifier, week, presenter)
-        month != null -> HabitMonth(modifier, month, presenter)
+        summary?.window?.scale == HabitCalendarScale.MONTH ->
+            HabitMonth(modifier, summary, showYearButton = habits.summaries.size == 1, presenter)
+        summary?.window?.scale == HabitCalendarScale.YEAR -> HabitYear(modifier, summary, presenter)
         else -> HabitList(modifier, habits, presenter)
     }
 }
@@ -257,9 +268,25 @@ private fun HabitWeekDays(modifier: Modifier, week: HabitWeekState, presenter: H
 }
 
 @Composable
-private fun HabitMonth(modifier: Modifier, month: HabitMonthState, presenter: HistoryViewModel) {
+private fun HabitMonth(
+    modifier: Modifier,
+    month: HabitSummaryState,
+    showYearButton: Boolean,
+    presenter: HistoryViewModel,
+) {
     Column(modifier) {
-        CurrentHabitWeekButton("habit_month_current", presenter::returnToCurrentHabitWeek)
+        Row {
+            CurrentHabitWeekButton("habit_month_current", presenter::returnToCurrentHabitWeek)
+            if (showYearButton) {
+                TextButton(
+                    onClick = presenter::openHabitYear,
+                    enabled = !month.loading,
+                    modifier = Modifier.testTag("habit_year_open"),
+                ) {
+                    Text(stringResource(R.string.habit_year_open))
+                }
+            }
+        }
         HabitRange(
             month.window.from, month.window.to,
             Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("habit_month_range"),
@@ -277,9 +304,9 @@ private fun HabitMonth(modifier: Modifier, month: HabitMonthState, presenter: Hi
                     )
                 }
                 error != null -> item {
-                    HabitReadError(error, "habit_month_error", "habit_month_retry", presenter::loadHabitMonth)
+                    HabitReadError(error, "habit_month_error", "habit_month_retry", presenter::loadHabitSummary)
                 }
-                else -> items(month.weeks, key = { it.firstDay }) { week ->
+                else -> items(month.periods, key = { it.firstDay }) { week ->
                     val firstDay = week.firstDay
                     Column(
                         Modifier.fillMaxWidth().testTag("habit_month_week_$firstDay")
@@ -293,6 +320,56 @@ private fun HabitMonth(modifier: Modifier, month: HabitMonthState, presenter: Hi
                         }
                     }
                     HorizontalDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitYear(modifier: Modifier, year: HabitSummaryState, presenter: HistoryViewModel) {
+    val monthNames = stringArrayResource(R.array.habit_month_names)
+    Column(modifier) {
+        CurrentHabitWeekButton("habit_year_current", presenter::returnToCurrentHabitWeek)
+        HabitRange(
+            year.window.from, year.window.to,
+            Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("habit_year_range"),
+        )
+        val error = year.error
+        when {
+            year.loading -> LinearProgressIndicator(Modifier.fillMaxWidth().testTag("habit_year_loading"))
+            error == R.string.habit_week_unavailable -> Text(
+                stringResource(R.string.habit_week_unavailable),
+                Modifier.padding(16.dp).testTag("habit_year_unavailable"),
+            )
+            error != null -> HabitReadError(error, "habit_year_error", "habit_year_retry", presenter::loadHabitSummary)
+            else -> LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                modifier = Modifier.weight(1f).fillMaxWidth().testTag("habit_year_grid"),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(year.periods.size, key = { year.periods[it].firstDay }) { index ->
+                    val month = year.periods[index]
+                    val firstDay = month.firstDay
+                    OutlinedCard(
+                        onClick = { presenter.openHabitYearMonth(firstDay) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp)
+                            .testTag("habit_year_month_$firstDay").semantics { role = Role.Button },
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(
+                                monthNames[index],
+                                Modifier.testTag("habit_year_month_name_$firstDay"),
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            HabitDayValue(R.string.habit_count, month.completedCount.toString(), "habit_year_month_count_$firstDay")
+                            month.goalTotal?.let { goal ->
+                                HabitDayValue(R.string.habit_goal, goal, "habit_year_month_goal_$firstDay")
+                            }
+                        }
+                    }
                 }
             }
         }

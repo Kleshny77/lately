@@ -57,10 +57,11 @@ internal data class HabitDemoState(
     val loaded: Boolean = false,
     val error: Int? = null,
     val week: HabitWeekState? = null,
-    val month: HabitMonthState? = null,
+    val summaries: List<HabitSummaryState> = emptyList(),
     val creation: HabitCreationDraft? = null,
 ) {
-    val detailHabit: HabitListEntry? get() = week?.habit ?: month?.habit
+    val summary: HabitSummaryState? get() = summaries.lastOrNull()
+    val detailHabit: HabitListEntry? get() = week?.habit ?: summary?.habit
     val canLoad: Boolean get() = detailHabit == null && creation == null && !loading && (!loaded || nextAfter != null)
     val canStartCreation: Boolean get() = detailHabit == null && creation == null && loaded && !loading
 }
@@ -120,10 +121,10 @@ internal data class HabitWeekState(
         get() = isCurrent && mark?.isPending != true && parts?.mark?.pendingCommand == null
 }
 
-internal data class HabitMonthState(
+internal data class HabitSummaryState(
     val habit: HabitListEntry,
     val window: HabitCalendarWindow,
-    val weeks: List<HabitHistoryPeriod> = emptyList(),
+    val periods: List<HabitHistoryPeriod> = emptyList(),
     val loading: Boolean = false,
     val error: Int? = null,
 )
@@ -497,7 +498,7 @@ internal class HistoryViewModel(
     private fun showCurrentHabitWeek(habits: HabitDemoState, habit: HabitListEntry) {
         val window = HabitCalendar.currentWeek(habitToday().toString())
         val week = HabitWeekState(habit, window, error = if (window == null) R.string.habit_week_error else null)
-        setHabits(habits.copy(week = week, month = null))
+        setHabits(habits.copy(week = week, summaries = emptyList()))
         loadHabitWeek()
     }
 
@@ -517,19 +518,44 @@ internal class HistoryViewModel(
         val week = habits.week ?: return
         if (!week.canOpenMonth) return
         val window = HabitCalendar.window(HabitCalendarScale.MONTH, habitToday().toString()) ?: return
-        invalidateHabitDetail()
-        setHabits(habits.copy(week = null, month = HabitMonthState(week.habit, window)))
-        loadHabitMonth()
+        openHabitSummary(habits, week.habit, window)
     }
 
-    fun loadHabitMonth() {
+    fun openHabitYear() {
         val habits = mutableState.value.habits ?: return
-        val month = habits.month ?: return
-        if (habits.week != null || month.loading) return
-        val habitId = month.habit.id
-        val window = month.window
+        val month = habits.summary ?: return
+        if (habits.week != null || habits.summaries.size != 1 ||
+            month.window.scale != HabitCalendarScale.MONTH || month.loading
+        ) return
+        val window = HabitCalendar.window(HabitCalendarScale.YEAR, month.window.from) ?: return
+        openHabitSummary(habits, month.habit, window)
+    }
+
+    fun openHabitYearMonth(firstDay: String) {
+        val habits = mutableState.value.habits ?: return
+        val year = habits.summary ?: return
+        if (habits.week != null || year.window.scale != HabitCalendarScale.YEAR ||
+            year.loading || year.error != null || year.periods.none { it.firstDay == firstDay }
+        ) return
+        val window = HabitCalendar.window(HabitCalendarScale.MONTH, firstDay) ?: return
+        openHabitSummary(habits, year.habit, window)
+    }
+
+    private fun openHabitSummary(habits: HabitDemoState, habit: HabitListEntry, window: HabitCalendarWindow) {
+        invalidateHabitDetail()
+        setHabits(habits.copy(week = null, summaries = habits.summaries + HabitSummaryState(habit, window)))
+        loadHabitSummary()
+    }
+
+    fun loadHabitSummary() {
+        val habits = mutableState.value.habits ?: return
+        val summary = habits.summary ?: return
+        if (habits.week != null || summary.loading) return
+        val habitId = summary.habit.id
+        val window = summary.window
         val generation = ++demoGeneration
-        setHabits(habits.copy(month = month.copy(loading = true, error = null)))
+        val ancestors = habits.summaries.dropLast(1)
+        setHabits(habits.copy(summaries = ancestors + summary.copy(loading = true, error = null)))
         habitDetailJob = viewModelScope.launch {
             if (currentHabits(generation, habitId) == null) return@launch
             val result = client.habitHistory(habitId, window.from, window.to, window.grouping)
@@ -538,26 +564,29 @@ internal class HistoryViewModel(
                 demoAuthRequired()
                 return@launch
             }
-            val weeks = (result as? HabitHistoryResult.Loaded)?.history?.periods
-                ?.takeIf { matchesHabitMonth(it, window) }
-            val updated = if (weeks != null) {
-                month.copy(weeks = weeks, loading = false, error = null)
+            val periods = (result as? HabitHistoryResult.Loaded)?.history?.periods
+                ?.takeIf { matchesHabitSummary(it, window) }
+            val updated = if (periods != null) {
+                summary.copy(periods = periods, loading = false, error = null)
             } else {
+                val year = window.scale == HabitCalendarScale.YEAR
                 val error = when (result) {
                     HabitHistoryResult.Unavailable -> R.string.habit_week_unavailable
-                    HabitHistoryResult.Offline -> R.string.habit_month_offline
-                    else -> R.string.habit_month_error
+                    HabitHistoryResult.Offline -> if (year) R.string.habit_year_offline else R.string.habit_month_offline
+                    else -> if (year) R.string.habit_year_error else R.string.habit_month_error
                 }
-                month.copy(loading = false, error = error)
+                summary.copy(loading = false, error = error)
             }
-            setHabits(current.copy(month = updated))
+            setHabits(current.copy(summaries = ancestors + updated))
         }
     }
 
     fun openHabitMonthWeek(firstDay: String) {
         val habits = mutableState.value.habits ?: return
-        val month = habits.month ?: return
-        if (habits.week != null || month.loading || month.error != null || month.weeks.none { it.firstDay == firstDay }) return
+        val month = habits.summary ?: return
+        if (habits.week != null || month.window.scale != HabitCalendarScale.MONTH ||
+            month.loading || month.error != null || month.periods.none { it.firstDay == firstDay }
+        ) return
         val window = HabitCalendar.window(HabitCalendarScale.WEEK, firstDay) ?: return
         invalidateHabitDetail()
         setHabits(habits.copy(week = HabitWeekState(month.habit, window, isCurrent = false)))
@@ -566,9 +595,9 @@ internal class HistoryViewModel(
 
     fun returnToCurrentHabitWeek() {
         val habits = mutableState.value.habits ?: return
-        val month = habits.month ?: return
+        val summary = habits.summary ?: return
         invalidateHabitDetail()
-        showCurrentHabitWeek(habits, month.habit)
+        showCurrentHabitWeek(habits, summary.habit)
     }
 
     fun markHabitToday(habitId: String) {
@@ -850,10 +879,12 @@ internal class HistoryViewModel(
 
     fun backFromHabits() {
         val habits = mutableState.value.habits ?: return
+        val summary = habits.summary
         invalidateHabitDetail()
         when {
             habits.week != null -> setHabits(habits.copy(week = null))
-            habits.month != null -> showCurrentHabitWeek(habits, habits.month.habit)
+            habits.summaries.size > 1 -> setHabits(habits.copy(summaries = habits.summaries.dropLast(1)))
+            summary != null -> showCurrentHabitWeek(habits, summary.habit)
             else -> setHabits(null)
         }
     }
@@ -890,15 +921,20 @@ internal class HistoryViewModel(
         return expected == last.plusDays(1)
     }
 
-    private fun matchesHabitMonth(periods: List<HabitHistoryPeriod>, window: HabitCalendarWindow): Boolean {
+    private fun matchesHabitSummary(periods: List<HabitHistoryPeriod>, window: HabitCalendarWindow): Boolean {
+        val periodScale = when (window.scale) {
+            HabitCalendarScale.YEAR -> HabitCalendarScale.MONTH
+            HabitCalendarScale.MONTH -> HabitCalendarScale.WEEK
+            HabitCalendarScale.WEEK -> return false
+        }
         var first = LocalDate.parse(window.from)
         val last = LocalDate.parse(window.to)
         for (period in periods) {
             if (first > last) return false
-            val fullWeek = HabitCalendar.window(HabitCalendarScale.WEEK, first.toString()) ?: return false
-            val clippedLast = minOf(last, LocalDate.parse(fullWeek.to))
+            val fullPeriod = HabitCalendar.window(periodScale, first.toString()) ?: return false
+            val clippedLast = minOf(last, LocalDate.parse(fullPeriod.to))
             val days = clippedLast.dayOfMonth - first.dayOfMonth + 1
-            if (period.periodStart != fullWeek.from || period.firstDay != first.toString() ||
+            if (period.periodStart != fullPeriod.from || period.firstDay != first.toString() ||
                 period.lastDay != clippedLast.toString() || period.completedCount < 0 ||
                 period.daysWithGoal !in 0..days || period.daysMeetingGoal !in 0..period.daysWithGoal ||
                 (period.goalTotal == null) != (period.daysWithGoal == 0)
