@@ -37,8 +37,12 @@ def build_fixture(directory):
         apk.write(directory / "classes.dex", "classes.dex")
     aligned = directory / "fixture-aligned.apk"
     subprocess.run([tools / "zipalign", "4", unsigned, aligned], check=True)
+    key = directory / "fixture.p12"
+    subprocess.run(["keytool", "-genkeypair", "-noprompt", "-keystore", key, "-storepass", "android",
+                    "-alias", "weight-fixture", "-keyalg", "RSA", "-keysize", "2048",
+                    "-dname", "CN=Weight Fixture", "-validity", "1"], check=True)
     signed = directory / "fixture.apk"
-    subprocess.run([tools / "apksigner", "sign", "--ks", Path.home() / ".android/debug.keystore",
+    subprocess.run([tools / "apksigner", "sign", "--ks", key,
                     "--ks-pass", "pass:android", "--out", signed, aligned], check=True)
     return signed
 
