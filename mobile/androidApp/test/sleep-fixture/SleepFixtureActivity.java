@@ -16,9 +16,10 @@ import android.util.Log;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.stream.Collectors;
+
 
 public final class SleepFixtureActivity extends Activity {
     private static final String LOG = "LatelySleepFixture";
@@ -33,6 +34,7 @@ public final class SleepFixtureActivity extends Activity {
             finish();
             return;
         }
+        Log.i(LOG, run + " START " + phase);
         try {
             LocalDate date = LocalDate.parse(getIntent().getStringExtra("date"));
             LocalDate today = LocalDate.now(ACCOUNT_ZONE);
@@ -74,8 +76,8 @@ public final class SleepFixtureActivity extends Activity {
             Instant end = date.atTime(8, 0).atZone(ACCOUNT_ZONE).toInstant();
             insert(health, run, List.of(sleep("synthetic-main-night-" + date, start, end, first ? 1 : 2)),
                     false, null, null);
-        } catch (RuntimeException error) {
-            report(run, error.toString());
+        } catch (RuntimeException | LinkageError error) {
+            reportError(run, error);
         }
     }
 
@@ -93,21 +95,27 @@ public final class SleepFixtureActivity extends Activity {
 
     private void insert(HealthConnectManager health, String run, List<SleepSessionRecord> records,
                         boolean verifyOwnRecords, Instant windowStart, Instant windowEnd) {
-        health.insertRecords(List.copyOf(records), getMainExecutor(), new OutcomeReceiver<>() {
+        Log.i(LOG, run + " INSERT " + records.size());
+        health.insertRecords(new ArrayList<>(records), getMainExecutor(),
+                new OutcomeReceiver<InsertRecordsResponse, HealthConnectException>() {
             @Override
             public void onResult(InsertRecordsResponse response) {
-                if (response.getRecords().size() != records.size()) {
-                    report(run, "Unexpected insert count");
-                } else if (verifyOwnRecords) {
-                    verifyPair(health, run, records, windowStart, windowEnd);
-                } else {
-                    report(run, "OK");
+                try {
+                    if (response.getRecords().size() != records.size()) {
+                        report(run, "Unexpected insert count");
+                    } else if (verifyOwnRecords) {
+                        verifyPair(health, run, records, windowStart, windowEnd);
+                    } else {
+                        report(run, "OK");
+                    }
+                } catch (RuntimeException | LinkageError error) {
+                    reportError(run, error);
                 }
             }
 
             @Override
             public void onError(HealthConnectException error) {
-                report(run, error.toString());
+                reportError(run, error);
             }
         });
     }
@@ -119,24 +127,41 @@ public final class SleepFixtureActivity extends Activity {
                 .setTimeRangeFilter(new TimeInstantRangeFilter.Builder()
                         .setStartTime(windowStart).setEndTime(windowEnd).build())
                 .build();
-        health.readRecords(request, getMainExecutor(), new OutcomeReceiver<>() {
+        Log.i(LOG, run + " READ_OWN");
+        health.readRecords(request, getMainExecutor(),
+                new OutcomeReceiver<ReadRecordsResponse<SleepSessionRecord>, HealthConnectException>() {
             @Override
             public void onResult(ReadRecordsResponse<SleepSessionRecord> response) {
-                List<Instant> actual = response.getRecords().stream().map(SleepSessionRecord::getStartTime)
-                        .sorted().collect(Collectors.toList());
-                List<Instant> expected = records.stream().map(SleepSessionRecord::getStartTime).sorted().collect(Collectors.toList());
-                report(run, actual.equals(expected) ? "OK " + actual : "Unexpected own-record read " + actual);
+                try {
+                    List<Instant> actual = sortedStarts(response.getRecords());
+                    List<Instant> expected = sortedStarts(records);
+                    report(run, actual.equals(expected) ? "OK " + actual : "Unexpected own-record read " + actual);
+                } catch (RuntimeException | LinkageError error) {
+                    reportError(run, error);
+                }
             }
 
             @Override
             public void onError(HealthConnectException error) {
-                report(run, error.toString());
+                reportError(run, error);
             }
         });
     }
 
+    private static List<Instant> sortedStarts(List<SleepSessionRecord> records) {
+        List<Instant> starts = new ArrayList<>();
+        for (SleepSessionRecord record : records) starts.add(record.getStartTime());
+        starts.sort(Instant::compareTo);
+        return starts;
+    }
+
+    private void reportError(String run, Throwable error) {
+        Log.e(LOG, run + " ERROR", error);
+        report(run, error.toString());
+    }
+
     private void report(String run, String result) {
+        Log.i(LOG, run + " RESULT " + result);
         finish();
-        Log.i(LOG, run + " " + result);
     }
 }

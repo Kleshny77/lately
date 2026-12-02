@@ -63,6 +63,12 @@ class LiveDemoFoodDaySleepTest {
             click("food_day_open")
             val localToday = LocalDate.now()
             selectDate(localToday, date)
+            if (phase == "probe-warmup") {
+                waitFor("sleep read panel") { enabled("food_day_sleep_read") }
+                click("food_day_sleep_read")
+                assertText("food_day_sleep_status", string(R.string.food_day_sleep_access_needed))
+                return@use
+            }
             if (phase.startsWith("probe-")) {
                 probeRead(phase == "probe-press", checkNotNull(args.getString("sleep_probe_target")))
                 return@use

@@ -69,21 +69,60 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def fixture_logs(serial, launched_at, include_task_manager=False):
+    selectors = ["LatelySleepFixture:I", "AndroidRuntime:E"]
+    if include_task_manager:
+        selectors.append("ActivityTaskManager:I")
+    report = adb(serial, "logcat", "-d", "-v", "epoch", "-s", *selectors, timeout=8)
+    if report.returncode:
+        return []
+    lines = []
+    for line in report.stdout.splitlines():
+        stamp = re.match(r"^\s*(\d+(?:\.\d+)?)\s", line)
+        if stamp and float(stamp[1]) >= launched_at:
+            lines.append(line)
+    return lines
+
+
 def write_system_sleep(serial, date, phase, **times):
     run = secrets.token_hex(6)
+    launched_at = int(run_adb(serial, "shell", "date", "+%s"))
     extras = [component for key, value in times.items() for component in ("--es", key, utc(value))]
-    result = run_adb(serial, "shell", "am", "start", "-n", f"{FIXTURE_PACKAGE}/.SleepFixtureActivity",
-                     "--es", "date", str(date), "--es", "phase", phase, "--es", "run", run, *extras)
-    require("Error" not in result, "The synthetic Health Connect activity did not launch.")
-    deadline = monotonic() + 10
-    while monotonic() < deadline:
-        for line in run_adb(serial, "logcat", "-d", "-s", "LatelySleepFixture:I").splitlines():
-            if marker := line.partition(run + " ")[2]:
-                require(marker == "OK" or marker.startswith("OK ["),
-                        f"System Health Connect fixture {phase}: {marker}")
-                return marker
-        sleep(0.1)
-    raise RuntimeError(f"No response from the synthetic Health Connect fixture for {phase}.")
+    launch_output = ""
+    last_stage = "activity not observed"
+    try:
+        # Force-stop only this disposable writer to guarantee a fresh onCreate for each explicit phase.
+        launch = adb(serial, "shell", "am", "start", "-S", "-W", "-n", f"{FIXTURE_PACKAGE}/.SleepFixtureActivity",
+                     "--es", "date", str(date), "--es", "phase", phase, "--es", "run", run, *extras, timeout=35)
+        launch_output = (launch.stdout + launch.stderr).strip()
+        require(launch.returncode == 0 and "Error" not in launch_output and "Status: ok" in launch_output,
+                f"Activity launch failed for {phase}")
+        deadline = monotonic() + 35
+        while monotonic() < deadline:
+            lines = fixture_logs(serial, launched_at)
+            for line in lines:
+                if marker := line.partition(run + " ")[2]:
+                    if marker.startswith("RESULT "):
+                        result = marker.removeprefix("RESULT ")
+                        require(result == "OK" or result.startswith("OK ["),
+                                f"Health Connect fixture {phase}: {result}")
+                        return result
+                    last_stage = marker
+            require(not any(f"Process: {FIXTURE_PACKAGE}," in line for line in lines),
+                    f"Health Connect fixture process crashed during {phase}")
+            sleep(0.35)
+        raise RuntimeError(f"No response after {last_stage} for {phase}")
+    except RuntimeError as error:
+        print(f"Fixture {phase} launch: {launch_output or '(no activity response)'}", flush=True)
+        try:
+            records = fixture_logs(serial, launched_at, include_task_manager=True)
+            related = [line for line in records if "AndroidRuntime" in line or "LatelySleepFixture" in line
+                       or FIXTURE_PACKAGE in line]
+            for line in related[-60:]:
+                print(line, flush=True)
+        except RuntimeError as log_error:
+            print(f"Could not read fixture diagnostics: {log_error}", flush=True)
+        raise RuntimeError(f"{error} (last fixture stage: {last_stage})") from None
 
 
 def instrument(serial, port, credential, date, phase, target=None):
@@ -200,6 +239,14 @@ def check_negative_scenarios(serial, demo):
     token = sign_in(request, credential, expected_account="local-development")
     request("PUT", "/v1/nutrition/food-day-settings", 200,
             {"time_zone": ZONE.key, "bedtime": None}, token)
+    warmup_date = datetime.now(ZONE).date() - timedelta(days=1)
+    warmup_path = f"/v1/nutrition/food-day-boundaries/{warmup_date}"
+    before_warmup = request("GET", warmup_path, 200, token=token)
+    instrument(serial, port, credential, warmup_date, "probe-warmup")
+    require(request("GET", warmup_path, 200, token=token) == before_warmup,
+            "The no-access preflight changed the boundary.")
+    print("Health Connect no-access screen and unchanged boundary verified before the first app grant.",
+          flush=True)
     cutoff = grant_cutoff(serial)
     failures = []
     for case in ("nap", "partial-history"):
