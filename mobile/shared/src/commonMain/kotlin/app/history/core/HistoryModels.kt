@@ -2,7 +2,12 @@ package app.history.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
 
 interface SessionVault {
     fun read(): String?
@@ -136,6 +141,71 @@ sealed class DiaryClarificationResult {
     data object IdReused : DiaryClarificationResult()
     data object StaleCommand : DiaryClarificationResult()
     data object Unconfirmed : DiaryClarificationResult()
+}
+
+@Serializable
+data class WellbeingEntry(
+    val id: String,
+    @Serializable(with = WellbeingRatingSerializer::class) val mood: Int?,
+    @Serializable(with = WellbeingRatingSerializer::class) val energy: Int?,
+)
+
+@Serializable
+data class WellbeingDayPage(
+    val date: String,
+    val entries: List<WellbeingEntry>,
+    @SerialName("next_after") val nextAfter: String?,
+)
+
+sealed class WellbeingDayResult {
+    data class Loaded(val page: WellbeingDayPage) : WellbeingDayResult()
+    data object AuthRequired : WellbeingDayResult()
+    data object InvalidRequest : WellbeingDayResult()
+    data object Offline : WellbeingDayResult()
+    data object Error : WellbeingDayResult()
+}
+
+/** A prepared wellbeing entry retained by the caller for an explicit retry. */
+class WellbeingEntryCommand internal constructor(
+    internal val scope: CacheScope,
+    internal val path: String,
+    internal val body: String,
+    private val expectedEntry: WellbeingEntry,
+) {
+    internal fun matches(receipt: WellbeingEntry): Boolean = receipt == expectedEntry
+}
+
+sealed class WellbeingEntryPreparationResult {
+    data class Ready(val command: WellbeingEntryCommand) : WellbeingEntryPreparationResult()
+    data object AuthRequired : WellbeingEntryPreparationResult()
+    data object InvalidRequest : WellbeingEntryPreparationResult()
+    data object Error : WellbeingEntryPreparationResult()
+}
+
+sealed class WellbeingEntryWriteResult {
+    data class Accepted(val entry: WellbeingEntry) : WellbeingEntryWriteResult()
+    data object AuthRequired : WellbeingEntryWriteResult()
+    data object InvalidRequest : WellbeingEntryWriteResult()
+    data object IdReused : WellbeingEntryWriteResult()
+    data object StaleCommand : WellbeingEntryWriteResult()
+    data object Unconfirmed : WellbeingEntryWriteResult()
+}
+
+internal fun validWellbeingRatings(mood: Int?, energy: Int?): Boolean =
+    (mood != null || energy != null) &&
+        (mood == null || mood in wellbeingRatingRange) &&
+        (energy == null || energy in wellbeingRatingRange)
+
+private val wellbeingRatingRange = 1..10
+
+private object WellbeingRatingSerializer : JsonTransformingSerializer<Int>(Int.serializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        // The default Int decoder also accepts quoted numbers.
+        if (element is JsonPrimitive && element.isString) {
+            throw SerializationException("Wellbeing rating must be a JSON number")
+        }
+        return element
+    }
 }
 
 @Serializable
