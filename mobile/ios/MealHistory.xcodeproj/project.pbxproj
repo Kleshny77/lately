@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		B1A5C8110A084F18806AAEE2 /* WeightDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */; };
 		CD2786F314EA4F26AE0FA397 /* WellbeingDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */; };
 		0D6D95C006BCCA3676DB42B6 /* DemoHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07996729293CCBE514BFF5B /* DemoHistoryTests.swift */; };
 		FE0A6E98476641C1A755C092 /* DiaryDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96FECF90C21C4A8B9479CF98 /* DiaryDemoScreen.swift */; };
@@ -28,6 +29,8 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WeightDemoScreen.swift; sourceTree = "<group>"; };
+		3FD6E1A5790544D9A9992273 /* Development.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = Development.entitlements; sourceTree = "<group>"; };
 		F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WellbeingDemoScreen.swift; sourceTree = "<group>"; };
 		0FF13192D1FEFBD2C8353757 /* DevelopmentInfo.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = DevelopmentInfo.plist; sourceTree = "<group>"; };
 		2039A9BF3460D25394F1F0AC /* PlatformStorage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PlatformStorage.swift; sourceTree = "<group>"; };
@@ -69,6 +72,8 @@
 				96FECF90C21C4A8B9479CF98 /* DiaryDemoScreen.swift */,
 				0E481AB714EB44B8AFE5A99A /* HabitWeekDemoScreen.swift */,
 				F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */,
+				67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */,
+				3FD6E1A5790544D9A9992273 /* Development.entitlements */,
 				0FF13192D1FEFBD2C8353757 /* DevelopmentInfo.plist */,
 			);
 			name = MealHistory;
@@ -230,6 +235,7 @@
 				FE0A6E98476641C1A755C092 /* DiaryDemoScreen.swift in Sources */,
 				75BB40EAFD9F4BB198F3D877 /* HabitWeekDemoScreen.swift in Sources */,
 				CD2786F314EA4F26AE0FA397 /* WellbeingDemoScreen.swift in Sources */,
+				B1A5C8110A084F18806AAEE2 /* WeightDemoScreen.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -341,6 +347,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = MealHistory/Development.entitlements;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -350,6 +357,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = MealHistory/DevelopmentInfo.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Lately;
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Lately читает замеры веса из приложения «Здоровье», чтобы показать последнее значение и историю.";
 				"INFOPLIST_KEY_NSLocalNetworkUsageDescription[sdk=iphoneos*]" = "Lately подключается к демонстрационному серверу на Mac, чтобы показать тестовую историю питания.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;

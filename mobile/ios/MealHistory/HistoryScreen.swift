@@ -26,6 +26,12 @@ struct HistoryScreen: View {
             )) {
                 WellbeingDemoScreen(presenter: presenter)
             }
+            .fullScreenCover(isPresented: Binding(
+                get: { presenter.weight.isPresented },
+                set: { if !$0 { presenter.weight.close() } }
+            )) {
+                WeightDemoScreen(presenter: presenter)
+            }
         #endif
     }
 
@@ -79,6 +85,8 @@ struct HistoryScreen: View {
                                     .accessibilityIdentifier("habit.open")
                                 Button("Самочувствие", systemImage: "heart") { presenter.wellbeing.open() }
                                     .accessibilityIdentifier("wellbeing.open")
+                                Button("Вес", systemImage: "scalemass") { presenter.weight.open() }
+                                    .accessibilityIdentifier("weight.open")
                             }
                             #endif
                             Button("Обновить", systemImage: "arrow.clockwise") {
