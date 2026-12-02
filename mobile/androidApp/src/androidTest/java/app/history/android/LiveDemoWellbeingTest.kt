@@ -92,6 +92,9 @@ class LiveDemoWellbeingTest {
 
         node("wellbeing_back").performClick()
         openDay()
+        await("The reopened day did not load both saved marks") {
+            hasTag("wellbeing_entry_$first") && hasTag("wellbeing_entry_$second")
+        }
         val morning = inDay("wellbeing_entry_$first")
         val evening = inDay("wellbeing_entry_$second")
         assertTrue(morning.fetchSemanticsNode().boundsInRoot.top < evening.fetchSemanticsNode().boundsInRoot.top)
