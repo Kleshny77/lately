@@ -26,6 +26,7 @@ on:
           - weight
           - sleep
           - sleep-negative
+          - sleep-nap
 
 permissions:
   contents: read
@@ -177,6 +178,10 @@ jobs:
           fi
           if [[ "$DEMO_SCOPE" == sleep-negative ]]; then
             python3 -u -B mobile/androidApp/test/smoke_food_day_sleep.py --negative
+            exit
+          fi
+          if [[ "$DEMO_SCOPE" == sleep-nap ]]; then
+            python3 -u -B mobile/androidApp/test/smoke_food_day_sleep.py --negative --negative-case nap
             exit
           fi
           for attempt in {1..60}; do

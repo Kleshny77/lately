@@ -125,12 +125,54 @@ def write_system_sleep(serial, date, phase, **times):
         raise RuntimeError(f"{error} (last fixture stage: {last_stage})") from None
 
 
-def instrument(serial, port, credential, date, phase, target=None):
+def process_crashed_before_test(result):
+    output = result.stdout + "\n" + result.stderr
+    return ("INSTRUMENTATION_RESULT: shortMsg=Process crashed." in output and
+            not re.search(r"^(?:INSTRUMENTATION_STATUS: (?:class|test|current|sleep_probe_[a-z_]+)=|"
+                          r"INSTRUMENTATION_STATUS_CODE: 1\s*$)", output, re.M))
+
+
+def log_instrument_startup_failure(serial, launched_at, credential):
+    log_queries = (
+        ("logcat", "-d", "-b", "events", "-v", "epoch", "-s",
+         "am_proc_start:I", "am_proc_died:I", "am_kill:I", "am_crash:I", "am_anr:I"),
+        ("logcat", "-d", "-v", "epoch", "-s", "ActivityManager:I", "AndroidRuntime:E"),
+    )
+    for arguments in log_queries:
+        try:
+            result = adb(serial, *arguments, timeout=8)
+        except RuntimeError as error:
+            print(f"Could not read Android process diagnostics: {error}", flush=True)
+            continue
+        related = []
+        for line in result.stdout.splitlines():
+            stamp = re.match(r"^\s*(\d+(?:\.\d+)?)\s", line)
+            if stamp and float(stamp[1]) >= launched_at and DEMO_PACKAGE in line:
+                related.append(line.replace(credential, "[temporary demo key]"))
+        for line in related[-24:]:
+            print(line, flush=True)
+
+
+def instrument(serial, port, credential, date, phase, target=None, *, retry_read_startup=None):
     print(f"Android UI phase: {phase}", flush=True)
-    result = adb(serial, "shell", "am", "instrument", "-w", "-r", "-e", "class", TEST_CLASS,
-                 "-e", "sleep_origin", f"http://10.0.2.2:{port}", "-e", "sleep_credential", credential,
-                 "-e", "sleep_date", str(date), "-e", "sleep_phase", phase,
-                 "-e", "sleep_probe_target", target or "unused", RUNNER, timeout=160)
+    command = ("shell", "am", "instrument", "-w", "-r", "-e", "class", TEST_CLASS,
+               "-e", "sleep_origin", f"http://10.0.2.2:{port}", "-e", "sleep_credential", credential,
+               "-e", "sleep_date", str(date), "-e", "sleep_phase", phase,
+               "-e", "sleep_probe_target", target or "unused", RUNNER)
+    launched_at = int(run_adb(serial, "shell", "date", "+%s"))
+    result = adb(serial, *command, timeout=160)
+    if process_crashed_before_test(result):
+        print(f"Instrumentation process crashed before a test started ({phase}).", flush=True)
+        log_instrument_startup_failure(serial, launched_at, credential)
+        if retry_read_startup is not None:
+            require(phase == "probe-read", "Startup retry is restricted to the passive read.")
+            retry_read_startup()
+            run_adb(serial, "shell", "am", "force-stop", DEMO_PACKAGE)
+            print("Boundary unchanged. Retry only the passive screen read after the startup crash.", flush=True)
+            launched_at = int(run_adb(serial, "shell", "date", "+%s"))
+            result = adb(serial, *command, timeout=160)
+            if process_crashed_before_test(result):
+                log_instrument_startup_failure(serial, launched_at, credential)
     verify_instrumentation(serial, result, credential, {TEST_CLASS}, f"Android food-day UI failed: {phase}")
     return dict(re.findall(r"^INSTRUMENTATION_STATUS: sleep_probe_(\w+)=(.*)$", result.stdout, re.M))
 
@@ -212,10 +254,17 @@ def historical_pair(cutoff):
     return date, earlier, earlier_end, later, later_end
 
 
-def report_probe(serial, port, credential, request, token, date, target, label, failures):
+def report_probe(serial, port, credential, request, token, date, target, label, failures,
+                 *, retry_read_startup=False):
     route = f"/v1/nutrition/food-day-boundaries/{date}"
     before = request("GET", route, 200, token=token)
-    passive = instrument(serial, port, credential, date, "probe-read", target)
+
+    def verify_safe_to_retry():
+        require(request("GET", route, 200, token=token) == before,
+                "Passive read startup failed and the boundary changed; no retry.")
+
+    passive = instrument(serial, port, credential, date, "probe-read", target,
+                         retry_read_startup=verify_safe_to_retry if retry_read_startup else None)
     after_read = request("GET", route, 200, token=token)
     require(passive.get("action") == "not_requested", "No result was emitted for the passive screen read.")
     print(f"{label} passive: candidates={passive.get('candidates')!r}, status={passive.get('read_status')!r}, "
@@ -233,7 +282,7 @@ def report_probe(serial, port, credential, request, token, date, target, label, 
     return passive, after_press
 
 
-def check_negative_scenarios(serial, demo):
+def check_negative_scenarios(serial, demo, cases):
     port, _, credential, _ = demo.start_backend(wal_segment_size_mb=1)
     request = demo.request_for(port)
     token = sign_in(request, credential, expected_account="local-development")
@@ -249,7 +298,7 @@ def check_negative_scenarios(serial, demo):
           flush=True)
     cutoff = grant_cutoff(serial)
     failures = []
-    for case in ("nap", "partial-history"):
+    for case in cases:
         try:
             if case == "nap":
                 date = cutoff[1].date() + timedelta(days=29)
@@ -268,8 +317,19 @@ def check_negative_scenarios(serial, demo):
                       f"old {earlier.strftime('%H:%M')}-{earlier_end.strftime('%H:%M')}, "
                       f"newer {target}-{later_end.strftime('%H:%M')} Moscow.", flush=True)
 
-            passive, stored = report_probe(serial, port, credential, request, token, date, target,
-                                           f"{case}/no-boundary", failures)
+            route = f"/v1/nutrition/food-day-boundaries/{date}"
+            empty = request("GET", route, 200, token=token)
+            require(empty["revision"] == 0 and empty["starts_at"] is None, "Expected a new boundary.")
+            try:
+                passive, stored = report_probe(serial, port, credential, request, token, date, target,
+                                               f"{case}/no-boundary", failures, retry_read_startup=case == "nap")
+            except RuntimeError as error:
+                if case != "nap":
+                    raise
+                message = f"nap/no-boundary: probe incomplete: {str(error).replace(credential, '[temporary demo key]')}"
+                failures.append(message)
+                print(message + "; continuing with the independent known-boundary case.", flush=True)
+                stored = request("GET", route, 200, token=token)
             if case == "partial-history" and earlier.strftime("%H:%M") in passive.get("candidates", ""):
                 failures.append("partial-history: screen exposed the older record, so historical clipping was not established")
             if case == "partial-history" and target not in passive.get("candidates", ""):
@@ -279,19 +339,20 @@ def check_negative_scenarios(serial, demo):
             proven_onset = datetime.combine(date, time(2, 19), ZONE)
             if proven_onset.strftime("%H:%M") == target:
                 proven_onset += timedelta(minutes=1)
-            request("PUT", f"/v1/nutrition/food-day-boundaries/{date}", 200, {
+            request("PUT", route, 200, {
                 "revision": stored["revision"], "starts_at": utc(proven_onset), "time_zone": ZONE.key,
             }, token)
-            report_probe(serial, port, credential, request, token, date, target, f"{case}/existing-boundary", failures)
+            report_probe(serial, port, credential, request, token, date, target,
+                         f"{case}/existing-boundary", failures, retry_read_startup=case == "nap")
         except Exception as error:
             report = str(error).replace(credential, "[temporary demo key]")
             failures.append(f"{case}: probe incomplete: {report}")
             print(f"{case}: probe incomplete: {report}", flush=True)
     if failures:
         raise RuntimeError("Android sleep acceptance: " + "; ".join(failures))
-    print("Both cases preserved exact boundaries after passive and attempted explicit saves.", flush=True)
+    print(f"{', '.join(cases)} preserved exact boundaries after passive and attempted explicit saves.", flush=True)
 
-def smoke(serial, negative=False):
+def smoke(serial, negative_cases=()):
     require_emulator(serial)
     require(int(run_adb(serial, "shell", "getprop", "ro.build.version.sdk")) >= 34,
             "An emulator with the system Health Connect provider is required.")
@@ -303,9 +364,10 @@ def smoke(serial, negative=False):
             run_adb(serial, "install", str(apk))
             installed = True
             run_adb(serial, "shell", "pm", "grant", FIXTURE_PACKAGE, WRITE_SLEEP)
-            if negative:
-                run_adb(serial, "shell", "pm", "grant", FIXTURE_PACKAGE, READ_SLEEP)
-                check_negative_scenarios(serial, demo)
+            if negative_cases:
+                if "partial-history" in negative_cases:
+                    run_adb(serial, "shell", "pm", "grant", FIXTURE_PACKAGE, READ_SLEEP)
+                check_negative_scenarios(serial, demo, negative_cases)
             else:
                 # This fresh emulator has no read grant during the first screen check.
                 check_scenarios(serial, demo, DEMO_PACKAGE)
@@ -322,5 +384,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", default="emulator-5554")
     parser.add_argument("--negative", action="store_true")
+    parser.add_argument("--negative-case", choices=("nap", "partial-history"))
     args = parser.parse_args()
-    smoke(args.serial, negative=args.negative)
+    if args.negative_case and not args.negative:
+        parser.error("--negative-case requires --negative")
+    cases = (args.negative_case,) if args.negative_case else ("nap", "partial-history")
+    smoke(args.serial, negative_cases=cases if args.negative else ())
