@@ -9,6 +9,7 @@ final class HistoryPresenter {
     #if DEBUG
     let diary: DiaryDemo
     let habitWeek: HabitWeekDemo
+    let wellbeing: WellbeingDemo
     #endif
     private var state: HistoryState?
     private var requestFailed = false
@@ -22,6 +23,7 @@ final class HistoryPresenter {
         #if DEBUG
         diary = DiaryDemo(client: client)
         habitWeek = HabitWeekDemo(client: client)
+        wellbeing = WellbeingDemo(client: client)
         #endif
     }
 
@@ -85,6 +87,7 @@ final class HistoryPresenter {
         #if DEBUG
         diary.close()
         habitWeek.close()
+        wellbeing.resetSession()
         #endif
         let result = await perform {
             try await client.signIn(baseUrl: endpoint, credential: credential)
@@ -94,6 +97,7 @@ final class HistoryPresenter {
         if result.status == .ready {
             diary.didSignIn()
             habitWeek.didSignIn()
+            wellbeing.didSignIn()
         }
         #endif
         if isRenewing {
@@ -107,6 +111,7 @@ final class HistoryPresenter {
         #if DEBUG
         diary.close()
         habitWeek.close()
+        wellbeing.resetSession()
         #endif
         await perform { try await client.signOut() }
     }
@@ -126,6 +131,7 @@ final class HistoryPresenter {
             if result.status == .authRequired {
                 diary.requireSignIn()
                 habitWeek.requireSignIn()
+                wellbeing.requireSignIn()
             }
             #endif
             return result

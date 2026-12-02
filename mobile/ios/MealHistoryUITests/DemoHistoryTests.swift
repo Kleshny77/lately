@@ -1324,6 +1324,136 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "Зубы")).count, 1)
     }
 
+    @MainActor
+    func testRecordsWellbeingAndReplaysAfterLostReply() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_WELLBEING_FIXTURE"] == "1" else {
+            throw XCTSkip("Нужен локальный стенд самочувствия")
+        }
+        continueAfterFailure = false
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_WELLBEING_URL", key: "LATELY_IOS_WELLBEING_KEY")
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": UUID().uuidString,
+            "LATELY_IOS_WELLBEING_DATE": "2024-02-29",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+
+        let actions = app.buttons["history.actions"]
+        let open = app.buttons["wellbeing.open"]
+        let close = app.buttons["wellbeing.close"]
+        let save = app.buttons["wellbeing.save"]
+        let elements = app.descendants(matching: .any)
+        let empty = elements["wellbeing.empty"].firstMatch
+        let energy = app.buttons["wellbeing.energy"]
+        let mood = app.buttons["wellbeing.mood"]
+
+        func showDay() throws {
+            guard actions.waitForExistence(timeout: 8) else { throw EntryRelayError("Меню истории не открылось") }
+            actions.tap()
+            if !open.waitForExistence(timeout: 3) {
+                dismissSavePasswordPrompt(in: app, installMonitor: false)
+                if !open.exists { actions.tap() }
+            }
+            guard open.waitForExistence(timeout: 5) else { throw EntryRelayError("Самочувствие не появилось в меню") }
+            open.tap()
+            if !close.waitForExistence(timeout: 3), open.exists {
+                tapDiaryElement(open, in: app)
+            }
+            guard close.waitForExistence(timeout: 10) else {
+                saveDiaryScreenshot(app, name: "WellbeingDidNotOpen")
+                throw EntryRelayError("Экран самочувствия не открылся")
+            }
+        }
+
+        func choose(_ picker: XCUIElement, _ item: String) {
+            XCTAssertTrue(picker.waitForExistence(timeout: 5))
+            picker.tap()
+            let value = app.buttons[item]
+            XCTAssertTrue(value.waitForExistence(timeout: 5))
+            value.tap()
+        }
+
+        func stand(_ action: String, method: String = "GET", status: Int) async throws -> Data {
+            try await fixtureRequest(endpoint, path: "/__wellbeing_smoke/\(action)", method: method, status: status)
+        }
+
+        func waitForSavedRequest() async throws {
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(8)
+            repeat {
+                let state = try await stand("status", status: 200)
+                if try JSONDecoder().decode(EntryRelayStatus.self, from: state).waiting { return }
+                try await Task.sleep(for: .milliseconds(100))
+            } while clock.now < deadline
+            throw EntryRelayError("Стенд не получил сохранённую отметку")
+        }
+
+        try showDay()
+        XCTAssertTrue(empty.waitForExistence(timeout: 8))
+        XCTAssertFalse(save.isEnabled)
+        choose(energy, "wellbeing.energy.4")
+        XCTAssertTrue(save.isEnabled)
+        save.tap()
+        XCTAssertTrue(elements["wellbeing.saving"].firstMatch.waitForExistence(timeout: 8))
+        try await waitForSavedRequest()
+        XCTAssertFalse(save.isEnabled)
+        _ = try await stand("release", method: "POST", status: 204)
+
+        XCTAssertTrue(elements["wellbeing.unconfirmed"].firstMatch.waitForExistence(timeout: 12))
+        let retry = app.buttons["wellbeing.retry"]
+        XCTAssertTrue(retry.isEnabled)
+        XCTAssertFalse(energy.isEnabled)
+        retry.tap()
+        let first = try await stand("marks/1", status: 200)
+        let morning = try XCTUnwrap(JSONDecoder().decode([WellbeingFixtureEntry].self, from: first).first)
+        let morningRow = elements["wellbeing.entry.\(morning.id)"].firstMatch
+        XCTAssertTrue(morningRow.waitForExistence(timeout: 8))
+        XCTAssertTrue(morningRow.label.contains("Энергия"))
+        XCTAssertTrue(morningRow.label.contains("4"))
+        XCTAssertFalse(morningRow.label.contains("Настроение"))
+
+        try scrollToDiaryRow(mood, in: app)
+        choose(mood, "wellbeing.mood.8")
+        choose(energy, "wellbeing.energy.7")
+        save.tap()
+        let both = try await stand("marks/2", status: 200)
+        let entries = try JSONDecoder().decode([WellbeingFixtureEntry].self, from: both)
+        XCTAssertEqual(entries.map(\.id).first, morning.id)
+        let evening = try XCTUnwrap(entries.last)
+        let eveningRow = elements["wellbeing.entry.\(evening.id)"].firstMatch
+        XCTAssertTrue(eveningRow.waitForExistence(timeout: 8))
+        XCTAssertTrue(eveningRow.label.contains("Настроение"))
+        XCTAssertTrue(eveningRow.label.contains("8"))
+        XCTAssertTrue(eveningRow.label.contains("Энергия"))
+        XCTAssertTrue(eveningRow.label.contains("7"))
+
+        close.tap()
+        try showDay()
+        XCTAssertTrue(morningRow.waitForExistence(timeout: 8))
+        XCTAssertTrue(eveningRow.waitForExistence(timeout: 8))
+        XCTAssertLessThan(morningRow.frame.minY, eveningRow.frame.minY)
+
+        let next = app.buttons["wellbeing.nextDay"]
+        try scrollToDiaryRow(next, in: app)
+        next.tap()
+        XCTAssertTrue(empty.waitForExistence(timeout: 8))
+        XCTAssertFalse(morningRow.exists)
+        XCTAssertFalse(eveningRow.exists)
+        close.tap()
+
+        XCTAssertTrue(actions.waitForExistence(timeout: 8))
+        actions.tap()
+        app.buttons["Выйти"].tap()
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 10))
+    }
+
+    private struct WellbeingFixtureEntry: Decodable {
+        let id: String
+    }
+
     private struct CompoundCreationFixtureReceipt: Decodable {
         let id: String
         let parts: [Part]
@@ -1462,7 +1592,13 @@ final class DemoHistoryTests: XCTestCase {
         }
         XCTAssertEqual(address.value as? String, endpoint.address)
         let credential = app.secureTextFields["login.credential"]
-        credential.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5)).tap()
+        credential.tap()
+        let focused = NSPredicate(format: "hasKeyboardFocus == YES")
+        if !focused.evaluate(with: credential) {
+            tapDiaryElement(credential, in: app, horizontalFraction: 0.12)
+        }
+        let focus = XCTNSPredicateExpectation(predicate: focused, object: credential)
+        XCTAssertEqual(XCTWaiter.wait(for: [focus], timeout: 5), .completed, "Поле ключа входа не получило фокус")
         credential.typeText(endpoint.credential)
         app.buttons["login.submit"].tap()
 

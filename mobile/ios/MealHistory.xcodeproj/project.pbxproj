@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		CD2786F314EA4F26AE0FA397 /* WellbeingDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */; };
 		0D6D95C006BCCA3676DB42B6 /* DemoHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07996729293CCBE514BFF5B /* DemoHistoryTests.swift */; };
 		FE0A6E98476641C1A755C092 /* DiaryDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96FECF90C21C4A8B9479CF98 /* DiaryDemoScreen.swift */; };
 		75BB40EAFD9F4BB198F3D877 /* HabitWeekDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E481AB714EB44B8AFE5A99A /* HabitWeekDemoScreen.swift */; };
@@ -27,6 +28,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WellbeingDemoScreen.swift; sourceTree = "<group>"; };
 		0FF13192D1FEFBD2C8353757 /* DevelopmentInfo.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = DevelopmentInfo.plist; sourceTree = "<group>"; };
 		2039A9BF3460D25394F1F0AC /* PlatformStorage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PlatformStorage.swift; sourceTree = "<group>"; };
 		39BB6FD86FA0D25A11857F39 /* MealHistory.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MealHistory.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -66,6 +68,7 @@
 				E55D27518DC04371ACAF4B7A /* HistoryScreen.swift */,
 				96FECF90C21C4A8B9479CF98 /* DiaryDemoScreen.swift */,
 				0E481AB714EB44B8AFE5A99A /* HabitWeekDemoScreen.swift */,
+				F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */,
 				0FF13192D1FEFBD2C8353757 /* DevelopmentInfo.plist */,
 			);
 			name = MealHistory;
@@ -226,6 +229,7 @@
 				D15947AADF5CBCABFF029655 /* HistoryScreen.swift in Sources */,
 				FE0A6E98476641C1A755C092 /* DiaryDemoScreen.swift in Sources */,
 				75BB40EAFD9F4BB198F3D877 /* HabitWeekDemoScreen.swift in Sources */,
+				CD2786F314EA4F26AE0FA397 /* WellbeingDemoScreen.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
