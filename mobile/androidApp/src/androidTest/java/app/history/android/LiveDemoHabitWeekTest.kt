@@ -151,6 +151,100 @@ class LiveDemoHabitWeekTest {
     }
 
     @Test
+    fun readsHabitYearAndDrillsDownToWeek() = withDemo { origin ->
+        fun verifyCurrentWeek() {
+            await("The current week did not load") { hasTag(TODAY_COUNT) && hasTag("habit_month_open") }
+            showInWeek(COMPOUND_ID, TODAY_COUNT).assertTextEquals("1")
+            showInWeek(COMPOUND_ID, "habit_parts_open").assertIsEnabled()
+        }
+
+        fun openYear() {
+            node("habit_year_open").assertIsEnabled().performClick()
+            await("The year did not open") { hasTag("habit_year_range") }
+            node("habit_year_range").assertTextEquals("2025-01-01 – 2025-12-31")
+        }
+
+        fun yearCell(firstDay: String) = node("habit_year_month_$firstDay").also {
+            node("habit_year_grid").performScrollToNode(hasTestTag("habit_year_month_$firstDay"))
+            it.performScrollTo()
+        }
+
+        fun yearValue(field: String, firstDay: String) =
+            compose.onNodeWithTag("habit_year_month_${field}_$firstDay", useUnmergedTree = true)
+
+        val firstOfFebruary = "2025-02-01"
+        val februaryEdge = "habit_month_week_2025-02-24"
+        val monthRange = "habit_month_range"
+        val februaryRange = "2025-02-01 – 2025-02-28"
+        val januaryRange = "2025-01-01 – 2025-01-31"
+        val months = listOf(
+            "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+            "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+        )
+        val counts = listOf("3", "5", "1", "0", "0", "0", "0", "0", "0", "0", "0", "2")
+        val goals = listOf("62", "56", "62", "60", "62", "60", "62", "62", "60", "62", "60", "62")
+
+        selectHabit(COMPOUND_ID)
+        verifyCurrentWeek()
+        node("habit_month_open").performClick()
+        await("January did not open") { hasTag("habit_month_week_2025-01-01") }
+        node(monthRange).assertTextEquals(januaryRange)
+        openYear()
+        await("The failed year read did not show an error") { hasTag("habit_year_error") }
+        node("habit_year_current").assertIsDisplayed()
+        node("habit_year_retry").performClick()
+        await("The year did not load on retry") { hasTag("habit_year_month_$firstOfFebruary") }
+
+        for (index in months.indices) {
+            val firstDay = "2025-${(index + 1).toString().padStart(2, '0')}-01"
+            yearCell(firstDay).assertIsDisplayed()
+            yearValue("name", firstDay).assertTextEquals(months[index])
+            yearValue("count", firstDay).assertTextEquals(counts[index])
+            yearValue("goal", firstDay).assertTextEquals(goals[index])
+        }
+
+        yearCell(firstOfFebruary).performClick()
+        await("The selected February did not open") { hasTag(februaryEdge) }
+        node(monthRange).assertTextEquals(februaryRange)
+        node("habit_year_open").assertDoesNotExist()
+        node(februaryEdge).performScrollTo().performClick()
+        await("The full edge week did not load") { hasTag("habit_day_2025-02-24") }
+        node("habit_selected_week_range").assertTextEquals("2025-02-24 – 2025-03-02")
+        showInWeek(COMPOUND_ID, "habit_count_2025-02-28").assertTextEquals("2")
+        showInWeek(COMPOUND_ID, "habit_count_2025-03-01").assertTextEquals("1")
+        node("habit_parts_open").assertDoesNotExist()
+        node("habit_mark").assertDoesNotExist()
+
+        node("habit_back").performClick()
+        await("Back did not restore February") { hasTag(februaryEdge) }
+        node(monthRange).assertTextEquals(februaryRange)
+        node("habit_back").performClick()
+        await("Back did not restore the year") { hasTag("habit_year_range") }
+        yearCell(firstOfFebruary).assertIsDisplayed()
+        node("habit_back").performClick()
+        await("Back did not restore January") { hasTag("habit_month_week_2025-01-01") }
+        node(monthRange).assertTextEquals(januaryRange)
+
+        post(origin, "hold/year")
+        openYear()
+        withHeldReply(origin) {
+            node("habit_year_loading").assertIsDisplayed()
+            node("habit_year_current").assertIsDisplayed().performClick()
+            await("Reading the current week waited for the year reply", timeout = 8_000) {
+                !hasTag("habit_year_range") && hasTag(TODAY_COUNT)
+            }
+            node(TODAY_COUNT).assertTextEquals("1")
+        }
+        verifyCurrentWeek()
+        node("habit_year_range").assertDoesNotExist()
+        node(monthRange).assertDoesNotExist()
+        node("habit_back").performClick()
+        await("Back from the current week did not return to the habit list") { hasTag("habit_list") }
+        node("habit_sign_out").performClick()
+        await("Logout did not return to sign-in") { hasTag("sign_in") }
+    }
+
+    @Test
     fun marksSimpleHabitAndRetriesTheSameCompletion() = withDemo { origin ->
         openSecondPage()
         selectHabit(COMPOUND_ID)

@@ -79,6 +79,23 @@
     <string name="habit_month_open">Месяц</string>
     <string name="habit_month_error">Не удалось загрузить месяц.</string>
     <string name="habit_month_offline">Месяц недоступен без связи с сервером.</string>
+    <string name="habit_year_open">Год</string>
+    <string name="habit_year_error">Не удалось загрузить год.</string>
+    <string name="habit_year_offline">Год недоступен без связи с сервером.</string>
+    <string-array name="habit_month_names">
+        <item>Январь</item>
+        <item>Февраль</item>
+        <item>Март</item>
+        <item>Апрель</item>
+        <item>Май</item>
+        <item>Июнь</item>
+        <item>Июль</item>
+        <item>Август</item>
+        <item>Сентябрь</item>
+        <item>Октябрь</item>
+        <item>Ноябрь</item>
+        <item>Декабрь</item>
+    </string-array>
     <string name="habit_week_current">Текущая неделя</string>
     <string name="habit_range">%1$s – %2$s</string>
     <string name="habit_mark">Отметить сегодня</string>
