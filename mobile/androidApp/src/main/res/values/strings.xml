@@ -11,6 +11,7 @@
     <string name="sign_out">Выйти</string>
     <string name="back">Назад</string>
     <string name="refresh">Обновить</string>
+    <string name="weight_title">Вес</string>
     <string name="no_history">Пока нет записей</string>
     <string name="offline_history">Нет связи с сервером. Открыта сохранённая история.</string>
     <string name="offline_empty">Нет связи с сервером. Сохранённых записей пока нет.</string>

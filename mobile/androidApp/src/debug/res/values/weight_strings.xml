@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="weight_loading">Загружаю замеры</string>
+    <string name="weight_access_title">Нужен доступ к весу</string>
+    <string name="weight_access_explanation">Lately читает из Health Connect только замеры веса для этого экрана. Замеры остаются на устройстве.</string>
+    <string name="weight_access_grant">Дать доступ</string>
+    <string name="weight_unavailable">Health Connect недоступен на этом устройстве.</string>
+    <string name="weight_provider_required">Установите или обновите Health Connect и снова откройте «Вес».</string>
+    <string name="weight_error">Не удалось прочитать замеры.</string>
+    <string name="weight_empty">Нет замеров</string>
+    <string name="weight_latest">Последний замер</string>
+    <string name="weight_history">Текущая и предыдущая недели</string>
+    <string name="weight_history_empty">За эти две недели замеров нет</string>
+    <string name="weight_kilograms">%1$s кг</string>
+</resources>

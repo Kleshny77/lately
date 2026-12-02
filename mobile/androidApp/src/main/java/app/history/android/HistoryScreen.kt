@@ -67,6 +67,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     val diary = if (BuildConfig.DEBUG) screen.diary else null
     val habits = if (BuildConfig.DEBUG) screen.habits else null
     val wellbeing = if (BuildConfig.DEBUG) screen.wellbeing else null
+    val weightOpen = BuildConfig.DEBUG && screen.weightOpen
     val detailHabit = habits?.detailHabit
     val meals = history?.meals.orEmpty()
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -77,7 +78,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     }
     val selected = meals.firstOrNull { it.id == selectedId }
     val showingHistory = history?.signedIn == true && !renewing
-    val demoOpen = diary != null || habits != null || wellbeing != null
+    val demoOpen = diary != null || habits != null || wellbeing != null || weightOpen
     val canGoBack = demoOpen || selected != null || renewing
     val backEnabled = demoOpen || selected != null || (renewing && !screen.busy)
     val back = {
@@ -85,6 +86,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             diary != null -> presenter.backFromDiary()
             habits != null -> presenter.backFromHabits()
             wellbeing != null -> presenter.backFromWellbeing()
+            weightOpen -> presenter.backFromWeight()
             else -> {
                 selectedId = null
                 if (renewing) {
@@ -107,6 +109,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                         detailHabit != null -> detailHabit.name
                         habits != null -> stringResource(R.string.habit_title)
                         wellbeing != null -> stringResource(R.string.wellbeing_title)
+                        weightOpen -> stringResource(R.string.weight_title)
                         selected != null && showingHistory -> stringResource(R.string.meal_title)
                         showingHistory -> stringResource(R.string.history_title)
                         else -> stringResource(R.string.sign_in_title)
@@ -122,6 +125,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                                 diary != null -> Modifier.testTag("diary_back")
                                 habits != null -> Modifier.testTag("habit_back")
                                 wellbeing != null -> Modifier.testTag("wellbeing_back")
+                                weightOpen -> Modifier.testTag("weight_back")
                                 else -> Modifier
                             },
                         ) {
@@ -140,6 +144,10 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                         }
                     } else if (wellbeing != null) {
                         TextButton(onClick = presenter::signOut, modifier = Modifier.testTag("wellbeing_sign_out")) {
+                            Text(stringResource(R.string.sign_out))
+                        }
+                    } else if (weightOpen) {
+                        TextButton(onClick = presenter::signOut, modifier = Modifier.testTag("weight_sign_out")) {
                             Text(stringResource(R.string.sign_out))
                         }
                     } else if (showingHistory && selected == null) {
@@ -176,6 +184,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             diary != null -> DiaryDemoScreen(content, diary, presenter)
             habits != null -> HabitDemoScreen(content, habits, presenter)
             wellbeing != null -> WellbeingDemoScreen(content, wellbeing, presenter)
+            weightOpen -> WeightDemoScreen(content)
             selected != null -> MealDetails(content, selected)
             else -> HistoryList(
                 modifier = content,
@@ -191,6 +200,11 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                 },
                 onOpenWellbeing = if (BuildConfig.DEBUG && history.status != HistoryStatus.AUTH_REQUIRED) {
                     presenter::openWellbeing
+                } else {
+                    null
+                },
+                onOpenWeight = if (BuildConfig.DEBUG && history.status != HistoryStatus.AUTH_REQUIRED) {
+                    presenter::openWeight
                 } else {
                     null
                 },
@@ -277,6 +291,7 @@ private fun HistoryList(
     onRenew: () -> Unit,
     onOpenHabits: (() -> Unit)?,
     onOpenWellbeing: (() -> Unit)?,
+    onOpenWeight: (() -> Unit)?,
 ) {
     Column(modifier) {
         if (busy) {
@@ -307,7 +322,7 @@ private fun HistoryList(
                 }
             }
         }
-        if (onOpenHabits != null || onOpenWellbeing != null) {
+        if (onOpenHabits != null || onOpenWellbeing != null || onOpenWeight != null) {
             Row(Modifier.padding(horizontal = 16.dp)) {
                 if (onOpenHabits != null) {
                     TextButton(onClick = onOpenHabits, enabled = !busy, modifier = Modifier.testTag("habit_open")) {
@@ -321,6 +336,11 @@ private fun HistoryList(
                         modifier = Modifier.testTag("wellbeing_open"),
                     ) {
                         Text(stringResource(R.string.wellbeing_title))
+                    }
+                }
+                if (onOpenWeight != null) {
+                    TextButton(onClick = onOpenWeight, enabled = !busy, modifier = Modifier.testTag("weight_open")) {
+                        Text(stringResource(R.string.weight_title))
                     }
                 }
             }
