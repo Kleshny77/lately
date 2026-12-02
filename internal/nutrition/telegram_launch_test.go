@@ -206,7 +206,7 @@ func TestUpgradeTelegramLaunchGuardFromVersionTwentySeven(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := CorrectPortion{Revision: 1, Grams: 50, VoiceTranscript: new(correction)}
-	current, err := store.Correct(ctx, account, "correct-before-launch-guard", meal.ID, command)
+	current, err := correctPortionBeforeConsumedAt(ctx, store, account, "correct-before-launch-guard", meal.ID, command)
 	if err != nil {
 		t.Fatal(err)
 	}

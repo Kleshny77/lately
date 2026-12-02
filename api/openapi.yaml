@@ -2952,6 +2952,8 @@ components:
               value: {code: invalid_request, field: stock_debit_pending_reason}
             invalidVoiceTranscript:
               value: {code: invalid_request, field: voice_transcript}
+            invalidConsumedAt:
+              value: {code: invalid_request, field: consumed_at}
     InvalidCorrection:
       description: Некорректный ключ команды, тело запроса, масса, версия или расшифровка.
       content:
@@ -4266,6 +4268,10 @@ components:
           description: Название должно содержать от 1 до 160 символов после удаления пробельных символов по краям.
         date:
           $ref: '#/components/schemas/CalendarDate'
+        consumed_at:
+          type: [string, 'null']
+          format: date-time
+          description: Фактическое время еды в RFC 3339 со смещением или Z. Сохраняется в UTC с точностью до микросекунды. Календарная дата задаётся отдельно в date.
         grams:
           $ref: '#/components/schemas/PortionGrams'
         protein_mg_per_100g:
@@ -4482,6 +4488,10 @@ components:
           type: string
           format: date-time
           description: Время создания записи в UTC, общее для всех её ревизий.
+        consumed_at:
+          type: string
+          format: date-time
+          description: Фактическое время еды в UTC, если известно. Сохраняется при изменении порции.
         grams:
           $ref: '#/components/schemas/PortionGrams'
           description: Масса порции в граммах. Для порции готового блюда поле присутствует при известной положительной массе.
