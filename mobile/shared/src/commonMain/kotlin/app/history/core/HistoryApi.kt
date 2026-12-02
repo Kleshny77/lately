@@ -201,6 +201,57 @@ internal class HistoryApi(private val http: HttpClient) {
         }
     }
 
+    suspend fun wellbeingDay(session: StoredSession, date: String, after: String?, limit: Int): WellbeingDayResult {
+        val response = http.get("${session.origin}/v1/wellbeing/days/$date") {
+            bearerAuth(session.token)
+            parameter("limit", limit)
+            if (after != null) parameter("after", after)
+        }
+        if (response.status == HttpStatusCode.BadRequest) return WellbeingDayResult.InvalidRequest
+        response.requireStatus(HttpStatusCode.OK)
+        val page = historyJson.decodeFromString<WellbeingDayPage>(response.bodyAsText())
+        check(page.date == date && page.entries.size <= limit)
+        // The server paginates by insertion order. UUIDs only identify entries.
+        val ids = mutableSetOf<String>()
+        for (entry in page.entries) {
+            check(canonicalUuid(entry.id) == entry.id && entry.id != after && ids.add(entry.id))
+            check(validWellbeingRatings(entry.mood, entry.energy))
+        }
+        if (page.nextAfter != null) {
+            check(page.entries.size == limit && page.nextAfter == page.entries.last().id)
+        }
+        return WellbeingDayResult.Loaded(page)
+    }
+
+    suspend fun sendWellbeingEntry(
+        session: StoredSession,
+        command: WellbeingEntryCommand,
+    ): WellbeingEntryWriteResult {
+        val response = http.put(session.origin + command.path) {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(command.body)
+        }
+        return when (response.status) {
+            HttpStatusCode.OK, HttpStatusCode.Created -> {
+                val entry = historyJson.decodeFromString<WellbeingEntry>(response.bodyAsText())
+                if (command.matches(entry)) {
+                    WellbeingEntryWriteResult.Accepted(entry)
+                } else {
+                    WellbeingEntryWriteResult.Unconfirmed
+                }
+            }
+            HttpStatusCode.BadRequest -> WellbeingEntryWriteResult.InvalidRequest
+            HttpStatusCode.Unauthorized -> WellbeingEntryWriteResult.AuthRequired
+            HttpStatusCode.Conflict -> if (response.errorCode() == "wellbeing_entry_id_reused") {
+                WellbeingEntryWriteResult.IdReused
+            } else {
+                WellbeingEntryWriteResult.Unconfirmed
+            }
+            else -> WellbeingEntryWriteResult.Unconfirmed
+        }
+    }
+
     suspend fun habitList(session: StoredSession, after: String?, limit: Int): HabitListResult {
         val response = http.get("${session.origin}/v1/habits") {
             bearerAuth(session.token)
@@ -467,6 +518,12 @@ internal fun encodeDiaryClarificationRequest(event: String): String =
 
 @Serializable
 private data class DiaryClarificationRequest(val event: String)
+
+internal fun encodeWellbeingEntryRequest(mood: Int?, energy: Int?): String =
+    historyJson.encodeToString(WellbeingEntryRequest(mood, energy))
+
+@Serializable
+private data class WellbeingEntryRequest(val mood: Int?, val energy: Int?)
 
 @Serializable
 private data class HabitCompletionRequest(val date: String)
