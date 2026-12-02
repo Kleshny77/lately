@@ -16,6 +16,13 @@ on:
         description: "Run the Android emulator against the local demo API"
         type: boolean
         default: false
+      android_demo_scope:
+        description: "Choose the Android emulator scenarios"
+        type: choice
+        default: full
+        options:
+          - full
+          - wellbeing
 
 permissions:
   contents: read
@@ -67,9 +74,11 @@ jobs:
         if: inputs.android_demo
         working-directory: mobile
         run: ./gradlew --no-daemon :androidApp:assembleDebugAndroidTest
-      - name: Open demo history, diary and habits on the Android emulator
+      - name: Check demo history, diary, habits and wellbeing on the Android emulator
         if: inputs.android_demo
         shell: bash
+        env:
+          DEMO_SCOPE: ${{ inputs.android_demo_scope }}
         run: |
           image='system-images;android-35;google_apis;x86_64'
           # App and test APKs are already built. Free space for the fresh AVD on this disposable runner.
@@ -111,12 +120,21 @@ jobs:
           postgres_bin=$(pg_config --bindir)
           export PATH="$postgres_bin:$PATH"
           demo_log="$RUNNER_TEMP/lately-demo.log"
-          python3 -B scripts/demo.py --api-port 18740 > "$demo_log" 2>&1 &
-          demo_pid=$!
+          if [[ "$DEMO_SCOPE" != wellbeing ]]; then
+            python3 -B scripts/demo.py --api-port 18740 > "$demo_log" 2>&1 &
+            demo_pid=$!
+          fi
           export emulator_pid
           if ! timeout 240 bash -c 'until [[ $(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r") == 1 ]]; do kill -0 "$emulator_pid" || exit 1; sleep 2; done'; then
             tail -80 "$RUNNER_TEMP/android-emulator.log"
             exit 1
+          fi
+          adb -s emulator-5554 shell input keyevent 82
+          adb -s emulator-5554 install mobile/androidApp/build/outputs/apk/debug/androidApp-debug.apk
+          adb -s emulator-5554 install mobile/androidApp/build/outputs/apk/androidTest/debug/androidApp-debug-androidTest.apk
+          if [[ "$DEMO_SCOPE" == wellbeing ]]; then
+            python3 -u -B mobile/androidApp/test/smoke_history.py --only-wellbeing
+            exit
           fi
           for attempt in {1..60}; do
             demo_key_file=$(sed -n 's/^Ключ для входа: //p' "$demo_log")
@@ -130,11 +148,8 @@ jobs:
             tail -60 "$demo_log"
             exit 1
           fi
-          adb -s emulator-5554 shell input keyevent 82
-          adb -s emulator-5554 install mobile/androidApp/build/outputs/apk/debug/androidApp-debug.apk
-          adb -s emulator-5554 install mobile/androidApp/build/outputs/apk/androidTest/debug/androidApp-debug-androidTest.apk
-          python3 -B mobile/androidApp/test/smoke_history.py \
-            --api http://127.0.0.1:18740 --key-file "$demo_key_file" --with-diary --with-habits
+          python3 -u -B mobile/androidApp/test/smoke_history.py \
+            --api http://127.0.0.1:18740 --key-file "$demo_key_file" --with-diary --with-habits --with-wellbeing
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: inputs.android_demo
         with:

@@ -34,6 +34,10 @@ import app.history.core.HistoryState
 import app.history.core.HistoryStatus
 import app.history.core.SimpleHabitCreationCommand
 import app.history.core.SimpleHabitCreationResult
+import app.history.core.WellbeingDayResult
+import app.history.core.WellbeingEntryCommand
+import app.history.core.WellbeingEntryPreparationResult
+import app.history.core.WellbeingEntryWriteResult
 import java.time.LocalDate
 import java.util.UUID
 import kotlinx.coroutines.Job
@@ -48,6 +52,7 @@ internal data class HistoryScreenState(
     val busy: Boolean = true,
     val diary: DiaryState? = null,
     val habits: HabitDemoState? = null,
+    val wellbeing: WellbeingDemoState? = null,
 )
 
 internal data class HabitDemoState(
@@ -292,10 +297,13 @@ internal data class DiaryPage<T>(
 internal class HistoryViewModel(
     private val client: HistoryClient,
     private val habitToday: () -> LocalDate = { LocalDate.now() },
+    private val wellbeingInitialDate: LocalDate? = null,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(HistoryScreenState())
     private var demoGeneration = 0L
     private var habitDetailJob: Job? = null
+    private var wellbeingJob: Job? = null
+    private var wellbeingOnReopen: WellbeingDemoState? = null
     val state = mutableState.asStateFlow()
 
     init {
@@ -310,33 +318,187 @@ internal class HistoryViewModel(
 
     fun refresh() = perform { client.refresh() }
 
-    fun signIn(server: String, credential: String) = perform {
+    fun signIn(server: String, credential: String) = perform(resetWellbeing = true) {
         client.signIn(baseUrl = server, credential = credential)
     }
 
-    fun signOut() = perform { client.signOut() }
+    fun signOut() = perform(resetWellbeing = true) { client.signOut() }
 
     fun showCached() = perform { client.cached() }
 
     fun openDiary() {
-        val screen = mutableState.value
-        val history = screen.history ?: return
-        if (!BuildConfig.DEBUG || screen.busy || screen.diary != null || screen.habits != null ||
-            !history.signedIn || history.status == HistoryStatus.AUTH_REQUIRED
-        ) return
+        if (!canOpenDemo()) return
         setDiary(DiaryState())
         loadDiaryDays()
     }
 
     fun openHabits() {
-        val screen = mutableState.value
-        val history = screen.history ?: return
-        if (!BuildConfig.DEBUG || screen.busy || screen.diary != null || screen.habits != null ||
-            !history.signedIn || history.status == HistoryStatus.AUTH_REQUIRED
-        ) return
+        if (!canOpenDemo()) return
         setHabits(HabitDemoState())
         loadHabitList()
     }
+
+    fun openWellbeing() {
+        if (!canOpenDemo()) return
+        val today = LocalDate.now()
+        val initialDate = wellbeingInitialDate?.takeUnless { it.isAfter(today) } ?: today
+        setWellbeing(wellbeingOnReopen ?: WellbeingDemoState(initialDate))
+        wellbeingOnReopen = null
+        loadWellbeing()
+    }
+
+    private fun canOpenDemo(): Boolean {
+        val screen = mutableState.value
+        val history = screen.history ?: return false
+        return BuildConfig.DEBUG && !screen.busy && screen.diary == null && screen.habits == null &&
+            screen.wellbeing == null && history.signedIn && history.status != HistoryStatus.AUTH_REQUIRED
+    }
+
+    fun selectWellbeingDate(date: LocalDate) {
+        val current = mutableState.value.wellbeing ?: return
+        if (!current.canEdit || current.date == date || date.year < 1 || date.isAfter(LocalDate.now())) return
+        closeWellbeingRequest()
+        setWellbeing(WellbeingDemoState(date))
+        loadWellbeing()
+    }
+
+    fun selectWellbeingMood(mood: Int?) {
+        val current = mutableState.value.wellbeing ?: return
+        if (current.canEdit) {
+            setWellbeing(current.copy(mood = mood, feedback = null))
+        }
+    }
+
+    fun selectWellbeingEnergy(energy: Int?) {
+        val current = mutableState.value.wellbeing ?: return
+        if (current.canEdit) {
+            setWellbeing(current.copy(energy = energy, feedback = null))
+        }
+    }
+
+    fun loadWellbeing() {
+        val current = mutableState.value.wellbeing ?: return
+        if (current.loading || current.saving || (current.loaded && current.nextAfter == null)) return
+
+        val generation = ++demoGeneration
+        setWellbeing(current.copy(loading = true, readError = null))
+        wellbeingJob = viewModelScope.launch {
+            val result = client.wellbeingDay(current.date.toString(), current.nextAfter, limit = wellbeingPageSize)
+            val day = currentWellbeing(generation)?.copy(loading = false) ?: return@launch
+            wellbeingJob = null
+            when (result) {
+                is WellbeingDayResult.Loaded -> {
+                    val loadedIds = day.entries.mapTo(mutableSetOf()) { it.id }
+                    val page = result.page
+                    if (page.entries.any { it.id in loadedIds }) {
+                        setWellbeing(day.copy(readError = R.string.wellbeing_read_error))
+                        return@launch
+                    }
+                    val pageIds = page.entries.mapTo(mutableSetOf()) { it.id }
+                    setWellbeing(day.copy(
+                        entries = day.entries + page.entries,
+                        confirmed = day.confirmed.filterNot { it.id in pageIds },
+                        loaded = true,
+                        nextAfter = page.nextAfter,
+                    ))
+                }
+                WellbeingDayResult.AuthRequired -> demoAuthRequired()
+                WellbeingDayResult.Offline -> setWellbeing(day.copy(readError = R.string.wellbeing_offline))
+                else -> setWellbeing(day.copy(readError = R.string.wellbeing_read_error))
+            }
+        }
+    }
+
+    fun saveWellbeing() {
+        val current = mutableState.value.wellbeing ?: return
+        if (!current.canSave) return
+
+        val generation = ++demoGeneration
+        val id = UUID.randomUUID().toString()
+        setWellbeing(current.copy(phase = WellbeingSavePhase.Preparing, feedback = null))
+        wellbeingJob = viewModelScope.launch {
+            val result = client.prepareWellbeingEntry(current.date.toString(), id, current.mood, current.energy)
+            val day = currentWellbeing(generation) ?: return@launch
+            when (result) {
+                is WellbeingEntryPreparationResult.Ready -> {
+                    setWellbeing(day.copy(phase = WellbeingSavePhase.Sending(result.command)))
+                    sendWellbeing(result.command, generation)
+                }
+                WellbeingEntryPreparationResult.AuthRequired -> demoAuthRequired()
+                WellbeingEntryPreparationResult.InvalidRequest -> finishWellbeing(day, R.string.wellbeing_invalid)
+                WellbeingEntryPreparationResult.Error -> finishWellbeing(day, R.string.wellbeing_save_error)
+            }
+        }
+    }
+
+    fun retryWellbeing() {
+        val current = mutableState.value.wellbeing ?: return
+        val command = (current.phase as? WellbeingSavePhase.Unconfirmed)?.command ?: return
+        if (current.loading) return
+
+        val generation = ++demoGeneration
+        setWellbeing(current.copy(phase = WellbeingSavePhase.Sending(command)))
+        wellbeingJob = viewModelScope.launch {
+            sendWellbeing(command, generation)
+        }
+    }
+
+    private suspend fun sendWellbeing(command: WellbeingEntryCommand, generation: Long) {
+        if (currentWellbeing(generation) == null) return
+        val result = client.sendWellbeingEntry(command)
+        val day = currentWellbeing(generation) ?: return
+        wellbeingJob = null
+        when (result) {
+            is WellbeingEntryWriteResult.Accepted -> {
+                val confirmed = if (day.visibleEntries.any { it.id == result.entry.id }) {
+                    day.confirmed
+                } else {
+                    // A later page of existing entries still goes before a newly accepted entry.
+                    day.confirmed + result.entry
+                }
+                setWellbeing(day.copy(
+                    confirmed = confirmed,
+                    phase = WellbeingSavePhase.Editing,
+                    mood = null,
+                    energy = null,
+                    feedback = R.string.wellbeing_saved,
+                ))
+            }
+            WellbeingEntryWriteResult.AuthRequired, WellbeingEntryWriteResult.StaleCommand -> demoAuthRequired()
+            WellbeingEntryWriteResult.InvalidRequest -> finishWellbeing(day, R.string.wellbeing_invalid)
+            WellbeingEntryWriteResult.IdReused -> finishWellbeing(day, R.string.wellbeing_id_reused)
+            WellbeingEntryWriteResult.Unconfirmed -> setWellbeing(day.copy(phase = WellbeingSavePhase.Unconfirmed(command)))
+        }
+    }
+
+    fun backFromWellbeing() {
+        val current = mutableState.value.wellbeing ?: return
+        wellbeingOnReopen = current.afterClosing()
+        closeWellbeingRequest()
+        setWellbeing(null)
+    }
+
+    private fun finishWellbeing(day: WellbeingDemoState, feedback: Int) {
+        wellbeingJob = null
+        setWellbeing(day.copy(phase = WellbeingSavePhase.Editing, feedback = feedback))
+    }
+
+    private fun closeWellbeingRequest() {
+        ++demoGeneration
+        cancelWellbeingJob()
+    }
+
+    private fun cancelWellbeingJob() {
+        wellbeingJob?.cancel()
+        wellbeingJob = null
+    }
+
+    private fun setWellbeing(wellbeing: WellbeingDemoState?) {
+        mutableState.value = mutableState.value.copy(wellbeing = wellbeing)
+    }
+
+    private fun currentWellbeing(generation: Long): WellbeingDemoState? =
+        mutableState.value.wellbeing.takeIf { generation == demoGeneration }
 
     fun loadHabitList() {
         val habits = mutableState.value.habits ?: return
@@ -1358,28 +1520,36 @@ internal class HistoryViewModel(
     private fun demoAuthRequired() {
         ++demoGeneration
         cancelHabitDetailJob()
+        cancelWellbeingJob()
+        wellbeingOnReopen = null
         val screen = mutableState.value
         mutableState.value = screen.copy(
             history = screen.history?.copy(status = HistoryStatus.AUTH_REQUIRED),
             diary = null,
             habits = null,
+            wellbeing = null,
         )
     }
 
-    private fun perform(operation: suspend () -> HistoryState) {
+    private fun perform(resetWellbeing: Boolean = false, operation: suspend () -> HistoryState) {
         val previous = mutableState.value
         if (previous.busy) return
         // Clear demo UI before a session operation can wait behind an in-flight read.
         ++demoGeneration
         cancelHabitDetailJob()
-        mutableState.value = previous.copy(busy = true, diary = null, habits = null)
+        cancelWellbeingJob()
+        if (resetWellbeing) wellbeingOnReopen = null
+        mutableState.value = previous.copy(busy = true, diary = null, habits = null, wellbeing = null)
         viewModelScope.launch {
-            mutableState.value = HistoryScreenState(operation(), busy = false)
+            val history = operation()
+            if (history.status == HistoryStatus.AUTH_REQUIRED) wellbeingOnReopen = null
+            mutableState.value = HistoryScreenState(history, busy = false)
         }
     }
 
     private companion object {
         const val diaryPageSize = 2
         const val habitPageSize = 2
+        const val wellbeingPageSize = 20
     }
 }
