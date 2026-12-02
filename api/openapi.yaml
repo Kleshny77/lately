@@ -3,7 +3,7 @@ info:
   title: Lately API
   version: '1.0.0'
   description: |
-    Интерфейс аккаунта, питания, календаря привычек, дневника, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
+    Интерфейс аккаунта, питания, календаря привычек, дневника, самочувствия, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
 servers:
   - url: http://127.0.0.1:8080
     description: Адрес локальной разработки по умолчанию
@@ -2277,6 +2277,127 @@ paths:
                   code: {type: string, const: clarification_id_reused}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/wellbeing/days/{date}:
+    get:
+      operationId: getWellbeingDay
+      summary: Получить отметки самочувствия за выбранный день
+      description: |
+        Возвращает отметки владельца действующей сессии за выбранную календарную дату
+        в порядке добавления. Для следующей страницы передайте `next_after` из предыдущего
+        ответа. Последняя страница имеет курсор `null`.
+      parameters:
+        - name: date
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - name: after
+          in: query
+          description: UUID отметки за эту дату в текущем аккаунте. Выдача начинается после неё.
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          description: Максимальное число отметок на странице.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Календарная дата, отметки и курсор продолжения. День без отметок возвращает пустой массив.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WellbeingDay'
+        '400':
+          description: Некорректная дата, курсор, лимит или строка запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: after}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/wellbeing/days/{date}/entries/{entry_id}:
+    put:
+      operationId: recordWellbeingEntry
+      summary: Сохранить отметку самочувствия за выбранный день
+      description: |
+        Сохраняет оценки в аккаунте владельца действующей сессии. За одну календарную дату
+        можно сохранить несколько отметок с разными UUID. Повтор с тем же UUID, датой и
+        оценками возвращает сохранённую отметку. Пропущенное поле равнозначно `null`.
+      parameters:
+        - name: date
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - name: entry_id
+          in: path
+          required: true
+          description: UUID отметки, уникальный в пределах аккаунта.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        description: JSON размером до 4096 байт. Укажите хотя бы одну оценку целым числом без дробной части и экспоненты. Имена полей должны быть уникальными.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mood:
+                  $ref: '#/components/schemas/WellbeingRating'
+                energy:
+                  $ref: '#/components/schemas/WellbeingRating'
+              anyOf:
+                - required: [mood]
+                  properties:
+                    mood: {type: integer}
+                - required: [energy]
+                  properties:
+                    energy: {type: integer}
+      responses:
+        '200':
+          description: Исходная отметка при повторе с той же датой и оценками.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WellbeingEntry'
+        '201':
+          description: Новая отметка самочувствия.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WellbeingEntry'
+        '400':
+          description: Некорректная дата, UUID или тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: mood}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: UUID уже использован в аккаунте с другой датой или оценками.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: wellbeing_entry_id_reused}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/habits:
     get:
       operationId: listHabits
@@ -3054,6 +3175,37 @@ components:
           type: array
           items: {type: string}
           description: Подтверждённые события в сохранённом порядке, включая повторы.
+    WellbeingDay:
+      type: object
+      required: [date, entries, next_after]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        entries:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/WellbeingEntry'
+        next_after:
+          type: [string, 'null']
+          format: uuid
+          description: UUID последней выданной отметки при наличии продолжения. В конце null.
+    WellbeingEntry:
+      type: object
+      required: [id, mood, energy]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        mood:
+          $ref: '#/components/schemas/WellbeingRating'
+        energy:
+          $ref: '#/components/schemas/WellbeingRating'
+    WellbeingRating:
+      type: [integer, 'null']
+      minimum: 1
+      maximum: 10
+      description: Исходная оценка. Поле равно null, если оценка отсутствует.
     HabitListPage:
       type: object
       required: [habits, next_after]

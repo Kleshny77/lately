@@ -15,6 +15,7 @@ import (
 	"lately/internal/diary"
 	"lately/internal/habits"
 	"lately/internal/nutrition"
+	"lately/internal/wellbeing"
 )
 
 type sessions interface {
@@ -28,6 +29,7 @@ type api struct {
 	store           *nutrition.Store
 	habitStore      *habits.Store
 	diaryStore      *diary.Store
+	wellbeingStore  *wellbeing.Store
 	sessions        sessions
 	nutrientSources []nutrition.ExternalNutrientSource
 }
@@ -53,7 +55,11 @@ func NewHandlerWithHabits(store *nutrition.Store, sessions sessions, habitStore 
 }
 
 func NewHandlerWithDiary(store *nutrition.Store, sessions sessions, habitStore *habits.Store, diaryStore *diary.Store, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
-	api := api{store: store, habitStore: habitStore, diaryStore: diaryStore, sessions: sessions, nutrientSources: nutrientSources}
+	return NewHandlerWithWellbeing(store, sessions, habitStore, diaryStore, nil, nutrientSources...)
+}
+
+func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitStore *habits.Store, diaryStore *diary.Store, wellbeingStore *wellbeing.Store, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
+	api := api{store: store, habitStore: habitStore, diaryStore: diaryStore, wellbeingStore: wellbeingStore, sessions: sessions, nutrientSources: nutrientSources}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/auth/challenges", api.challenge)
 	mux.HandleFunc("POST /v1/auth/sessions", api.login)
@@ -106,6 +112,10 @@ func NewHandlerWithDiary(store *nutrition.Store, sessions sessions, habitStore *
 		mux.HandleFunc("PUT /v1/diary/days/{date}/title", api.withSession(api.saveDiaryDayTitle))
 		mux.HandleFunc("PUT /v1/diary/days/{date}/entries/{entry_id}", api.withSession(api.recordDiaryEntry))
 		mux.HandleFunc("PUT /v1/diary/days/{date}/entries/{entry_id}/clarifications/{clarification_id}", api.withSession(api.recordDiaryClarification))
+	}
+	if wellbeingStore != nil {
+		mux.HandleFunc("GET /v1/wellbeing/days/{date}", api.withSession(api.getWellbeingDay))
+		mux.HandleFunc("PUT /v1/wellbeing/days/{date}/entries/{entry_id}", api.withSession(api.recordWellbeingEntry))
 	}
 	mux.HandleFunc("GET /v1/sync/snapshot", api.withSession(api.syncSnapshot))
 	mux.HandleFunc("GET /v1/sync/changes", api.withSession(api.syncChanges))
