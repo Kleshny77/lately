@@ -6,7 +6,9 @@ import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -124,8 +126,11 @@ class LiveDemoWeightTest {
     }
 
     private fun openWeight() {
-        waitFor("weight_open")
-        node("weight_open").performClick()
+        compose.waitUntil(15_000) {
+            compose.onAllNodesWithTag("weight_open").fetchSemanticsNodes()
+                .any { !it.config.contains(SemanticsProperties.Disabled) }
+        }
+        node("weight_open").assertIsEnabled().performClick()
         waitFor("weight_back")
     }
 
@@ -135,8 +140,15 @@ class LiveDemoWeightTest {
         settings.flags = settings.flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
             AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         automation.serviceInfo = settings
+        waitFor("weight_access")
         node("weight_access").performClick()
-        val offer = waitForNode("allow button", ::isAllow)
+        val firstControl = waitForNode("first consent control") { isAllow(it) || isHealthConnectStart(it) }
+        val offer = if (isHealthConnectStart(firstControl)) {
+            assertTrue(firstControl.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitForNode("allow button", ::isAllow)
+        } else {
+            firstControl
+        }
         assertTrue("The system dialog has no weight permission", findNode {
             it.text?.toString()?.contains("weight", ignoreCase = true) == true
         } != null)
@@ -163,8 +175,14 @@ class LiveDemoWeightTest {
     }
 
     private fun isAllow(node: AccessibilityNodeInfo) =
-        node.viewIdResourceName?.substringAfterLast('/') in setOf("allow", "permission_allow_button") ||
-            node.text?.toString()?.trim()?.lowercase() in setOf("allow", "allow access")
+        node.isVisibleToUser &&
+            (node.viewIdResourceName?.substringAfterLast('/') in setOf("allow", "permission_allow_button") ||
+                node.text?.toString()?.trim()?.lowercase() in setOf("allow", "allow access"))
+
+    private fun isHealthConnectStart(node: AccessibilityNodeInfo) =
+        node.isVisibleToUser && node.packageName?.toString()?.contains("healthconnect") == true &&
+            (node.viewIdResourceName?.endsWith(":id/get_started_button") == true ||
+                node.text?.toString()?.trim()?.equals("Get started", ignoreCase = true) == true)
 
     private fun fixture(phase: String) {
         val run = UUID.randomUUID().toString().replace("-", "").take(12)
@@ -202,7 +220,13 @@ class LiveDemoWeightTest {
     private fun String.normalizeDecimal() = replace(',', '.')
     private fun node(tag: String) = compose.onNodeWithTag(tag)
     private fun hasTag(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
-    private fun waitFor(tag: String) = compose.waitUntil(15_000) { hasTag(tag) }
+    private fun waitFor(tag: String) {
+        try {
+            compose.waitUntil(15_000) { hasTag(tag) }
+        } catch (_: ComposeTimeoutException) {
+            throw AssertionError("Expected Android UI state: $tag")
+        }
+    }
 
     private fun waitForNode(target: String, matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
         val deadline = SystemClock.elapsedRealtime() + 12_000
