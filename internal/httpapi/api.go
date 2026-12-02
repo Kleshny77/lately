@@ -38,8 +38,9 @@ type api struct {
 const mealBodyLimitBytes = 32 * 1024
 
 var (
-	operationPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
-	uuidPattern      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	operationPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	uuidPattern       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	consumedAtPattern = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
 )
 
 func NewHandler(store *nutrition.Store, sessions sessions) http.Handler {
@@ -237,6 +238,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "protein_mg_per_100g"}
 	case errors.Is(err, nutrition.ErrInvalidVoiceTranscript):
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "voice_transcript"}
+	case errors.Is(err, nutrition.ErrInvalidMealConsumedAt):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "consumed_at"}
 	case errors.Is(err, nutrition.ErrSnapshotRequired):
 		return http.StatusGone, apiError{Code: "snapshot_required"}
 	default:
@@ -292,10 +295,24 @@ func validDate(raw string) bool {
 func validGrams(grams int) bool { return grams > 0 && grams <= 100000 }
 
 func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) {
-	var input nutrition.CreateMeal
+	var body struct {
+		nutrition.CreateMeal
+		ConsumedAt *string `json:"consumed_at"`
+	}
 	operation, ok := readOperation(w, r)
-	if !ok || !readJSON(w, r, &input, mealBodyLimitBytes) {
+	if !ok || !readJSON(w, r, &body, mealBodyLimitBytes) {
 		return
+	}
+	input := body.CreateMeal
+	if body.ConsumedAt != nil {
+		// Go accepts non-RFC 3339 offsets and fractions when decoding time.Time.
+		rawTime := *body.ConsumedAt
+		consumedAt, err := time.Parse(time.RFC3339Nano, rawTime)
+		if err != nil || !consumedAtPattern.MatchString(rawTime) {
+			invalid(w, "consumed_at")
+			return
+		}
+		input.ConsumedAt = &consumedAt
 	}
 	if field := normalizeCreateMeal(&input); field != "" {
 		invalid(w, field)

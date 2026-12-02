@@ -63,7 +63,7 @@ func TestUpgradeVoiceCorrectionFromVersionTwentySix(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := CorrectPortion{Revision: 1, Grams: 125}
-	corrected, err := store.Correct(ctx, account, operation, meal.ID, command)
+	corrected, err := correctPortionBeforeConsumedAt(ctx, store, account, operation, meal.ID, command)
 	if err != nil {
 		t.Fatal(err)
 	}

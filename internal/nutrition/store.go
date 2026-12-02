@@ -110,11 +110,15 @@ var stockMealTimingSchema string
 //go:embed schema_stock_lot_expiry.sql
 var stockLotExpirySchema string
 
+//go:embed schema_meal_consumed_at.sql
+var mealConsumedAtSchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
 	ErrMealProteinConflict    = errors.New("composition version and manual protein cannot both be set")
 	ErrInvalidVoiceTranscript = errors.New("invalid voice transcript")
+	ErrInvalidMealConsumedAt  = errors.New("invalid meal consumption time")
 )
 
 type VersionConflict struct{ Current Meal }
@@ -126,6 +130,7 @@ type Meal struct {
 	Name                 string            `json:"name"`
 	Date                 string            `json:"date"`
 	RecordedAt           time.Time         `json:"recorded_at"`
+	ConsumedAt           *time.Time        `json:"consumed_at,omitempty"`
 	Grams                int               `json:"grams,omitempty"`
 	ProteinMgPer100g     *int              `json:"protein_mg_per_100g"`
 	ProteinMg            *int              `json:"protein_mg"`
@@ -141,6 +146,7 @@ type Meal struct {
 type CreateMeal struct {
 	Name                    string           `json:"name"`
 	Date                    string           `json:"date"`
+	ConsumedAt              *time.Time       `json:"consumed_at,omitempty"`
 	Grams                   int              `json:"grams"`
 	ProteinMgPer100g        *int             `json:"protein_mg_per_100g"`
 	CompositionVersionID    *string          `json:"composition_version_id,omitempty"`
@@ -200,7 +206,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
-			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema,
+			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -226,10 +232,12 @@ func (s *Store) EnsureAccount(ctx context.Context, account string) error {
 const weightMealColumns = `id::text, name, to_char(event_date, 'YYYY-MM-DD'), recorded_at, grams, protein_mg_per_100g, revision, composition_version_id::text`
 const preparedMealColumns = weightMealColumns + `, prepared_batch_id::text, prepared_fraction_numerator, prepared_fraction_denominator, prepared_protein_mg`
 const absentMealProductColumns = `, NULL::text, NULL::integer, NULL::text`
-const newPreparedMealColumns = preparedMealColumns + `, NULL::jsonb` + absentMealProductColumns
+const absentMealConsumedAtColumn = `, NULL::timestamptz`
+const newPreparedMealColumns = preparedMealColumns + `, NULL::jsonb` + absentMealProductColumns + absentMealConsumedAtColumn
 const householdMealColumns = preparedMealColumns + `, household_portion`
-const mealColumns = householdMealColumns + `, product_id::text, protein_estimate_mg_per_100g, protein_estimate_source_url`
-const newWeightMealColumns = weightMealColumns + `, NULL::text, NULL::bigint, NULL::bigint, NULL::integer, NULL::jsonb` + absentMealProductColumns
+const productMealColumns = householdMealColumns + `, product_id::text, protein_estimate_mg_per_100g, protein_estimate_source_url`
+const mealColumns = productMealColumns + `, consumed_at`
+const newWeightMealColumns = weightMealColumns + `, NULL::text, NULL::bigint, NULL::bigint, NULL::integer, NULL::jsonb` + absentMealProductColumns + absentMealConsumedAtColumn
 
 func readMeal(row pgx.Row) (Meal, error) {
 	var meal Meal
@@ -238,7 +246,7 @@ func readMeal(row pgx.Row) (Meal, error) {
 	var numerator, denominator *int64
 	err := row.Scan(&meal.ID, &meal.Name, &meal.Date, &meal.RecordedAt, &grams, &meal.ProteinMgPer100g, &meal.Revision,
 		&meal.CompositionVersionID, &batchID, &numerator, &denominator, &preparedProtein, &meal.HouseholdPortion,
-		&meal.ProductID, &estimatedProtein, &estimateSource)
+		&meal.ProductID, &estimatedProtein, &estimateSource, &meal.ConsumedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meal{}, ErrNotFound
 	}
@@ -246,6 +254,9 @@ func readMeal(row pgx.Row) (Meal, error) {
 		return Meal{}, err
 	}
 	meal.RecordedAt = meal.RecordedAt.UTC()
+	if meal.ConsumedAt != nil {
+		meal.ConsumedAt = new(meal.ConsumedAt.UTC())
+	}
 	if grams != nil {
 		meal.Grams = *grams
 	}
@@ -294,6 +305,13 @@ func (s *Store) createMeal(ctx context.Context, account, operation string, input
 	if err := validateVoiceTranscript(input.VoiceTranscript); err != nil {
 		return Meal{}, err
 	}
+	if input.ConsumedAt != nil {
+		consumedAt := input.ConsumedAt.UTC().Truncate(time.Microsecond)
+		if consumedAt.IsZero() || consumedAt.Year() < 1 || consumedAt.Year() > 9999 {
+			return Meal{}, ErrInvalidMealConsumedAt
+		}
+		input.ConsumedAt = &consumedAt
+	}
 	if input.StockDebitPendingReason != nil &&
 		(input.StockDebit != nil || !validPendingStockReason(*input.StockDebitPendingReason)) {
 		return Meal{}, InvalidStockInput{Field: "stock_debit_pending_reason"}
@@ -321,6 +339,13 @@ func (s *Store) createMeal(ctx context.Context, account, operation string, input
 		meal, err := insertWeightMeal(ctx, tx, account, input, version)
 		if err != nil {
 			return Meal{}, err
+		}
+		if input.ConsumedAt != nil {
+			if _, err := tx.Exec(ctx, `UPDATE meals SET consumed_at=$3 WHERE account_id=$1 AND id=$2`,
+				account, meal.ID, input.ConsumedAt); err != nil {
+				return Meal{}, err
+			}
+			meal.ConsumedAt = input.ConsumedAt
 		}
 		if input.VoiceTranscript != nil {
 			if _, err := tx.Exec(ctx, `UPDATE meals SET voice_transcript=$3 WHERE account_id=$1 AND id=$2`,
@@ -354,7 +379,7 @@ func insertWeightMeal(ctx context.Context, tx pgx.Tx, account string, input Crea
 		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
 			(account_id, name, event_date, grams, protein_mg_per_100g, composition_version_id,
 				product_id, protein_estimate_mg_per_100g, protein_estimate_source_url)
-			VALUES ($1,$2,$3::text::date,$4,$5,$6,$7,$8,$9) RETURNING `+mealColumns,
+			VALUES ($1,$2,$3::text::date,$4,$5,$6,$7,$8,$9) RETURNING `+productMealColumns+absentMealConsumedAtColumn,
 			account, input.Name, input.Date, input.Grams, source.exact, source.versionID, input.ProductID, density, estimateURL))
 	}
 	protein := input.ProteinMgPer100g
