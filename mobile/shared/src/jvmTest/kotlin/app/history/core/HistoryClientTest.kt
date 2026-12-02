@@ -35,6 +35,80 @@ import kotlin.test.assertTrue
 
 class HistoryClientTest {
     @Test
+    fun rereadsFoodDayAfterAChangeWithoutChangingTheCachedCalendarHistory() = runTest {
+        withDatabase { path ->
+            val date = original.date
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("25", listOf(original)))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val empty = """{"date":"$date","meal_count":0,"meals_with_protein":0,"known_protein_mg":null}"""
+            val revised = """
+                {"date":"$date","meal_count":2,"meals_with_protein":1,"known_protein_mg":7000,
+                 "estimated_protein_mg":{"min":800,"max":1000},"total_protein_mg":{"min":7800,"max":8000}}
+            """.trimIndent()
+            var requests = 0
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Get, request.method)
+                assertEquals("/v1/nutrition/food-days/$date", request.url.encodedPath)
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                requests++
+                respond(if (requests == 1) empty else revised)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(FoodDaySummaryResult.Loaded(FoodDaySummary(date, 0, 0, null)), client.foodDaySummary(date))
+                val expected = FoodDaySummary(date, 2, 1, 7000, AmountRange(800, 1000), AmountRange(7800, 8000))
+                assertEquals(FoodDaySummaryResult.Loaded(expected), client.foodDaySummary(date))
+                assertEquals(listOf(original), client.cached().meals)
+                assertEquals("25", cache.cursor(scope))
+                assertEquals(2, requests)
+            }
+        }
+    }
+
+    @Test
+    fun distinguishesFoodDaySetupAuthAndNetworkFailuresAndValidatesTheReply() = runTest {
+        withDatabase { path ->
+            val date = original.date
+            val vault = TestVault()
+            var requests = 0
+            var status = HttpStatusCode.Conflict
+            var body = """{"code":"food_day_time_zone_required"}"""
+            withHttp(MockEngine {
+                requests++
+                respond(body, status)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(FoodDaySummaryResult.AuthRequired, client.foodDaySummary(date))
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                assertEquals(FoodDaySummaryResult.InvalidRequest, client.foodDaySummary("2025-02-29"))
+                assertEquals(0, requests)
+
+                assertEquals(FoodDaySummaryResult.TimeZoneRequired, client.foodDaySummary(date))
+                status = HttpStatusCode.BadRequest
+                assertEquals(FoodDaySummaryResult.InvalidRequest, client.foodDaySummary(date))
+                status = HttpStatusCode.Unauthorized
+                assertEquals(FoodDaySummaryResult.AuthRequired, client.foodDaySummary(date))
+                status = HttpStatusCode.ServiceUnavailable
+                assertEquals(FoodDaySummaryResult.Offline, client.foodDaySummary(date))
+                status = HttpStatusCode.OK
+                val invalidSummaries = listOf(
+                    """{"date":"2024-02-29","meal_count":0,"meals_with_protein":0,"known_protein_mg":null}""",
+                    """{"date":"$date","meal_count":1,"meals_with_protein":2,"known_protein_mg":0}""",
+                    """{"date":"$date","meal_count":1,"meals_with_protein":1,"known_protein_mg":null}""",
+                    """{"date":"$date","meal_count":0,"meals_with_protein":0,"known_protein_mg":null,
+                       "total_protein_mg":{"min":500,"max":200}}""",
+                )
+                for (response in invalidSummaries) {
+                    body = response
+                    assertEquals(FoodDaySummaryResult.Error, client.foodDaySummary(date), response)
+                }
+            }
+        }
+    }
+
+    @Test
     fun replacesCachedProteinEstimateWhenCompositionIsConfirmed() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)

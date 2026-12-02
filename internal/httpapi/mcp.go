@@ -71,6 +71,7 @@ func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.
 func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite, canInventoryWrite bool) {
 	if canRead {
 		registerMealReadTool(server, store, authorizedAccount)
+		registerFoodDaySummaryTool(server, store, authorizedAccount)
 	}
 	if canWrite {
 		registerMealWriteTool(server, store, authorizedAccount)

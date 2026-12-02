@@ -4,6 +4,9 @@ import SwiftUI
 struct HistoryScreen: View {
     let presenter: HistoryPresenter
     @State private var presentsSignIn = false
+    #if DEBUG
+    @State private var presentsFoodDay = false
+    #endif
 
     var body: some View {
         navigation
@@ -32,13 +35,19 @@ struct HistoryScreen: View {
             )) {
                 WeightDemoScreen(presenter: presenter)
             }
+            .sheet(isPresented: $presentsFoodDay) {
+                FoodDayDemoScreen(presenter: presenter)
+            }
+            .onChange(of: presenter.isSignedIn) { _, isSignedIn in
+                if !isSignedIn { presentsFoodDay = false }
+            }
         #endif
     }
 
     private var needsSignIn: Bool {
         #if DEBUG
         presenter.needsSignIn || presenter.diary.needsSignIn || presenter.habitWeek.needsSignIn
-            || presenter.wellbeing.needsSignIn
+            || presenter.wellbeing.needsSignIn || presenter.foodDayNeedsSignIn
         #else
         presenter.needsSignIn
         #endif
@@ -87,6 +96,8 @@ struct HistoryScreen: View {
                                     .accessibilityIdentifier("wellbeing.open")
                                 Button("Вес", systemImage: "scalemass") { presenter.weight.open() }
                                     .accessibilityIdentifier("weight.open")
+                                Button("Пищевой день", systemImage: "moon") { presentsFoodDay = true }
+                                    .accessibilityIdentifier("foodDay.open")
                             }
                             #endif
                             Button("Обновить", systemImage: "arrow.clockwise") {

@@ -12,6 +12,15 @@
     <string name="back">Назад</string>
     <string name="refresh">Обновить</string>
     <string name="weight_title">Вес</string>
+    <string name="food_day_title">Пищевой день</string>
+    <string name="food_day_meals">Приёмы с указанным временем</string>
+    <string name="food_day_protein">Белок по учтённым данным</string>
+    <string name="food_day_grams_range">%1$s–%2$s г</string>
+    <string name="food_day_grams_estimate">≈ %1$s г</string>
+    <string name="food_day_empty">Нет приёмов с указанным временем</string>
+    <string name="food_day_timezone_required">Для пищевого дня нужно указать часовой пояс аккаунта.</string>
+    <string name="food_day_offline">Пищевой итог недоступен без связи с сервером.</string>
+    <string name="food_day_error">Не удалось загрузить пищевой итог.</string>
     <string name="no_history">Пока нет записей</string>
     <string name="offline_history">Нет связи с сервером. Открыта сохранённая история.</string>
     <string name="offline_empty">Нет связи с сервером. Сохранённых записей пока нет.</string>

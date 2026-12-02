@@ -92,6 +92,25 @@ internal class HistoryApi(private val http: HttpClient) {
         return historyJson.decodeFromString(response.bodyAsText())
     }
 
+    suspend fun foodDaySummary(session: StoredSession, date: String): FoodDaySummaryResult {
+        val response = http.get("${session.origin}/v1/nutrition/food-days/$date") {
+            bearerAuth(session.token)
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return FoodDaySummaryResult.InvalidRequest
+            HttpStatusCode.Conflict -> if (response.errorCode() == "food_day_time_zone_required") {
+                return FoodDaySummaryResult.TimeZoneRequired
+            }
+        }
+        response.requireStatus(HttpStatusCode.OK)
+        val summary = historyJson.decodeFromString<FoodDaySummary>(response.bodyAsText())
+        check(summary.date == date && summary.mealsWithProtein in 0..summary.mealCount)
+        check((summary.knownProteinMg == null) == (summary.mealsWithProtein == 0L))
+        check((summary.knownProteinMg ?: 0) >= 0)
+        check(listOfNotNull(summary.estimatedProteinMg, summary.totalProteinMg).all { it.min in 0..it.max })
+        return FoodDaySummaryResult.Loaded(summary)
+    }
+
     suspend fun diaryDays(session: StoredSession, before: String?, limit: Int): DiaryDaysResult {
         val response = http.get("${session.origin}/v1/diary/days") {
             bearerAuth(session.token)

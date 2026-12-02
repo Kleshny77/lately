@@ -1,5 +1,6 @@
 package app.history.android
 
+import android.app.DatePickerDialog
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -51,6 +53,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.history.core.FoodDaySummary
+import app.history.core.FoodDaySummaryResult
 import app.history.core.HistoryStatus
 import app.history.core.MealEntry
 import java.math.BigDecimal
@@ -68,6 +72,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     val habits = if (BuildConfig.DEBUG) screen.habits else null
     val wellbeing = if (BuildConfig.DEBUG) screen.wellbeing else null
     val weightOpen = BuildConfig.DEBUG && screen.weightOpen
+    val foodDay = if (BuildConfig.DEBUG) screen.foodDay else null
     val detailHabit = habits?.detailHabit
     val meals = history?.meals.orEmpty()
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -78,7 +83,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     }
     val selected = meals.firstOrNull { it.id == selectedId }
     val showingHistory = history?.signedIn == true && !renewing
-    val demoOpen = diary != null || habits != null || wellbeing != null || weightOpen
+    val demoOpen = diary != null || habits != null || wellbeing != null || weightOpen || foodDay != null
     val canGoBack = demoOpen || selected != null || renewing
     val backEnabled = demoOpen || selected != null || (renewing && !screen.busy)
     val back = {
@@ -87,6 +92,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             habits != null -> presenter.backFromHabits()
             wellbeing != null -> presenter.backFromWellbeing()
             weightOpen -> presenter.backFromWeight()
+            foodDay != null -> presenter.backFromFoodDay()
             else -> {
                 selectedId = null
                 if (renewing) {
@@ -110,6 +116,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                         habits != null -> stringResource(R.string.habit_title)
                         wellbeing != null -> stringResource(R.string.wellbeing_title)
                         weightOpen -> stringResource(R.string.weight_title)
+                        foodDay != null -> stringResource(R.string.food_day_title)
                         selected != null && showingHistory -> stringResource(R.string.meal_title)
                         showingHistory -> stringResource(R.string.history_title)
                         else -> stringResource(R.string.sign_in_title)
@@ -126,6 +133,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                                 habits != null -> Modifier.testTag("habit_back")
                                 wellbeing != null -> Modifier.testTag("wellbeing_back")
                                 weightOpen -> Modifier.testTag("weight_back")
+                                foodDay != null -> Modifier.testTag("food_day_back")
                                 else -> Modifier
                             },
                         ) {
@@ -149,6 +157,14 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                     } else if (weightOpen) {
                         TextButton(onClick = presenter::signOut, modifier = Modifier.testTag("weight_sign_out")) {
                             Text(stringResource(R.string.sign_out))
+                        }
+                    } else if (foodDay != null) {
+                        TextButton(
+                            onClick = presenter::reloadFoodDay,
+                            enabled = foodDay.result != null,
+                            modifier = Modifier.testTag("food_day_refresh"),
+                        ) {
+                            Text(stringResource(R.string.refresh))
                         }
                     } else if (showingHistory && selected == null) {
                         if (BuildConfig.DEBUG && history?.status != HistoryStatus.AUTH_REQUIRED) {
@@ -185,6 +201,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             habits != null -> HabitDemoScreen(content, habits, presenter)
             wellbeing != null -> WellbeingDemoScreen(content, wellbeing, presenter)
             weightOpen -> WeightDemoScreen(content)
+            foodDay != null -> FoodDayDemoScreen(content, foodDay, presenter::selectFoodDay)
             selected != null -> MealDetails(content, selected)
             else -> HistoryList(
                 modifier = content,
@@ -205,6 +222,11 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                 },
                 onOpenWeight = if (BuildConfig.DEBUG && history.status != HistoryStatus.AUTH_REQUIRED) {
                     presenter::openWeight
+                } else {
+                    null
+                },
+                onOpenFoodDay = if (BuildConfig.DEBUG && history.status != HistoryStatus.AUTH_REQUIRED) {
+                    presenter::openFoodDay
                 } else {
                     null
                 },
@@ -292,6 +314,7 @@ private fun HistoryList(
     onOpenHabits: (() -> Unit)?,
     onOpenWellbeing: (() -> Unit)?,
     onOpenWeight: (() -> Unit)?,
+    onOpenFoodDay: (() -> Unit)?,
 ) {
     Column(modifier) {
         if (busy) {
@@ -345,6 +368,15 @@ private fun HistoryList(
                 }
             }
         }
+        if (onOpenFoodDay != null) {
+            TextButton(
+                onClick = onOpenFoodDay,
+                enabled = !busy,
+                modifier = Modifier.padding(horizontal = 16.dp).testTag("food_day_open"),
+            ) {
+                Text(stringResource(R.string.food_day_title))
+            }
+        }
         if (meals.isEmpty() && !busy && message == null) {
             Text(stringResource(R.string.no_history), Modifier.padding(24.dp))
         }
@@ -360,6 +392,72 @@ private fun HistoryList(
             }
         }
     }
+}
+
+@Composable
+private fun FoodDayDemoScreen(modifier: Modifier, day: FoodDayDemoState, selectDate: (LocalDate) -> Unit) {
+    val context = LocalContext.current
+    Column(
+        modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        TextButton(
+            onClick = {
+                DatePickerDialog(
+                    context,
+                    { _, year, month, dayOfMonth -> selectDate(LocalDate.of(year, month + 1, dayOfMonth)) },
+                    day.date.year,
+                    day.date.monthValue - 1,
+                    day.date.dayOfMonth,
+                ).apply { datePicker.maxDate = System.currentTimeMillis() }.show()
+            },
+            modifier = Modifier.testTag("food_day_date"),
+        ) { Text(displayDate(day.date.toString())) }
+
+        when (val result = day.result) {
+            null -> LinearProgressIndicator(Modifier.fillMaxWidth().testTag("food_day_loading"))
+            is FoodDaySummaryResult.Loaded -> {
+                val summary = result.summary
+                if (summary.mealCount == 0L) {
+                    FoodDayStatus(R.string.food_day_empty)
+                } else {
+                    DetailValue(
+                        stringResource(R.string.food_day_meals),
+                        displayNumber(summary.mealCount),
+                        Modifier.testTag("food_day_meal_count"),
+                    )
+                    DetailValue(
+                        stringResource(R.string.food_day_protein),
+                        displayFoodDayProtein(summary),
+                        Modifier.testTag("food_day_protein"),
+                    )
+                }
+            }
+            FoodDaySummaryResult.TimeZoneRequired -> FoodDayStatus(R.string.food_day_timezone_required)
+            FoodDaySummaryResult.AuthRequired -> FoodDayStatus(R.string.session_invalid)
+            FoodDaySummaryResult.Offline -> FoodDayStatus(R.string.food_day_offline)
+            else -> FoodDayStatus(R.string.food_day_error)
+        }
+    }
+}
+
+@Composable
+private fun FoodDayStatus(message: Int) {
+    Text(stringResource(message), Modifier.testTag("food_day_status"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun displayFoodDayProtein(summary: FoodDaySummary): String {
+    val total = summary.totalProteinMg
+    val minimum = total?.min ?: summary.knownProteinMg ?: return stringResource(R.string.protein_unknown)
+    val grams = displayNumber(minimum, scale = 3)
+    if (total != null && total.max != minimum) {
+        return stringResource(R.string.food_day_grams_range, grams, displayNumber(total.max, scale = 3))
+    }
+    if (total != null && summary.estimatedProteinMg != null) {
+        return stringResource(R.string.food_day_grams_estimate, grams)
+    }
+    return stringResource(R.string.grams_value, grams)
 }
 
 @Composable
@@ -411,9 +509,14 @@ private fun displayDate(date: String): String {
 
 @Composable
 private fun displayNumber(value: Int, scale: Int = 0): String {
+    return displayNumber(value.toLong(), scale)
+}
+
+@Composable
+private fun displayNumber(value: Long, scale: Int = 0): String {
     val locale = LocalConfiguration.current.locales[0]
     return remember(value, scale, locale) {
         NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = scale }
-            .format(BigDecimal.valueOf(value.toLong(), scale))
+            .format(BigDecimal.valueOf(value, scale))
     }
 }
