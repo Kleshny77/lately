@@ -547,13 +547,17 @@ func (s *Store) History(ctx context.Context, account, id string) ([]Meal, error)
 }
 
 func (s *Store) Summary(ctx context.Context, account, date string) (Summary, error) {
+	return s.summarizeMeals(ctx, account, date, "event_date = $2::text::date", date)
+}
+
+func (s *Store) summarizeMeals(ctx context.Context, account, date, mealPredicate string, args ...any) (Summary, error) {
 	result := Summary{Date: date}
 	// Round each serving before summing so the total matches the visible entries.
 	var estimatedMin, estimatedMax, totalMin, totalMax *int64
 	err := s.db.QueryRow(ctx, `WITH portions AS (
 		SELECT COALESCE(prepared_protein_mg, (grams::bigint*protein_mg_per_100g+50)/100) AS protein_mg,
 			(grams::bigint*protein_estimate_mg_per_100g+50)/100 AS measured_estimate, household_portion
-		FROM meals WHERE account_id=$1 AND event_date=$2::text::date AND deleted_at IS NULL
+		FROM meals WHERE account_id=$1 AND deleted_at IS NULL AND `+mealPredicate+`
 	), contributions AS (
 		SELECT protein_mg,
 			COALESCE(measured_estimate,(household_portion #>> '{estimated_protein_mg,min}')::bigint) AS estimated_min,
@@ -562,7 +566,7 @@ func (s *Store) Summary(ctx context.Context, account, date string) (Summary, err
 	)
 	SELECT count(*), count(protein_mg), sum(protein_mg)::bigint, sum(estimated_min)::bigint, sum(estimated_max)::bigint,
 		sum(COALESCE(protein_mg,estimated_min))::bigint, sum(COALESCE(protein_mg,estimated_max))::bigint
-	FROM contributions`, account, date).
+	FROM contributions`, append([]any{account}, args...)...).
 		Scan(&result.MealCount, &result.ProteinCount, &result.KnownProtein, &estimatedMin, &estimatedMax, &totalMin, &totalMax)
 	if err != nil {
 		return Summary{}, err
