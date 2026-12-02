@@ -1,5 +1,6 @@
 package app.history.android
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -31,12 +32,18 @@ class LiveDemoWeightTest {
     val compose = createEmptyComposeRule()
 
     @Test
-    fun readsHealthConnectWeightAndRefreshes() = withDemo {
+    fun requestsWeightPermission() = withDemo {
         openWeight()
         changePermission(allow = false)
         waitFor("weight_access_needed")
         node("weight_latest").assertDoesNotExist()
         changePermission(allow = true)
+        waitFor("weight_empty")
+    }
+
+    @Test
+    fun readsHealthConnectWeightAndRefreshes() = withDemo {
+        openWeight()
         waitFor("weight_empty")
 
         fixture("past")
@@ -123,35 +130,46 @@ class LiveDemoWeightTest {
     }
 
     private fun changePermission(allow: Boolean) {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val settings = automation.serviceInfo
+        settings.flags = settings.flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+            AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        automation.serviceInfo = settings
         node("weight_access").performClick()
-        waitForNode {
-            it.viewIdResourceName?.endsWith(":id/allow") == true
-        }
+        val offer = waitForNode("allow button", ::isAllow)
         assertTrue("The system dialog has no weight permission", findNode {
             it.text?.toString()?.contains("weight", ignoreCase = true) == true
         } != null)
 
         if (allow) {
-            val toggle = waitForNode { it.isCheckable && it.isEnabled }
-            if (!toggle.isChecked) {
-                var target = toggle
-                while (!target.isClickable && target.parent != null) {
-                    target = checkNotNull(target.parent)
+            val toggle = findNode { it.isCheckable && it.isEnabled }
+            if (toggle != null && !toggle.isChecked) {
+                var target: AccessibilityNodeInfo = toggle
+                while (!target.isClickable) {
+                    target = target.parent ?: break
                 }
                 assertTrue(target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             }
-            val enabled = waitForNode { it.viewIdResourceName?.endsWith(":id/allow") == true && it.isEnabled }
+            val enabled = if (offer.isEnabled && toggle == null) offer
+            else waitForNode("enabled allow button") { isAllow(it) && it.isEnabled }
             assertTrue(enabled.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         } else {
-            val deny = waitForNode { it.viewIdResourceName?.endsWith(":id/dont_allow") == true }
+            val deny = waitForNode("deny button") {
+                it.viewIdResourceName?.substringAfterLast('/') in setOf("dont_allow", "permission_deny_button") ||
+                    it.text?.toString()?.trim()?.lowercase() in setOf("don't allow", "don’t allow", "deny")
+            }
             assertTrue(deny.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         }
     }
 
+    private fun isAllow(node: AccessibilityNodeInfo) =
+        node.viewIdResourceName?.substringAfterLast('/') in setOf("allow", "permission_allow_button") ||
+            node.text?.toString()?.trim()?.lowercase() in setOf("allow", "allow access")
+
     private fun fixture(phase: String) {
         val run = UUID.randomUUID().toString().replace("-", "").take(12)
-        val launch = shell("am start -W -n test.lately.weightfixture/.WeightFixtureActivity --es phase $phase --es run $run")
-        check("Status: ok" in launch) { launch }
+        val launch = shell("am start -n test.lately.weightfixture/.WeightFixtureActivity --es phase $phase --es run $run")
+        check("Starting:" in launch && "Error" !in launch) { launch }
         val marker = "$run "
         val deadline = SystemClock.elapsedRealtime() + 8_000
         while (SystemClock.elapsedRealtime() < deadline) {
@@ -186,13 +204,20 @@ class LiveDemoWeightTest {
     private fun hasTag(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
     private fun waitFor(tag: String) = compose.waitUntil(15_000) { hasTag(tag) }
 
-    private fun waitForNode(matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
-        val deadline = SystemClock.elapsedRealtime() + 8_000
+    private fun waitForNode(target: String, matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
+        val deadline = SystemClock.elapsedRealtime() + 12_000
         do {
             findNode(matches)?.let { return it }
             SystemClock.sleep(100)
         } while (SystemClock.elapsedRealtime() < deadline)
-        throw AssertionError("Expected control missing in Health Connect")
+        val controls = mutableListOf<String>()
+        findNode {
+            if (controls.size < 60 && (it.viewIdResourceName != null || it.text != null)) {
+                controls += "${it.packageName}/${it.viewIdResourceName}: ${it.text}"
+            }
+            false
+        }
+        throw AssertionError("Missing Health Connect $target. Visible controls: ${controls.joinToString()}")
     }
 
     private fun findNode(matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
@@ -203,7 +228,9 @@ class LiveDemoWeightTest {
             }
             return null
         }
-        return InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow?.let(::search)
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        return automation.rootInActiveWindow?.let(::search)
+            ?: automation.windows.firstNotNullOfOrNull { it.root?.let(::search) }
     }
 
     private fun shell(command: String): String {

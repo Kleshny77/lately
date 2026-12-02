@@ -76,9 +76,18 @@ def smoke(serial):
                 verify_instrumentation(serial, result, credential, {TEST_CLASS}, f"Health Connect failed: {method}")
                 print(f"Android UI verified: {method}", flush=True)
 
+            dialog_failure = None
+            try:
+                instrument("requestsWeightPermission")
+            except RuntimeError as error:
+                dialog_failure = error
+                # Keep checking the real provider when a system dialog assertion fails.
+                run_adb(serial, "shell", "pm", "grant", DEMO_PACKAGE, READ_WEIGHT)
             instrument("readsHealthConnectWeightAndRefreshes")
             run_adb(serial, "shell", "pm", "revoke", DEMO_PACKAGE, READ_WEIGHT)
             instrument("hidesWeightAfterPermissionRevocation")
+            if dialog_failure is not None:
+                raise dialog_failure
         finally:
             try:
                 if installed:
