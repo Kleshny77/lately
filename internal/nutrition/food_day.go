@@ -48,9 +48,9 @@ type FoodDayWindow struct {
 // ResolveFoodDayWindow resolves the opening and closing of the named food day.
 // The start is included and the end opens the next food day.
 func ResolveFoodDayWindow(date string, start, end FoodDayBoundaryRule) (FoodDayWindow, error) {
-	day, err := time.Parse(time.DateOnly, date)
-	if err != nil || day.Year() < 1 || day.Format(time.DateOnly) != date {
-		return FoodDayWindow{}, errors.New("invalid food day date")
+	day, err := parseFoodDayDate(date)
+	if err != nil {
+		return FoodDayWindow{}, err
 	}
 	startAt, startSource, err := resolveFoodDayBoundary(day, start)
 	if err != nil {
@@ -61,7 +61,7 @@ func ResolveFoodDayWindow(date string, start, end FoodDayBoundaryRule) (FoodDayW
 		return FoodDayWindow{}, fmt.Errorf("closing food day: %w", err)
 	}
 	if !startAt.Before(endAt) {
-		return FoodDayWindow{}, errors.New("food day boundaries must be chronological")
+		return FoodDayWindow{}, ErrFoodDayBoundaryOrder
 	}
 	return FoodDayWindow{Start: startAt.UTC(), End: endAt.UTC(), StartSource: startSource, EndSource: endSource}, nil
 }
@@ -126,11 +126,15 @@ func foodDayWallTime(day time.Time, bedtime FoodDayBedtime, location *time.Locat
 
 // FoodDaySummary reads a derived total without changing the meals or their calendar dates.
 func (s *Store) FoodDaySummary(ctx context.Context, account, date string, start, end FoodDayBoundaryRule) (FoodDayWindow, Summary, error) {
+	return summarizeFoodDay(ctx, s.db, account, date, start, end)
+}
+
+func summarizeFoodDay(ctx context.Context, db queryRower, account, date string, start, end FoodDayBoundaryRule) (FoodDayWindow, Summary, error) {
 	window, err := ResolveFoodDayWindow(date, start, end)
 	if err != nil {
 		return FoodDayWindow{}, Summary{}, err
 	}
-	summary, err := s.summarizeMeals(ctx, account, date, "consumed_at >= $2 AND consumed_at < $3",
+	summary, err := summarizeMeals(ctx, db, account, date, "consumed_at >= $2 AND consumed_at < $3",
 		ceilMealTimestamp(window.Start), ceilMealTimestamp(window.End))
 	return window, summary, err
 }

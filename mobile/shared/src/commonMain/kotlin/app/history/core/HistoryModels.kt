@@ -544,6 +544,25 @@ data class HouseholdMeasureEvidence(
 @Serializable
 data class AmountRange(val min: Long, val max: Long)
 
+@Serializable
+data class FoodDaySummary(
+    val date: String,
+    @SerialName("meal_count") val mealCount: Long,
+    @SerialName("meals_with_protein") val mealsWithProtein: Long,
+    @SerialName("known_protein_mg") val knownProteinMg: Long?,
+    @SerialName("estimated_protein_mg") val estimatedProteinMg: AmountRange? = null,
+    @SerialName("total_protein_mg") val totalProteinMg: AmountRange? = null,
+)
+
+sealed class FoodDaySummaryResult {
+    data class Loaded(val summary: FoodDaySummary) : FoodDaySummaryResult()
+    data object TimeZoneRequired : FoodDaySummaryResult()
+    data object AuthRequired : FoodDaySummaryResult()
+    data object Offline : FoodDaySummaryResult()
+    data object InvalidRequest : FoodDaySummaryResult()
+    data object Error : FoodDaySummaryResult()
+}
+
 internal val historyJson = Json { ignoreUnknownKeys = true }
 
 @Serializable

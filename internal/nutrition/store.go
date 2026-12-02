@@ -113,6 +113,9 @@ var stockLotExpirySchema string
 //go:embed schema_meal_consumed_at.sql
 var mealConsumedAtSchema string
 
+//go:embed schema_food_day.sql
+var foodDaySchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -206,7 +209,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
-			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema,
+			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, foodDaySchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -547,14 +550,18 @@ func (s *Store) History(ctx context.Context, account, id string) ([]Meal, error)
 }
 
 func (s *Store) Summary(ctx context.Context, account, date string) (Summary, error) {
-	return s.summarizeMeals(ctx, account, date, "event_date = $2::text::date", date)
+	return summarizeMeals(ctx, s.db, account, date, "event_date = $2::text::date", date)
 }
 
-func (s *Store) summarizeMeals(ctx context.Context, account, date, mealPredicate string, args ...any) (Summary, error) {
+type queryRower interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func summarizeMeals(ctx context.Context, db queryRower, account, date, mealPredicate string, args ...any) (Summary, error) {
 	result := Summary{Date: date}
 	// Round each serving before summing so the total matches the visible entries.
 	var estimatedMin, estimatedMax, totalMin, totalMax *int64
-	err := s.db.QueryRow(ctx, `WITH portions AS (
+	err := db.QueryRow(ctx, `WITH portions AS (
 		SELECT COALESCE(prepared_protein_mg, (grams::bigint*protein_mg_per_100g+50)/100) AS protein_mg,
 			(grams::bigint*protein_estimate_mg_per_100g+50)/100 AS measured_estimate, household_portion
 		FROM meals WHERE account_id=$1 AND deleted_at IS NULL AND `+mealPredicate+`

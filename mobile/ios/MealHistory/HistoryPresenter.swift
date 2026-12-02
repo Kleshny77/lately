@@ -11,6 +11,7 @@ final class HistoryPresenter {
     let habitWeek: HabitWeekDemo
     let wellbeing: WellbeingDemo
     let weight = WeightDemo()
+    private(set) var foodDayNeedsSignIn = false
     #endif
     private var state: HistoryState?
     private var requestFailed = false
@@ -77,6 +78,16 @@ final class HistoryPresenter {
         await perform { try await client.refresh() }
     }
 
+    #if DEBUG
+    func foodDaySummary(date: String) async -> FoodDaySummaryResult? {
+        let result = try? await client?.foodDaySummary(date: date)
+        if !Task.isCancelled, result is FoodDaySummaryResult.AuthRequired {
+            foodDayNeedsSignIn = true
+        }
+        return result
+    }
+    #endif
+
     @discardableResult
     func signIn(endpoint: String, credential: String) async -> Bool {
         guard !isBusy, let client else { return false }
@@ -100,6 +111,7 @@ final class HistoryPresenter {
             diary.didSignIn()
             habitWeek.didSignIn()
             wellbeing.didSignIn()
+            foodDayNeedsSignIn = false
         }
         #endif
         if isRenewing {

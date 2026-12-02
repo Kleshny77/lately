@@ -29,6 +29,20 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    /** Reads the account's food-day summary without changing the saved calendar history. */
+    suspend fun foodDaySummary(date: String): FoodDaySummaryResult =
+        serialized(onFailure = { FoodDaySummaryResult.Error }) {
+            val session = readSession() ?: return@serialized FoodDaySummaryResult.AuthRequired
+            if (parseCalendarDate(date) == null) return@serialized FoodDaySummaryResult.InvalidRequest
+            try {
+                api.foodDaySummary(session, date)
+            } catch (_: AuthenticationRequired) {
+                FoodDaySummaryResult.AuthRequired
+            } catch (_: IOException) {
+                FoodDaySummaryResult.Offline
+            }
+        }
+
     /** Reads saved diary days newest first. Pass nextBefore to request the next page. */
     suspend fun diaryDays(before: String? = null, limit: Int = 20): DiaryDaysResult =
         serialized(onFailure = { DiaryDaysResult.Error }) {
