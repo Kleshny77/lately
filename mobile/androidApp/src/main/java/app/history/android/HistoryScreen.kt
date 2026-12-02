@@ -60,6 +60,7 @@ import app.history.core.MealEntry
 import java.math.BigDecimal
 import java.text.NumberFormat
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
@@ -161,7 +162,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                     } else if (foodDay != null) {
                         TextButton(
                             onClick = presenter::reloadFoodDay,
-                            enabled = foodDay.result != null,
+                            enabled = foodDay.result != null && !foodDay.saving,
                             modifier = Modifier.testTag("food_day_refresh"),
                         ) {
                             Text(stringResource(R.string.refresh))
@@ -201,7 +202,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             habits != null -> HabitDemoScreen(content, habits, presenter)
             wellbeing != null -> WellbeingDemoScreen(content, wellbeing, presenter)
             weightOpen -> WeightDemoScreen(content)
-            foodDay != null -> FoodDayDemoScreen(content, foodDay, presenter::selectFoodDay)
+            foodDay != null -> FoodDayDemoScreen(content, foodDay, presenter)
             selected != null -> MealDetails(content, selected)
             else -> HistoryList(
                 modifier = content,
@@ -395,7 +396,7 @@ private fun HistoryList(
 }
 
 @Composable
-private fun FoodDayDemoScreen(modifier: Modifier, day: FoodDayDemoState, selectDate: (LocalDate) -> Unit) {
+private fun FoodDayDemoScreen(modifier: Modifier, day: FoodDayDemoState, presenter: HistoryViewModel) {
     val context = LocalContext.current
     Column(
         modifier.verticalScroll(rememberScrollState()).padding(16.dp),
@@ -405,12 +406,16 @@ private fun FoodDayDemoScreen(modifier: Modifier, day: FoodDayDemoState, selectD
             onClick = {
                 DatePickerDialog(
                     context,
-                    { _, year, month, dayOfMonth -> selectDate(LocalDate.of(year, month + 1, dayOfMonth)) },
+                    { _, year, month, dayOfMonth -> presenter.selectFoodDay(LocalDate.of(year, month + 1, dayOfMonth)) },
                     day.date.year,
                     day.date.monthValue - 1,
                     day.date.dayOfMonth,
-                ).apply { datePicker.maxDate = System.currentTimeMillis() }.show()
+                ).apply {
+                    datePicker.maxDate = day.lastSelectableDate.atStartOfDay(ZoneId.systemDefault())
+                        .toInstant().toEpochMilli()
+                }.show()
             },
+            enabled = !day.saving,
             modifier = Modifier.testTag("food_day_date"),
         ) { Text(displayDate(day.date.toString())) }
 
@@ -438,6 +443,7 @@ private fun FoodDayDemoScreen(modifier: Modifier, day: FoodDayDemoState, selectD
             FoodDaySummaryResult.Offline -> FoodDayStatus(R.string.food_day_offline)
             else -> FoodDayStatus(R.string.food_day_error)
         }
+        FoodDaySleepControls(day, presenter::saveFoodDaySettings, presenter::saveFoodDayBoundary)
     }
 }
 

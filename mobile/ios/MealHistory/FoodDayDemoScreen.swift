@@ -3,7 +3,7 @@ import HistoryCore
 import SwiftUI
 
 struct FoodDayDemoScreen: View {
-    private struct Request: Equatable {
+    private struct Request: Hashable {
         let day: String
         let refresh: Int
     }
@@ -11,6 +11,7 @@ struct FoodDayDemoScreen: View {
     private struct Response {
         let request: Request
         let result: FoodDaySummaryResult?
+        let context: FoodDayContextResult?
     }
 
     let presenter: HistoryPresenter
@@ -18,6 +19,8 @@ struct FoodDayDemoScreen: View {
     @State private var selection = Date.now
     @State private var refresh = 0
     @State private var response: Response?
+    @State private var isSaving = false
+    @State private var actionStatus: String?
 
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -25,17 +28,28 @@ struct FoodDayDemoScreen: View {
         return calendar
     }
 
+    private var lastSelectableDate: Date {
+        let today = Date.now
+        return calendar.date(byAdding: .day, value: 1, to: today) ?? today
+    }
+
     var body: some View {
         let request = Request(day: serverDay, refresh: refresh)
         let loading = response?.request != request
         NavigationStack {
             Form {
-                DatePicker("Дата", selection: $selection, in: ...Date.now, displayedComponents: .date)
+                DatePicker("Дата", selection: $selection, in: ...lastSelectableDate, displayedComponents: .date)
+                    .disabled(isSaving)
                     .accessibilityIdentifier("foodDay.date")
                 if loading {
                     ProgressView().accessibilityIdentifier("foodDay.loading")
                 } else {
                     summary(response?.result)
+                    sleepControls(response?.context, request: request)
+                }
+                if let actionStatus {
+                    Text(actionStatus).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("foodDay.actionStatus")
                 }
             }
             .environment(\.calendar, calendar)
@@ -44,18 +58,42 @@ struct FoodDayDemoScreen: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Готово") { dismiss() }
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Обновить", systemImage: "arrow.clockwise") { refresh += 1 }
-                        .disabled(loading || presenter.foodDayNeedsSignIn)
-                        .accessibilityIdentifier("foodDay.refresh")
+                    Button("Обновить", systemImage: "arrow.clockwise") {
+                        actionStatus = nil
+                        refresh += 1
+                    }
+                    .disabled(loading || isSaving || presenter.foodDayNeedsSignIn)
+                    .accessibilityIdentifier("foodDay.refresh")
                 }
             }
         }
+        .interactiveDismissDisabled(isSaving)
+        .onChange(of: selection) { _, _ in actionStatus = nil }
         .task(id: request) {
             let loaded = await presenter.foodDaySummary(date: request.day)
             guard !Task.isCancelled else { return }
-            response = Response(request: request, result: loaded)
+            let context = await presenter.foodDayContext(date: request.day)
+            guard !Task.isCancelled else { return }
+            response = Response(request: request, result: loaded, context: context)
+        }
+    }
+
+    @ViewBuilder
+    private func sleepControls(_ result: FoodDayContextResult?, request: Request) -> some View {
+        if let loaded = result as? FoodDayContextResult.Loaded {
+            FoodDaySleepControls(presenter: presenter, context: loaded.context, isSaving: $isSaving) { message in
+                actionStatus = message
+                refresh += 1
+            }
+            .id(request)
+        } else if !(result is FoodDayContextResult.AuthRequired) {
+            Section("Сон") {
+                Text("Не удалось открыть настройки пищевого дня.")
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 

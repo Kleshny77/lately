@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.health.READ_SLEEP" />
     <uses-permission android:name="android.permission.health.READ_WEIGHT" />
 
     <queries>
@@ -8,7 +9,7 @@
 
     <application>
         <activity
-            android:name=".WeightAccessActivity"
+            android:name=".HealthAccessActivity"
             android:exported="true">
             <intent-filter>
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
@@ -16,10 +17,10 @@
         </activity>
 
         <activity-alias
-            android:name=".WeightPermissionUsageActivity"
+            android:name=".HealthPermissionUsageActivity"
             android:exported="true"
             android:permission="android.permission.START_VIEW_PERMISSION_USAGE"
-            android:targetActivity=".WeightAccessActivity">
+            android:targetActivity=".HealthAccessActivity">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
                 <category android:name="android.intent.category.HEALTH_PERMISSIONS" />

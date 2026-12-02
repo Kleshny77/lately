@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		B1E924609FF64D739E5FA207 /* FoodDayDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48ADD23659AA41CD967AE170 /* FoodDayDemoScreen.swift */; };
+		150F27891BAF4D3BB5B6E692 /* FoodDaySleepControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B91C585F2FC4C08ACB21F95 /* FoodDaySleepControls.swift */; };
 		B1A5C8110A084F18806AAEE2 /* WeightDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */; };
 		CD2786F314EA4F26AE0FA397 /* WellbeingDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */; };
 		0D6D95C006BCCA3676DB42B6 /* DemoHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07996729293CCBE514BFF5B /* DemoHistoryTests.swift */; };
@@ -31,6 +32,7 @@
 
 /* Begin PBXFileReference section */
 		48ADD23659AA41CD967AE170 /* FoodDayDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FoodDayDemoScreen.swift; sourceTree = "<group>"; };
+		2B91C585F2FC4C08ACB21F95 /* FoodDaySleepControls.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FoodDaySleepControls.swift; sourceTree = "<group>"; };
 		67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WeightDemoScreen.swift; sourceTree = "<group>"; };
 		3FD6E1A5790544D9A9992273 /* Development.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = Development.entitlements; sourceTree = "<group>"; };
 		F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WellbeingDemoScreen.swift; sourceTree = "<group>"; };
@@ -76,6 +78,7 @@
 				F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */,
 				67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */,
 				48ADD23659AA41CD967AE170 /* FoodDayDemoScreen.swift */,
+				2B91C585F2FC4C08ACB21F95 /* FoodDaySleepControls.swift */,
 				3FD6E1A5790544D9A9992273 /* Development.entitlements */,
 				0FF13192D1FEFBD2C8353757 /* DevelopmentInfo.plist */,
 			);
@@ -240,6 +243,7 @@
 				CD2786F314EA4F26AE0FA397 /* WellbeingDemoScreen.swift in Sources */,
 				B1A5C8110A084F18806AAEE2 /* WeightDemoScreen.swift in Sources */,
 				B1E924609FF64D739E5FA207 /* FoodDayDemoScreen.swift in Sources */,
+				150F27891BAF4D3BB5B6E692 /* FoodDaySleepControls.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -361,7 +365,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = MealHistory/DevelopmentInfo.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Lately;
-				INFOPLIST_KEY_NSHealthShareUsageDescription = "Lately читает замеры веса из приложения «Здоровье», чтобы показать последнее значение и историю.";
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Lately читает замеры веса для истории и время начала сна для уточнения пищевого дня.";
 				"INFOPLIST_KEY_NSLocalNetworkUsageDescription[sdk=iphoneos*]" = "Lately подключается к демонстрационному серверу на Mac, чтобы показать тестовую историю питания.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;

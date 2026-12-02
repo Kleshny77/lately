@@ -64,7 +64,8 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           test "$(apkanalyzer manifest application-id "$apk")" = personal.lately.android.demo
           test "$(apkanalyzer manifest debuggable "$apk")" = true
-          test "$(apkanalyzer manifest permissions "$apk" | grep '^android.permission.health\.')" = android.permission.health.READ_WEIGHT
+          expected_health_permissions=$'android.permission.health.READ_SLEEP\nandroid.permission.health.READ_WEIGHT'
+          test "$(apkanalyzer manifest permissions "$apk" | grep '^android\.permission\.health\.' | LC_ALL=C sort)" = "$expected_health_permissions"
           release_manifest=mobile/androidApp/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
           grep -F 'android:usesCleartextTraffic="false"' "$release_manifest"
           grep -F 'android:networkSecurityConfig="@xml/network_security"' "$release_manifest"
