@@ -27,6 +27,7 @@ import (
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
 	"lately/internal/openfoodfacts"
+	"lately/internal/wellbeing"
 )
 
 const (
@@ -149,6 +150,10 @@ func run() error {
 	if err := diaryStore.Migrate(ctx); err != nil {
 		return errors.New("could not migrate the diary database")
 	}
+	wellbeingStore := wellbeing.NewStore(pool)
+	if err := wellbeingStore.Migrate(ctx); err != nil {
+		return errors.New("could not migrate the wellbeing database")
+	}
 	if devAccount != "" {
 		if err := store.EnsureAccount(ctx, devAccount); err != nil {
 			return errors.New("could not prepare the development account")
@@ -156,7 +161,7 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	sessions := accounts.NewService(pool, verifier, devAccount)
-	mux.Handle("/", httpapi.NewHandlerWithDiary(store, sessions, habitStore, diaryStore, externalNutrients...))
+	mux.Handle("/", httpapi.NewHandlerWithWellbeing(store, sessions, habitStore, diaryStore, wellbeingStore, externalNutrients...))
 	if telegramVerifier != nil {
 		mux.Handle(httpapi.TelegramLinkPath, httpapi.NewTelegramLinkHandler(sessions, telegramVerifier))
 	}
