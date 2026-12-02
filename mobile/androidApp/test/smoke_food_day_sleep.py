@@ -279,6 +279,11 @@ def report_probe(serial, port, credential, request, token, date, target, label, 
           f"feedback={active.get('feedback')!r}, after={after_press}", flush=True)
     if after_press != after_read:
         failures.append(f"{label}: confirmed invalid boundary via screen")
+    if label.startswith("nap/"):
+        if passive.get("empty_night") != "true" or passive.get("candidates") != "":
+            failures.append(f"{label}: did not show a successfully read night with no main sleep")
+        if active.get("empty_night") != "true" or active.get("action") != "unavailable":
+            failures.append(f"{label}: sleep confirmation was not excluded after reading a day nap")
     return passive, after_press
 
 

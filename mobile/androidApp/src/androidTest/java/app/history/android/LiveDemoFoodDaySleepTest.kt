@@ -135,6 +135,11 @@ class LiveDemoFoodDaySleepTest {
             readStatus != string(R.string.food_day_sleep_provider_required)) {
             "Health Connect test access failed: $readStatus"
         }
+        val emptyNight = readStatus == string(R.string.food_day_sleep_empty)
+        if (emptyNight) {
+            check(candidates.isEmpty()) { "An empty night unexpectedly offered a sleep candidate." }
+            node("food_day_sleep_confirm").assertDoesNotExist()
+        }
         var action = "not_requested"
         if (press) {
             val index = candidates.indexOfFirst { it.contains(target) }
@@ -156,6 +161,7 @@ class LiveDemoFoodDaySleepTest {
         val result = Bundle().apply {
             putString("sleep_probe_candidates", candidates.joinToString("|"))
             putString("sleep_probe_read_status", readStatus)
+            putString("sleep_probe_empty_night", emptyNight.toString())
             putString("sleep_probe_action", action)
             putString("sleep_probe_saved", text("food_day_sleep_saved").orEmpty())
             putString("sleep_probe_feedback", text("food_day_save_status").orEmpty())
