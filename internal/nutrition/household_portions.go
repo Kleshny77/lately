@@ -198,7 +198,7 @@ func (s *Store) CreateHouseholdMeal(ctx context.Context, account, operation stri
 		estimate := estimateHouseholdPortion(portion, protein)
 		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
 			(account_id, name, event_date, protein_mg_per_100g, composition_version_id, household_portion)
-			VALUES ($1,$2,$3::text::date,$4,$5,$6) RETURNING `+householdMealColumns+absentMealProductColumns,
+			VALUES ($1,$2,$3::text::date,$4,$5,$6) RETURNING `+householdMealColumns+absentMealProductColumns+absentMealConsumedAtColumn,
 			account, input.Name, input.Date, protein, version, estimate))
 	})
 	if err != nil {

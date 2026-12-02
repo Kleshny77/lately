@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 31
+const latestNutritionTestSchema = 32
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -68,7 +68,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		householdPortionsSchema, packageReadingsSchema, nutrientSearchSchema, externalNutrientSearchSchema,
 		manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
-		mcpDiaryGrantSchema, stockMealTimingSchema,
+		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -85,6 +85,63 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	return pool
+}
+
+func TestUpgradeMealConsumedAtPreservesOldOperations(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 31)
+	store := NewStore(pool)
+	const account = "legacy-account"
+	const operation = "legacy-create"
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	input := CreateMeal{Name: "Legacy meal", Date: "2024-04-04", Grams: 100}
+	before, err := store.Create(ctx, account, operation, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const legacyBody = `{"name":"Legacy meal","date":"2024-04-04","grams":100,"protein_mg_per_100g":null}`
+	expectedDigest := sha256.Sum256([]byte("create_meal\n" + legacyBody))
+	var fingerprint []byte
+	var hasConsumedAt bool
+	if err := pool.QueryRow(ctx, `SELECT fingerprint, response ? 'consumed_at' FROM meal_operations
+		WHERE account_id=$1 AND operation_id=$2`, account, operation).Scan(&fingerprint, &hasConsumedAt); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fingerprint, expectedDigest[:]) || hasConsumedAt {
+		t.Fatal("old operation no longer matches the original JSON contract")
+	}
+
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.Snapshot(ctx, account)
+	if err != nil || snapshot.Cursor != 1 || len(snapshot.Meals) != 1 ||
+		!reflect.DeepEqual(snapshot.Meals[0], before) || snapshot.Meals[0].ConsumedAt != nil {
+		t.Fatalf("legacy meal after migration = %+v, %v", snapshot, err)
+	}
+	replayed, err := store.Create(ctx, account, operation, input)
+	if err != nil || !reflect.DeepEqual(replayed, before) {
+		t.Fatalf("legacy operation replay = %+v, %v", replayed, err)
+	}
+	var mealCount, cursor int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM meals WHERE account_id=$1), sync_cursor
+		FROM accounts WHERE id=$1`, account).Scan(&mealCount, &cursor); err != nil {
+		t.Fatal(err)
+	}
+	if mealCount != 1 || cursor != 1 {
+		t.Fatalf("legacy replay wrote an extra meal or change: %d, %d", mealCount, cursor)
+	}
+}
+
+// Seed the correction using the columns available before the consumption-time migration.
+func correctPortionBeforeConsumedAt(ctx context.Context, store *Store, account, operation, id string, input CorrectPortion) (Meal, error) {
+	return store.applyWithRevisionTranscript(ctx, account, operation, "correct_portion/"+id, input, syncUpsert, input.VoiceTranscript, func(tx pgx.Tx) (Meal, error) {
+		return readMeal(tx.QueryRow(ctx, `UPDATE meals SET grams=$4, household_portion=NULL, revision=revision+1
+			WHERE account_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL AND prepared_batch_id IS NULL RETURNING `+productMealColumns+absentMealConsumedAtColumn,
+			account, id, input.Revision, input.Grams))
+	})
 }
 
 func TestUpgradeMCPDiaryGrantFromVersionTwentyEight(t *testing.T) {
@@ -160,7 +217,7 @@ func snapshotMigrationData(t *testing.T, pool *pgxpool.Pool) map[string]string {
 	// Compare historical meal rows without fields introduced by later migrations.
 	var meals string
 	err = pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data), '[]')::text FROM (
-		SELECT to_jsonb(m) - ARRAY['product_id','protein_estimate_mg_per_100g','protein_estimate_source_url','voice_transcript'] AS row_data
+		SELECT to_jsonb(m) - ARRAY['product_id','protein_estimate_mg_per_100g','protein_estimate_source_url','voice_transcript','consumed_at'] AS row_data
 		FROM meals AS m
 	) projected`).Scan(&meals)
 	if err != nil {
