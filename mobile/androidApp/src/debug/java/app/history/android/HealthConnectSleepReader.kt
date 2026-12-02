@@ -43,9 +43,12 @@ internal class HealthConnectSleepReader(private val context: Context) {
         val client = HealthConnectClient.getOrCreate(context)
         if (readPermission !in client.permissionController.getGrantedPermissions()) return SleepReadResult.AccessNeeded
 
-        val start = date.minusDays(1).atTime(LocalTime.NOON).atZone(zone).toInstant()
+        val previousDate = date.minusDays(1)
+        val start = previousDate.atTime(LocalTime.NOON).atZone(zone).toInstant()
         val end = date.atTime(LocalTime.NOON).atZone(zone).toInstant()
-        if (start >= end) return SleepReadResult.Loaded(emptyList())
+        val nightStart = previousDate.atTime(22, 0).atZone(zone).toInstant()
+        val nightEnd = date.atTime(5, 0).atZone(zone).toInstant()
+        if (start >= end || nightStart >= nightEnd) return SleepReadResult.Loaded(emptyList())
 
         val starts = sortedSetOf<Instant>()
         val seenPages = mutableSetOf<String>()
@@ -60,13 +63,7 @@ internal class HealthConnectSleepReader(private val context: Context) {
                 ),
             )
             for (record in page.records) {
-                val onset = if (record.stages.isEmpty()) {
-                    record.startTime
-                } else {
-                    // A tracked session can start before the first actual sleep stage.
-                    record.stages.asSequence().filter { it.stage in asleepStages }.minOfOrNull { it.startTime }
-                        ?: continue
-                }
+                val onset = record.nightSleepOnset(nightStart, nightEnd) ?: continue
                 if (onset >= start && onset < end && onset < record.endTime) starts.add(onset)
             }
             pageToken = page.pageToken?.takeUnless { it.isEmpty() }
@@ -79,11 +76,23 @@ internal class HealthConnectSleepReader(private val context: Context) {
 
     companion object {
         val readPermission: String = HealthPermission.getReadPermission(SleepSessionRecord::class)
-        private val asleepStages = setOf(
-            SleepSessionRecord.STAGE_TYPE_SLEEPING,
-            SleepSessionRecord.STAGE_TYPE_LIGHT,
-            SleepSessionRecord.STAGE_TYPE_DEEP,
-            SleepSessionRecord.STAGE_TYPE_REM,
-        )
     }
+}
+
+private val asleepStageTypes = setOf(
+    SleepSessionRecord.STAGE_TYPE_SLEEPING,
+    SleepSessionRecord.STAGE_TYPE_LIGHT,
+    SleepSessionRecord.STAGE_TYPE_DEEP,
+    SleepSessionRecord.STAGE_TYPE_REM,
+)
+
+internal fun SleepSessionRecord.nightSleepOnset(nightStart: Instant, nightEnd: Instant): Instant? {
+    if (stages.isEmpty()) {
+        return startTime.takeIf { it < nightEnd && endTime > nightStart }
+    }
+
+    val sleepStages = stages.filter { it.stage in asleepStageTypes }
+    if (sleepStages.none { it.startTime < nightEnd && it.endTime > nightStart }) return null
+    // The overlap qualifies the session. Its onset can be earlier than the night window.
+    return sleepStages.minOf { it.startTime }
 }
