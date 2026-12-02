@@ -25,6 +25,7 @@ on:
           - wellbeing
           - weight
           - sleep
+          - sleep-negative
 
 permissions:
   contents: read
@@ -120,19 +121,22 @@ jobs:
                 fi
               fi
             fi
-            if [[ "$DEMO_SCOPE" == sleep ]]; then
+            if [[ "$DEMO_SCOPE" == sleep* ]]; then
               timeout 10 adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
             fi
             kill "$emulator_pid" 2>/dev/null || true
             wait "$emulator_pid" 2>/dev/null || true
-            if [[ "$DEMO_SCOPE" == sleep ]]; then
+            if [[ "$DEMO_SCOPE" == sleep* ]]; then
+              local devices shutdown_verified=false
               for attempt in {1..10}; do
-                if ! timeout 5 adb devices | grep -q '^emulator-5554[[:space:]]'; then
+                if devices=$(timeout 5 adb devices 2>/dev/null) &&
+                    ! grep -q '^emulator-5554[[:space:]]' <<< "$devices"; then
+                  shutdown_verified=true
                   break
                 fi
                 sleep 1
               done
-              if kill -0 "$emulator_pid" 2>/dev/null || timeout 5 adb devices | grep -q '^emulator-5554[[:space:]]'; then
+              if kill -0 "$emulator_pid" 2>/dev/null || [[ "$shutdown_verified" != true ]]; then
                 echo 'Emulator emulator-5554 did not shut down.' >&2
                 if [[ "$status" == 0 ]]; then
                   status=1
@@ -169,6 +173,10 @@ jobs:
           fi
           if [[ "$DEMO_SCOPE" == sleep ]]; then
             python3 -u -B mobile/androidApp/test/smoke_food_day_sleep.py
+            exit
+          fi
+          if [[ "$DEMO_SCOPE" == sleep-negative ]]; then
+            python3 -u -B mobile/androidApp/test/smoke_food_day_sleep.py --negative
             exit
           fi
           for attempt in {1..60}; do

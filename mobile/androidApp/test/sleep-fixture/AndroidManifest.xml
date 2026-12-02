@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.lately.sleepfixture">
     <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.health.WRITE_SLEEP" />
+    <uses-permission android:name="android.permission.health.READ_SLEEP" />
     <application android:label="Sleep fixture" android:allowBackup="false">
         <activity
             android:name=".SleepFixtureActivity"

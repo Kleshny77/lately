@@ -2,10 +2,11 @@
 """Check the real Android food-day screen and account totals with synthetic sleep."""
 
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -68,27 +69,31 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def write_system_sleep(serial, date, phase):
+def write_system_sleep(serial, date, phase, **times):
     run = secrets.token_hex(6)
+    extras = [component for key, value in times.items() for component in ("--es", key, utc(value))]
     result = run_adb(serial, "shell", "am", "start", "-n", f"{FIXTURE_PACKAGE}/.SleepFixtureActivity",
-                     "--es", "date", str(date), "--es", "phase", phase, "--es", "run", run)
+                     "--es", "date", str(date), "--es", "phase", phase, "--es", "run", run, *extras)
     require("Error" not in result, "The synthetic Health Connect activity did not launch.")
     deadline = monotonic() + 10
     while monotonic() < deadline:
         for line in run_adb(serial, "logcat", "-d", "-s", "LatelySleepFixture:I").splitlines():
             if marker := line.partition(run + " ")[2]:
-                require(marker == "OK", f"System Health Connect fixture {phase}: {marker}")
-                return
+                require(marker == "OK" or marker.startswith("OK ["),
+                        f"System Health Connect fixture {phase}: {marker}")
+                return marker
         sleep(0.1)
     raise RuntimeError(f"No response from the synthetic Health Connect fixture for {phase}.")
 
 
-def instrument(serial, port, credential, date, phase):
+def instrument(serial, port, credential, date, phase, target=None):
     print(f"Android UI phase: {phase}", flush=True)
     result = adb(serial, "shell", "am", "instrument", "-w", "-r", "-e", "class", TEST_CLASS,
                  "-e", "sleep_origin", f"http://10.0.2.2:{port}", "-e", "sleep_credential", credential,
-                 "-e", "sleep_date", str(date), "-e", "sleep_phase", phase, RUNNER, timeout=160)
+                 "-e", "sleep_date", str(date), "-e", "sleep_phase", phase,
+                 "-e", "sleep_probe_target", target or "unused", RUNNER, timeout=160)
     verify_instrumentation(serial, result, credential, {TEST_CLASS}, f"Android food-day UI failed: {phase}")
+    return dict(re.findall(r"^INSTRUMENTATION_STATUS: sleep_probe_(\w+)=(.*)$", result.stdout, re.M))
 
 
 def check_scenarios(serial, demo, app):
@@ -138,7 +143,108 @@ def check_scenarios(serial, demo, app):
               "original meals and calendar unchanged.", flush=True)
 
 
-def smoke(serial):
+
+def utc(value):
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def grant_cutoff(serial):
+    start = int(run_adb(serial, "shell", "date", "+%s"))
+    run_adb(serial, "shell", "pm", "grant", DEMO_PACKAGE, READ_SLEEP)
+    end = int(run_adb(serial, "shell", "date", "+%s")) + 1
+    return tuple(datetime.fromtimestamp(epoch, ZONE) - timedelta(days=30) for epoch in (start, end))
+
+
+def historical_pair(cutoff):
+    first_cutoff, last_cutoff = cutoff
+    date = first_cutoff.date()
+    if first_cutoff.time() >= time(12):
+        date += timedelta(days=1)
+    start = datetime.combine(date - timedelta(days=1), time(12), ZONE)
+    end = datetime.combine(date, time(12), ZONE)
+    # Keep both main-sleep-length fixtures inside one query window and off the cutoff.
+    earlier_end = first_cutoff.replace(second=0, microsecond=0) - timedelta(minutes=15)
+    earlier = max(start + timedelta(minutes=5), earlier_end - timedelta(hours=4))
+    later = last_cutoff.replace(second=0, microsecond=0) + timedelta(minutes=16)
+    later_end = min(end - timedelta(minutes=5), later + timedelta(hours=4))
+    require(start <= earlier <= earlier_end - timedelta(hours=2) < earlier_end < first_cutoff
+            <= last_cutoff < later <= later_end - timedelta(hours=2) < later_end < end,
+            "Grant fell too close to the query window boundary for two plausible main-sleep records.")
+    return date, earlier, earlier_end, later, later_end
+
+
+def report_probe(serial, port, credential, request, token, date, target, label, failures):
+    route = f"/v1/nutrition/food-day-boundaries/{date}"
+    before = request("GET", route, 200, token=token)
+    passive = instrument(serial, port, credential, date, "probe-read", target)
+    after_read = request("GET", route, 200, token=token)
+    require(passive.get("action") == "not_requested", "No result was emitted for the passive screen read.")
+    print(f"{label} passive: candidates={passive.get('candidates')!r}, status={passive.get('read_status')!r}, "
+          f"before={before}, after={after_read}", flush=True)
+    if after_read != before:
+        failures.append(f"{label}: passive read changed saved boundary")
+    active = instrument(serial, port, credential, date, "probe-press", target)
+    after_press = request("GET", route, 200, token=token)
+    require(active.get("action") in {"unavailable", "disabled", "pressed"},
+            "No result was emitted for the confirm/correct attempt.")
+    print(f"{label} active: candidates={active.get('candidates')!r}, action={active.get('action')}, "
+          f"feedback={active.get('feedback')!r}, after={after_press}", flush=True)
+    if after_press != after_read:
+        failures.append(f"{label}: confirmed invalid boundary via screen")
+    return passive, after_press
+
+
+def check_negative_scenarios(serial, demo):
+    port, _, credential, _ = demo.start_backend(wal_segment_size_mb=1)
+    request = demo.request_for(port)
+    token = sign_in(request, credential, expected_account="local-development")
+    request("PUT", "/v1/nutrition/food-day-settings", 200,
+            {"time_zone": ZONE.key, "bedtime": None}, token)
+    cutoff = grant_cutoff(serial)
+    failures = []
+    for case in ("nap", "partial-history"):
+        try:
+            if case == "nap":
+                date = cutoff[1].date() + timedelta(days=29)
+                ground_truth = write_system_sleep(serial, date, "nap")
+                target = "15:00"
+                print(f"Nap fixture: verified provider insert ({ground_truth}), "
+                      f"20 minutes at {date - timedelta(days=1)} {target} Moscow, within the app query.", flush=True)
+            else:
+                date, earlier, earlier_end, later, later_end = historical_pair(cutoff)
+                ground_truth = write_system_sleep(serial, date, "partial", earlier=earlier, earlier_end=earlier_end,
+                                                  later=later, later_end=later_end)
+                require(ground_truth.startswith("OK ["), "Writer did not independently verify both historical records.")
+                target = later.strftime("%H:%M")
+                print(f"Partial-history fixture: grant cutoff between {utc(cutoff[0])} and {utc(cutoff[1])}; "
+                      f"writer independently read both records {ground_truth}; screen date {date}, "
+                      f"old {earlier.strftime('%H:%M')}-{earlier_end.strftime('%H:%M')}, "
+                      f"newer {target}-{later_end.strftime('%H:%M')} Moscow.", flush=True)
+
+            passive, stored = report_probe(serial, port, credential, request, token, date, target,
+                                           f"{case}/no-boundary", failures)
+            if case == "partial-history" and earlier.strftime("%H:%M") in passive.get("candidates", ""):
+                failures.append("partial-history: screen exposed the older record, so historical clipping was not established")
+            if case == "partial-history" and target not in passive.get("candidates", ""):
+                message = "partial-history: screen did not show the retained record, so clipping is inconclusive"
+                failures.append(message)
+                print(message + "; consult the emitted UI status.", flush=True)
+            proven_onset = datetime.combine(date, time(2, 19), ZONE)
+            if proven_onset.strftime("%H:%M") == target:
+                proven_onset += timedelta(minutes=1)
+            request("PUT", f"/v1/nutrition/food-day-boundaries/{date}", 200, {
+                "revision": stored["revision"], "starts_at": utc(proven_onset), "time_zone": ZONE.key,
+            }, token)
+            report_probe(serial, port, credential, request, token, date, target, f"{case}/existing-boundary", failures)
+        except Exception as error:
+            report = str(error).replace(credential, "[temporary demo key]")
+            failures.append(f"{case}: probe incomplete: {report}")
+            print(f"{case}: probe incomplete: {report}", flush=True)
+    if failures:
+        raise RuntimeError("Android sleep acceptance: " + "; ".join(failures))
+    print("Both cases preserved exact boundaries after passive and attempted explicit saves.", flush=True)
+
+def smoke(serial, negative=False):
     require_emulator(serial)
     require(int(run_adb(serial, "shell", "getprop", "ro.build.version.sdk")) >= 34,
             "An emulator with the system Health Connect provider is required.")
@@ -150,8 +256,12 @@ def smoke(serial):
             run_adb(serial, "install", str(apk))
             installed = True
             run_adb(serial, "shell", "pm", "grant", FIXTURE_PACKAGE, WRITE_SLEEP)
-            # This fresh emulator has no read grant during the first screen check.
-            check_scenarios(serial, demo, DEMO_PACKAGE)
+            if negative:
+                run_adb(serial, "shell", "pm", "grant", FIXTURE_PACKAGE, READ_SLEEP)
+                check_negative_scenarios(serial, demo)
+            else:
+                # This fresh emulator has no read grant during the first screen check.
+                check_scenarios(serial, demo, DEMO_PACKAGE)
         finally:
             try:
                 if installed:
@@ -164,4 +274,6 @@ def smoke(serial):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", default="emulator-5554")
-    smoke(parser.parse_args().serial)
+    parser.add_argument("--negative", action="store_true")
+    args = parser.parse_args()
+    smoke(args.serial, negative=args.negative)

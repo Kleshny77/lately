@@ -1,6 +1,7 @@
 package app.history.android
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -62,6 +63,10 @@ class LiveDemoFoodDaySleepTest {
             click("food_day_open")
             val localToday = LocalDate.now()
             selectDate(localToday, date)
+            if (phase.startsWith("probe-")) {
+                probeRead(phase == "probe-press", checkNotNull(args.getString("sleep_probe_target")))
+                return@use
+            }
             when (phase) {
                 "before" -> {
                     waitFor("account time zone") { hasTag("food_day_time_zone") }
@@ -101,6 +106,57 @@ class LiveDemoFoodDaySleepTest {
         }
     }
 
+    private fun probeRead(press: Boolean, target: String) {
+        waitFor("sleep read panel") { enabled("food_day_sleep_read") }
+        val savedBefore = text("food_day_sleep_saved")
+        click("food_day_sleep_read")
+        waitFor("sleep read completes") {
+            hasTag("food_day_sleep_candidate_0") || text("food_day_sleep_status")?.let {
+                it != string(R.string.food_day_sleep_loading)
+            } == true
+        }
+        val candidates = buildList {
+            var index = 0
+            while (true) {
+                val value = text("food_day_sleep_candidate_$index") ?: break
+                add(value)
+                index++
+            }
+        }
+        val readStatus = text("food_day_sleep_status").orEmpty()
+        check(readStatus != string(R.string.food_day_sleep_access_needed) &&
+            readStatus != string(R.string.food_day_sleep_unavailable) &&
+            readStatus != string(R.string.food_day_sleep_provider_required)) {
+            "Health Connect test access failed: $readStatus"
+        }
+        var action = "not_requested"
+        if (press) {
+            val index = candidates.indexOfFirst { it.contains(target) }
+            action = "unavailable"
+            if (index >= 0) {
+                click("food_day_sleep_candidate_$index")
+                if (enabled("food_day_sleep_confirm")) {
+                    click("food_day_sleep_confirm")
+                    action = "pressed"
+                    waitFor("attempted boundary save completes") {
+                        text("food_day_sleep_saved")?.let { it != savedBefore } == true ||
+                            hasTag("food_day_save_status")
+                    }
+                } else {
+                    action = "disabled"
+                }
+            }
+        }
+        val result = Bundle().apply {
+            putString("sleep_probe_candidates", candidates.joinToString("|"))
+            putString("sleep_probe_read_status", readStatus)
+            putString("sleep_probe_action", action)
+            putString("sleep_probe_saved", text("food_day_sleep_saved").orEmpty())
+            putString("sleep_probe_feedback", text("food_day_save_status").orEmpty())
+        }
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, result)
+    }
+
     private fun selectSleep(time: String, action: Int) {
         click("food_day_sleep_read")
         assertTextContains("food_day_sleep_candidate_0", time)
@@ -128,14 +184,16 @@ class LiveDemoFoodDaySleepTest {
         assertText("food_day_date", current.format(dateLabel))
         if (current == target) return
         click("food_day_date")
-        val currentMonth = YearMonth.from(current)
+        var currentMonth = YearMonth.from(current)
         val targetMonth = YearMonth.from(target)
-        if (currentMonth != targetMonth) {
-            check(currentMonth.minusMonths(1) == targetMonth)
+        check(targetMonth <= currentMonth && targetMonth >= currentMonth.minusMonths(2))
+        while (currentMonth != targetMonth) {
             pressNative("previous month") {
                 it.viewIdResourceName == "android:id/prev" ||
                     it.contentDescription?.toString()?.equals("Previous month", ignoreCase = true) == true
             }
+            InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(300, 5_000)
+            currentMonth = currentMonth.minusMonths(1)
         }
         val descriptions = listOf("dd MMMM yyyy", "d MMMM yyyy", "MMMM d, yyyy", "EEEE, MMMM d, yyyy")
             .map { target.format(DateTimeFormatter.ofPattern(it, locale)) }.toSet()
