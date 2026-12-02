@@ -8,6 +8,7 @@ struct FoodDaySleepControls: View {
         case waiting
         case loading
         case unavailable
+        case unsupportedHistoryAccess
         case loaded([Date])
         case failed
     }
@@ -31,12 +32,15 @@ struct FoodDaySleepControls: View {
     @Binding var isSaving: Bool
     let reload: (String) -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var zoneText: String
     @State private var bedtimeText: String
     @State private var sleepState: SleepState = .waiting
-    @State private var searches = 0
+    @State private var searchID: UUID?
+    @State private var startedSearch: UUID?
     @State private var selectedSleep: Date?
     @State private var pendingWrite: Write?
+    @State private var writing = false
     @State private var presentedError: String?
 
     init(presenter: HistoryPresenter, context: FoodDayContext, isSaving: Binding<Bool>,
@@ -72,8 +76,12 @@ struct FoodDaySleepControls: View {
                     .accessibilityIdentifier("foodDay.writeError")
             }
         }
-        .task(id: searches) { await readRequestedSleep() }
-        .task(id: pendingWrite) { await writeRequestedChange() }
+        .task(id: searchID) { [searchID] in await readRequestedSleep(searchID) }
+        .task(id: pendingWrite) { [pendingWrite] in await writeRequestedChange(pendingWrite) }
+        .onChange(of: scenePhase) { _, phase in
+            // HealthKit's own permission sheet can make the scene inactive.
+            if phase == .background { invalidateSleepSelection() }
+        }
     }
 
     private var settings: some View {
@@ -110,7 +118,8 @@ struct FoodDaySleepControls: View {
             Button("Посмотреть сон в «Здоровье»") {
                 sleepState = .loading
                 selectedSleep = nil
-                searches += 1
+                presentedError = nil
+                searchID = UUID()
             }
             .disabled(savedTimeZone == nil || settingsChanged || reading)
             .accessibilityIdentifier("foodDay.readSleep")
@@ -132,6 +141,8 @@ struct FoodDaySleepControls: View {
             ProgressView().accessibilityIdentifier("foodDay.sleepLoading")
         case .unavailable:
             sleepStatus("«Здоровье» недоступно на этом устройстве.")
+        case .unsupportedHistoryAccess:
+            sleepStatus("В этой сборке нельзя проверить глубину доступа к истории сна на этой версии iOS.")
         case .failed:
             sleepStatus("Не удалось прочитать записи сна.")
         case .loaded(let candidates):
@@ -162,20 +173,53 @@ struct FoodDaySleepControls: View {
         Text(message).foregroundStyle(.secondary).accessibilityIdentifier("foodDay.sleepStatus")
     }
 
-    private func readRequestedSleep() async {
-        guard !Task.isCancelled, searches > 0, let zone = savedTimeZone else { return }
+    private func readRequestedSleep(_ id: UUID?) async {
+        guard !Task.isCancelled, let id, searchID == id, startedSearch != id, let zone = savedTimeZone else { return }
+        startedSearch = id
         guard HKHealthStore.isHealthDataAvailable() else {
             sleepState = .unavailable
             return
         }
         do {
-            let candidates = try await HealthKitSleepReader().starts(for: context.boundary.date, in: zone)
-            guard !Task.isCancelled else { return }
+            let reader = HealthKitSleepReader()
+            try await reader.requestReadAccess()
+            try Task.checkCancellation()
+            let candidates = try await reader.starts(for: context.boundary.date, in: zone)
+            guard !Task.isCancelled, searchID == id else { return }
             sleepState = .loaded(candidates)
+        } catch HealthKitSleepReader.ReadError.unsupportedHistoryAccess {
+            guard !Task.isCancelled, searchID == id else { return }
+            sleepState = .unsupportedHistoryAccess
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, searchID == id else { return }
             sleepState = .failed
         }
+    }
+
+    private func invalidateSleepSelection() {
+        searchID = nil
+        selectedSleep = nil
+        sleepState = .waiting
+    }
+
+    private func canConfirm(_ selected: Date) -> Bool {
+        !Task.isCancelled && scenePhase == .active && selectedSleep == selected
+    }
+
+    private func selectionIsCurrent(_ selected: Date) async -> Bool {
+        guard canConfirm(selected), let zone = savedTimeZone else { return false }
+        do {
+            let candidates = try await HealthKitSleepReader().starts(for: context.boundary.date, in: zone)
+            guard canConfirm(selected) else { return false }
+            if candidates.contains(selected) { return true }
+            invalidateSleepSelection()
+            presentedError = "Выбранное начало больше недоступно. Перечитайте записи сна."
+        } catch {
+            guard canConfirm(selected) else { return false }
+            invalidateSleepSelection()
+            presentedError = "Не удалось перепроверить сон. Прочитайте записи снова."
+        }
+        return false
     }
 
     private func begin(_ write: Write) {
@@ -185,11 +229,13 @@ struct FoodDaySleepControls: View {
         pendingWrite = write
     }
 
-    private func writeRequestedChange() async {
-        guard !Task.isCancelled, let write = pendingWrite else { return }
+    private func writeRequestedChange(_ write: Write?) async {
+        guard !Task.isCancelled, let write, pendingWrite == write, !writing else { return }
+        writing = true
         defer {
             isSaving = false
             pendingWrite = nil
+            writing = false
         }
 
         let result: FoodDayContextResult?
@@ -197,10 +243,8 @@ struct FoodDaySleepControls: View {
         case let .settings(zone, bedtime):
             result = await presenter.saveFoodDaySettings(context: context, timeZone: zone, bedtime: bedtime)
         case let .confirm(date):
-            let formatter = ISO8601DateFormatter()
-            formatter.timeZone = .gmt
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            result = await presenter.saveFoodDayBoundary(context: context, startsAt: formatter.string(from: date))
+            guard await selectionIsCurrent(date) else { return }
+            result = await presenter.saveFoodDayBoundary(context: context, startsAt: boundaryTimestamp(date))
         case .revoke:
             result = await presenter.saveFoodDayBoundary(context: context, startsAt: nil)
         }
@@ -224,6 +268,18 @@ struct FoodDaySleepControls: View {
         default:
             reload("Сервер не подтвердил изменение. Проверьте текущую границу и настройки.")
         }
+    }
+
+    private func boundaryTimestamp(_ date: Date) -> String {
+        let interval = date.timeIntervalSinceReferenceDate
+        let seconds = interval.rounded(.down)
+        let microseconds = Int(((interval - seconds) * 1_000_000).rounded(.up))
+        let wholeDate = Date(timeIntervalSinceReferenceDate: seconds + Double(microseconds / 1_000_000))
+        let fraction = String(format: "%06d", Int32(microseconds % 1_000_000))
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = .gmt
+        let wholeTimestamp = formatter.string(from: wholeDate)
+        return "\(wholeTimestamp.dropLast()).\(fraction)Z"
     }
 
     private func boundaryLabel(_ raw: String) -> String {
@@ -255,6 +311,11 @@ private struct HealthKitSleepReader {
     private let type = HKCategoryType(.sleepAnalysis)
     private let maximumSamples = 512
 
+    func requestReadAccess() async throws {
+        try ensureHistoryAccessCanBeChecked()
+        try await store.requestAuthorization(toShare: [], read: [type])
+    }
+
     func starts(for day: String, in zone: TimeZone) async throws -> [Date] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
@@ -265,12 +326,14 @@ private struct HealthKitSleepReader {
             throw ReadError.invalidDate
         }
 
-        try await store.requestAuthorization(toShare: [], read: [type])
-        try Task.checkCancellation()
+        try ensureHistoryAccessCanBeChecked()
         let now = Date.now
         guard start < now else { return [] }
 
-        let window = HKQuery.predicateForSamples(withStart: start, end: min(end, now), options: .strictStartDate)
+        // Include stages touching the opening boundary so a continuous episode keeps its earlier onset.
+        let queryStart = start.addingTimeInterval(-1)
+        guard store.earliestPermittedSampleDate() <= queryStart else { throw ReadError.incompleteWindow }
+        let window = HKQuery.predicateForSamples(withStart: queryStart, end: min(end, now), options: [])
         let query = HKSampleQueryDescriptor(
             predicates: [.categorySample(type: type, predicate: window)],
             sortDescriptors: [SortDescriptor(\.startDate)],
@@ -291,7 +354,14 @@ private struct HealthKitSleepReader {
                 endsBySource[source] = sample.endDate
             }
         }
-        return candidates.sorted()
+        return candidates.filter { $0 >= start && $0 < end }.sorted()
+    }
+
+    private func ensureHistoryAccessCanBeChecked() throws {
+        if #available(iOS 27.0, *) {
+            // SDK 26.5 lacks earliestAuthorizedSampleDate. iOS 27 can hide the start of a sleep episode.
+            throw ReadError.unsupportedHistoryAccess
+        }
     }
 
     private func isAsleep(_ sample: HKCategorySample) -> Bool {
@@ -301,9 +371,10 @@ private struct HealthKitSleepReader {
         }
     }
 
-    private enum ReadError: Error {
+    enum ReadError: Error {
         case invalidDate
         case incompleteWindow
+        case unsupportedHistoryAccess
     }
 }
 #endif
