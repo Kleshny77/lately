@@ -180,7 +180,12 @@ class DiaryRelay:
 @contextmanager
 def diary_relay(backend_port, *, scenario="read"):
     relay = DiaryRelay(backend_port, scenario=scenario)
+    with serve_demo_relay(relay.handle, relay.release.set) as port:
+        yield port, relay
 
+
+@contextmanager
+def serve_demo_relay(handle, release):
     class Handler(BaseHTTPRequestHandler):
         def respond(self, code, data=b"", content_type=None, *, truncate=False):
             self.send_response(code)
@@ -195,7 +200,7 @@ def diary_relay(backend_port, *, scenario="read"):
                 self.close_connection = True
 
         def handle_request(self):
-            relay.handle(self)
+            handle(self)
 
         do_GET = do_POST = do_PUT = do_DELETE = handle_request
 
@@ -206,8 +211,8 @@ def diary_relay(backend_port, *, scenario="read"):
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            yield server.server_port, relay
+            yield server.server_port
         finally:
-            relay.release.set()
+            release()
             server.shutdown()
             worker.join()

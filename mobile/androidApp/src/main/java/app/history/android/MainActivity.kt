@@ -18,12 +18,13 @@ import app.history.core.PlatformHistory
 import java.time.LocalDate
 
 private const val habitDemoTodayExtra = "app.history.android.HABIT_DEMO_TODAY"
+private const val wellbeingDemoDateExtra = "lately.debug.wellbeing.date"
 
 class MainActivity : ComponentActivity() {
     private val presenter by viewModels<HistoryViewModel> {
         viewModelFactory {
             initializer {
-                val fixedHabitToday = debugHabitToday()
+                val fixedHabitToday = debugDate(habitDemoTodayExtra)
                 HistoryViewModel(
                     PlatformHistory().create(
                         databasePath = noBackupFilesDir.resolve("meal-history.sqlite").absolutePath,
@@ -31,6 +32,7 @@ class MainActivity : ComponentActivity() {
                         allowLocalHttp = BuildConfig.DEBUG,
                     ),
                     habitToday = { fixedHabitToday ?: LocalDate.now() },
+                    wellbeingInitialDate = debugDate(wellbeingDemoDateExtra),
                 )
             }
         }
@@ -52,9 +54,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun debugHabitToday(): LocalDate? {
+    private fun debugDate(extra: String): LocalDate? {
         if (!BuildConfig.DEBUG) return null
-        val raw = intent.getStringExtra(habitDemoTodayExtra) ?: return null
+        val raw = intent.getStringExtra(extra) ?: return null
         if (raw.length != 10) return null
         return runCatching { LocalDate.parse(raw) }.getOrNull()?.takeIf { it.year in 1..9999 && it.toString() == raw }
     }
