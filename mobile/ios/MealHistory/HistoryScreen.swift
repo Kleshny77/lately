@@ -20,12 +20,19 @@ struct HistoryScreen: View {
             )) {
                 HabitWeekDemoScreen(presenter: presenter)
             }
+            .fullScreenCover(isPresented: Binding(
+                get: { presenter.wellbeing.isPresented },
+                set: { if !$0 { presenter.wellbeing.close() } }
+            )) {
+                WellbeingDemoScreen(presenter: presenter)
+            }
         #endif
     }
 
     private var needsSignIn: Bool {
         #if DEBUG
         presenter.needsSignIn || presenter.diary.needsSignIn || presenter.habitWeek.needsSignIn
+            || presenter.wellbeing.needsSignIn
         #else
         presenter.needsSignIn
         #endif
@@ -70,6 +77,8 @@ struct HistoryScreen: View {
                             if !needsSignIn {
                                 Button("Привычки", systemImage: "list.bullet") { presenter.habitWeek.open() }
                                     .accessibilityIdentifier("habit.open")
+                                Button("Самочувствие", systemImage: "heart") { presenter.wellbeing.open() }
+                                    .accessibilityIdentifier("wellbeing.open")
                             }
                             #endif
                             Button("Обновить", systemImage: "arrow.clockwise") {

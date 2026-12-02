@@ -16,6 +16,10 @@ enum PlatformStorage {
         guard testNamespace != nil else { return nil }
         return ProcessInfo.processInfo.environment["LATELY_IOS_HABIT_TODAY"]
     }
+    static var wellbeingDateOverride: String? {
+        guard testNamespace != nil else { return nil }
+        return ProcessInfo.processInfo.environment["LATELY_IOS_WELLBEING_DATE"]
+    }
     private static let allowLocalHttp = true
     #elseif DEBUG
     static var defaultEndpoint: String { deviceDemo?.origin ?? "" }
