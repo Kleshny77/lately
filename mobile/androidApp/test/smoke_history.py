@@ -16,12 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 from demo import Demo, DemoError, MEAL_ID, SNAPSHOT_PATH, demo_request, sign_in, verify_session_revoked
 from diary_fixture import (
     CLARIFICATION_ENTRY, CLARIFICATION_TEXTS, ENTRY_TRANSCRIPTS, FIXTURE_RECORDS,
-    TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary,
+    TITLE_DAY, TITLE_WRITES, diary_relay, seed_diary, serve_demo_relay,
 )
 from habit_calendar_fixture import HabitMonthRelay, HabitYearRelay
 from habit_compound_create_fixture import CompoundHabitCreationRelay
 from habit_create_fixture import FIRST, SECOND, HabitCreationRelay
 from habit_fixture import habit_relay, serve_habit_relay
+from wellbeing_fixture import WellbeingRelay
 
 
 RUNNER = "personal.lately.android.demo.test/androidx.test.runner.AndroidJUnitRunner"
@@ -33,6 +34,7 @@ DIARY_TITLE_TEST = "app.history.android.LiveDemoDiaryTitleTest"
 DIARY_ENTRY_TEST = "app.history.android.LiveDemoDiaryEntryTest"
 DIARY_CLARIFICATION_TEST = "app.history.android.LiveDemoDiaryClarificationTest"
 HABIT_WEEK_TEST = "app.history.android.LiveDemoHabitWeekTest"
+WELLBEING_TEST = "app.history.android.LiveDemoWellbeingTest"
 MEALS = {"Демо: йогурт", "Демо: яблоко", "Демо: творог"}
 
 
@@ -313,6 +315,23 @@ def run_habit_test(serial, relay_port, credential, method):
     verify_instrumentation(serial, result, credential, {HABIT_WEEK_TEST}, "Compose-тест привычек не прошёл.")
 
 
+def smoke_wellbeing(serial):
+    demo = Demo(SimpleNamespace(requested=False))
+    try:
+        port, _, credential, _ = demo.start_backend(wal_segment_size_mb=1)
+        relay = WellbeingRelay(port, demo, credential)
+        with serve_demo_relay(relay.handle, relay.release.set) as relay_port:
+            result = adb(serial, "shell", "am", "instrument", "-w", "-r", "-e", "class", WELLBEING_TEST,
+                         "-e", "wellbeing_origin", f"http://10.0.2.2:{relay_port}",
+                         "-e", "wellbeing_credential", credential, RUNNER, timeout=180)
+            verify_instrumentation(serial, result, credential, {WELLBEING_TEST}, "Compose-тест самочувствия не прошёл.")
+            relay.verify()
+        print("Android wellbeing verified: truncated 201, exact replay 200, second 201, two PostgreSQL rows.")
+    finally:
+        if not demo.close():
+            raise RuntimeError("Не удалось остановить стенд самочувствия.")
+
+
 def verify_instrumentation(serial, result, credential, expected_classes, error_message):
     output = result.stdout.replace(credential, "[temporary demo key]")
     errors = result.stderr.replace(credential, "[temporary demo key]")
@@ -335,6 +354,7 @@ def main():
     parser.add_argument("--key-file", required=True, type=Path)
     parser.add_argument("--with-diary", action="store_true")
     parser.add_argument("--with-habits", action="store_true")
+    parser.add_argument("--with-wellbeing", action="store_true")
     args = parser.parse_args()
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", args.api)
     if match is None or int(match[1]) > 65535 or not re.fullmatch(r"emulator-\d+", args.serial):
@@ -348,6 +368,8 @@ def main():
             raise RuntimeError("Нужен сгенерированный ключ демостенда.")
         port = int(match[1])
         smoke(args.serial, port, credential)
+        if args.with_wellbeing:
+            smoke_wellbeing(args.serial)
         if args.with_diary:
             smoke_diary(args.serial, port, credential)
         if args.with_habits:
