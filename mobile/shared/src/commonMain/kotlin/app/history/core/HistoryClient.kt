@@ -164,6 +164,49 @@ class HistoryClient internal constructor(
             api.sendDiaryClarification(session, command)
         }
 
+    /** Reads a day's wellbeing entries in insertion order. Pass nextAfter to continue. */
+    suspend fun wellbeingDay(date: String, after: String? = null, limit: Int = 20): WellbeingDayResult =
+        serialized(onFailure = { WellbeingDayResult.Error }) {
+            val session = readSession() ?: return@serialized WellbeingDayResult.AuthRequired
+            if (parseCalendarDate(date) == null || limit !in 1..MAX_WELLBEING_DAY_LIMIT) {
+                return@serialized WellbeingDayResult.InvalidRequest
+            }
+            val cursor = after?.let { canonicalUuid(it) ?: return@serialized WellbeingDayResult.InvalidRequest }
+            try {
+                api.wellbeingDay(session, date, cursor, limit)
+            } catch (_: AuthenticationRequired) {
+                WellbeingDayResult.AuthRequired
+            } catch (_: IOException) {
+                WellbeingDayResult.Offline
+            }
+        }
+
+    /** Prepares an entry for the current account and server without sending it. */
+    suspend fun prepareWellbeingEntry(
+        date: String,
+        entryId: String,
+        mood: Int?,
+        energy: Int?,
+    ): WellbeingEntryPreparationResult = serialized(onFailure = { WellbeingEntryPreparationResult.Error }) {
+        val session = readSession() ?: return@serialized WellbeingEntryPreparationResult.AuthRequired
+        val id = canonicalUuid(entryId)
+        if (parseCalendarDate(date) == null || id == null || !validWellbeingRatings(mood, energy)) {
+            return@serialized WellbeingEntryPreparationResult.InvalidRequest
+        }
+        val path = "/v1/wellbeing/days/$date/entries/$id"
+        val body = encodeWellbeingEntryRequest(mood, energy)
+        val expected = WellbeingEntry(id, mood, energy)
+        WellbeingEntryPreparationResult.Ready(WellbeingEntryCommand(session.scope(), path, body, expected))
+    }
+
+    /** Sends the prepared entry once. Retry an unconfirmed result with the same command. */
+    suspend fun sendWellbeingEntry(command: WellbeingEntryCommand): WellbeingEntryWriteResult =
+        serialized(onFailure = { WellbeingEntryWriteResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized WellbeingEntryWriteResult.AuthRequired
+            if (session.scope() != command.scope) return@serialized WellbeingEntryWriteResult.StaleCommand
+            api.sendWellbeingEntry(session, command)
+        }
+
     /** Reads one page of the active account's habits. Pass the returned cursor to continue. */
     suspend fun habitList(after: String? = null, limit: Int = 50): HabitListResult =
         serialized(onFailure = { HabitListResult.Error }) {
@@ -674,6 +717,7 @@ private const val MEAL_BODY_LIMIT_BYTES = 32 * 1024
 private const val DIARY_DAY_TITLE_BODY_LIMIT_BYTES = 4096
 private const val DIARY_ENTRY_BODY_LIMIT_BYTES = 32 * 1024
 private const val DIARY_CLARIFICATION_BODY_LIMIT_BYTES = 4096
+private const val MAX_WELLBEING_DAY_LIMIT = 100
 
 private val mealDateFormat = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
