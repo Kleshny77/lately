@@ -53,6 +53,7 @@ internal data class HistoryScreenState(
     val diary: DiaryState? = null,
     val habits: HabitDemoState? = null,
     val wellbeing: WellbeingDemoState? = null,
+    val weightOpen: Boolean = false,
 )
 
 internal data class HabitDemoState(
@@ -347,11 +348,21 @@ internal class HistoryViewModel(
         loadWellbeing()
     }
 
+    fun openWeight() {
+        if (!canOpenDemo()) return
+        mutableState.value = mutableState.value.copy(weightOpen = true)
+    }
+
+    fun backFromWeight() {
+        mutableState.value = mutableState.value.copy(weightOpen = false)
+    }
+
     private fun canOpenDemo(): Boolean {
         val screen = mutableState.value
         val history = screen.history ?: return false
         return BuildConfig.DEBUG && !screen.busy && screen.diary == null && screen.habits == null &&
-            screen.wellbeing == null && history.signedIn && history.status != HistoryStatus.AUTH_REQUIRED
+            screen.wellbeing == null && !screen.weightOpen && history.signedIn &&
+            history.status != HistoryStatus.AUTH_REQUIRED
     }
 
     fun selectWellbeingDate(date: LocalDate) {
@@ -1528,6 +1539,7 @@ internal class HistoryViewModel(
             diary = null,
             habits = null,
             wellbeing = null,
+            weightOpen = false,
         )
     }
 
@@ -1539,7 +1551,13 @@ internal class HistoryViewModel(
         cancelHabitDetailJob()
         cancelWellbeingJob()
         if (resetWellbeing) wellbeingOnReopen = null
-        mutableState.value = previous.copy(busy = true, diary = null, habits = null, wellbeing = null)
+        mutableState.value = previous.copy(
+            busy = true,
+            diary = null,
+            habits = null,
+            wellbeing = null,
+            weightOpen = false,
+        )
         viewModelScope.launch {
             val history = operation()
             if (history.status == HistoryStatus.AUTH_REQUIRED) wellbeingOnReopen = null
