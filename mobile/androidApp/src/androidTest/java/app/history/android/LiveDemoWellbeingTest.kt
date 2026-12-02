@@ -112,7 +112,9 @@ class LiveDemoWellbeingTest {
         runCatching {
             for ((tag, value) in listOf("server_address" to origin, "credential" to credential)) {
                 val field = node(tag)
-                field.performClick().performTextClearance().performTextInput(value)
+                field.performClick()
+                field.performTextClearance()
+                field.performTextInput(value)
             }
             node("sign_in").performScrollTo().performClick()
         }.getOrElse { throw AssertionError("Could not submit the wellbeing demo key") }
