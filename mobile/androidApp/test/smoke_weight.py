@@ -26,7 +26,7 @@ def build_fixture(directory):
     platform = sdk / "platforms/android-37.0/android.jar"
     classes = directory / "classes"
     classes.mkdir()
-    subprocess.run(["javac", "-source", "17", "-target", "17", "-classpath", platform,
+    subprocess.run(["javac", "--release", "17", "-classpath", platform,
                     "-d", classes, source / "WeightFixtureActivity.java"], check=True)
     subprocess.run([tools / "d8", "--lib", platform, "--min-api", "34", "--output", directory,
                     *classes.rglob("*.class")], check=True)
@@ -54,9 +54,9 @@ def smoke(serial):
     require_emulator(serial)
     if int(run_adb(serial, "shell", "getprop", "ro.build.version.sdk")) < 34:
         raise RuntimeError("The test fixture needs the system Health Connect provider.")
-    demo = Demo(SimpleNamespace(requested=False))
     with TemporaryDirectory(prefix="lately-weight-fixture-") as work:
         install_fixture = build_fixture(Path(work))
+        demo = Demo(SimpleNamespace(requested=False))
         installed = False
         try:
             run_adb(serial, "install", str(install_fixture))

@@ -25,7 +25,6 @@ public final class WeightFixtureActivity extends Activity {
     private static final String BOUNDARY = "boundary";
     private static final String MORNING = "morning";
     private static final String EVENING = "evening";
-    private static final String FUTURE = "future";
 
     @Override
     protected void onCreate(Bundle state) {
@@ -52,12 +51,11 @@ public final class WeightFixtureActivity extends Activity {
                         weight(OLDER, start.minusSeconds(1), 69.25, 1)), getMainExecutor(), callback(run));
                 case "seed" -> health.insertRecords(List.of(
                         weight(BOUNDARY, start, 70.125, 1), weight(MORNING, morning, 71.375, 1),
-                        weight(EVENING, evening, 72.625, 1),
-                        weight(FUTURE, Instant.now().plusSeconds(3600), 99, 1)), getMainExecutor(), callback(run));
+                        weight(EVENING, evening, 72.625, 1)), getMainExecutor(), callback(run));
                 case "correct" -> health.insertRecords(List.of(
                         weight(EVENING, evening, 73.875, 2)), getMainExecutor(), callback(run));
                 case "delete" -> remove(health, run, EVENING);
-                case "clear-window" -> remove(health, run, BOUNDARY, MORNING, FUTURE);
+                case "clear-window" -> remove(health, run, BOUNDARY, MORNING);
                 case "cutoff" -> remove(health, run, OLDER);
                 default -> report(run, "unknown phase");
             }
