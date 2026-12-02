@@ -19,15 +19,16 @@ READ_WEIGHT = "android.permission.health.READ_WEIGHT"
 WRITE_WEIGHT = "android.permission.health.WRITE_WEIGHT"
 
 
-def build_fixture(directory):
-    source = Path(__file__).with_name("weight-fixture")
+def build_fixture(directory, fixture="weight"):
+    source = Path(__file__).with_name(f"{fixture}-fixture")
+    activity = f"{fixture.capitalize()}FixtureActivity.java"
     sdk = Path(os.environ["ANDROID_HOME"])
     tools = sdk / "build-tools/36.0.0"
     platform = sdk / "platforms/android-37.0/android.jar"
     classes = directory / "classes"
     classes.mkdir()
     subprocess.run(["javac", "--release", "17", "-classpath", platform,
-                    "-d", classes, source / "WeightFixtureActivity.java"], check=True)
+                    "-d", classes, source / activity], check=True)
     subprocess.run([tools / "d8", "--lib", platform, "--min-api", "34", "--output", directory,
                     *classes.rglob("*.class")], check=True)
     unsigned = directory / "fixture-unsigned.apk"
@@ -39,8 +40,8 @@ def build_fixture(directory):
     subprocess.run([tools / "zipalign", "4", unsigned, aligned], check=True)
     key = directory / "fixture.p12"
     subprocess.run(["keytool", "-genkeypair", "-noprompt", "-keystore", key, "-storepass", "android",
-                    "-alias", "weight-fixture", "-keyalg", "RSA", "-keysize", "2048",
-                    "-dname", "CN=Weight Fixture", "-validity", "1"], check=True)
+                    "-alias", f"{fixture}-fixture", "-keyalg", "RSA", "-keysize", "2048",
+                    "-dname", f"CN={fixture.capitalize()} Fixture", "-validity", "1"], check=True)
     signed = directory / "fixture.apk"
     subprocess.run([tools / "apksigner", "sign", "--ks", key,
                     "--ks-pass", "pass:android", "--out", signed, aligned], check=True)

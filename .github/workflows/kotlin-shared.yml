@@ -24,6 +24,7 @@ on:
           - full
           - wellbeing
           - weight
+          - sleep
 
 permissions:
   contents: read
@@ -81,7 +82,7 @@ jobs:
         if: inputs.android_demo
         working-directory: mobile
         run: ./gradlew --no-daemon :androidApp:assembleDebugAndroidTest
-      - name: Check demo history, diary, habits and wellbeing on the Android emulator
+      - name: Check the chosen scenario on the Android emulator
         if: inputs.android_demo
         shell: bash
         env:
@@ -119,8 +120,27 @@ jobs:
                 fi
               fi
             fi
+            if [[ "$DEMO_SCOPE" == sleep ]]; then
+              timeout 10 adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+            fi
             kill "$emulator_pid" 2>/dev/null || true
             wait "$emulator_pid" 2>/dev/null || true
+            if [[ "$DEMO_SCOPE" == sleep ]]; then
+              for attempt in {1..10}; do
+                if ! timeout 5 adb devices | grep -q '^emulator-5554[[:space:]]'; then
+                  break
+                fi
+                sleep 1
+              done
+              if kill -0 "$emulator_pid" 2>/dev/null || timeout 5 adb devices | grep -q '^emulator-5554[[:space:]]'; then
+                echo 'Emulator emulator-5554 did not shut down.' >&2
+                if [[ "$status" == 0 ]]; then
+                  status=1
+                fi
+              else
+                echo 'Verified emulator emulator-5554 stopped.'
+              fi
+            fi
             exit "$status"
           }
           trap cleanup EXIT
@@ -145,6 +165,10 @@ jobs:
           fi
           if [[ "$DEMO_SCOPE" == weight ]]; then
             python3 -u -B mobile/androidApp/test/smoke_weight.py
+            exit
+          fi
+          if [[ "$DEMO_SCOPE" == sleep ]]; then
+            python3 -u -B mobile/androidApp/test/smoke_food_day_sleep.py
             exit
           fi
           for attempt in {1..60}; do

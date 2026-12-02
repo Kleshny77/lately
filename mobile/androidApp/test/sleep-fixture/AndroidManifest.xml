@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.lately.sleepfixture">
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.health.WRITE_SLEEP" />
+    <application android:label="Sleep fixture" android:allowBackup="false">
+        <activity
+            android:name=".SleepFixtureActivity"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <activity-alias
+            android:name=".SleepFixturePermissionUsage"
+            android:exported="true"
+            android:permission="android.permission.START_VIEW_PERMISSION_USAGE"
+            android:targetActivity=".SleepFixtureActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+                <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+            </intent-filter>
+        </activity-alias>
+    </application>
+</manifest>
