@@ -339,7 +339,7 @@ func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) 
 func normalizeCreateMeal(input *nutrition.CreateMeal) string {
 	input.Name = strings.TrimSpace(input.Name)
 	switch {
-	case input.Name == "" || utf8.RuneCountInString(input.Name) > 160 || strings.ContainsRune(input.Name, 0):
+	case !validMealName(input.Name):
 		return "name"
 	case !validDate(input.Date):
 		return "date"
@@ -370,6 +370,10 @@ func normalizeCreateMeal(input *nutrition.CreateMeal) string {
 		input.StockDebit.LotID = lotID
 	}
 	return ""
+}
+
+func validMealName(name string) bool {
+	return name != "" && utf8.RuneCountInString(name) <= 160 && !strings.ContainsRune(name, 0)
 }
 
 func (a api) correctPortion(w http.ResponseWriter, r *http.Request, account string) {
