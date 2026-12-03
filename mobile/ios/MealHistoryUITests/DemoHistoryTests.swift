@@ -1140,7 +1140,7 @@ final class DemoHistoryTests: XCTestCase {
         ]
         app.launch()
         signInToDemo(in: app, endpoint: endpoint)
-        try openHabits(in: app)
+        try openHabits(in: app, checkForLatePasswordPrompt: true)
 
         let row = app.descendants(matching: .any)["habit.item.\(habitID)"].firstMatch
         let more = app.buttons["habit.list.more"]
@@ -1599,13 +1599,17 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
-    private func openHabits(in app: XCUIApplication) throws {
+    private func openHabits(in app: XCUIApplication, checkForLatePasswordPrompt: Bool = false) throws {
         let actions = app.buttons["history.actions"]
         let open = app.buttons["habit.open"]
         let close = app.buttons["habit.close"]
         guard actions.waitForExistence(timeout: 5) else { throw EntryRelayError("Меню «Действия» не найдено") }
         actions.tap()
-        if !open.waitForExistence(timeout: 3) {
+        let menuOpened = open.waitForExistence(timeout: 3)
+        let passwordSheet = app.sheets.matching(NSPredicate(
+            format: "label ==[c] %@ OR label ==[c] %@", "Сохранить пароль?", "Save Password?"
+        )).firstMatch
+        if !menuOpened || (checkForLatePasswordPrompt && passwordSheet.exists) {
             dismissSavePasswordPrompt(in: app, installMonitor: false)
             // The password interruption can consume the first tap on the menu.
             if !open.exists {
@@ -1615,7 +1619,17 @@ final class DemoHistoryTests: XCTestCase {
         guard open.waitForExistence(timeout: 4) else { throw EntryRelayError("Пункт «Привычки» не появился") }
         // The menu's top overlay can cover the first item's center on iOS 26.
         open.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.9)).tap()
-        if !close.waitForExistence(timeout: 3), open.exists { open.tap() }
+        if !close.waitForExistence(timeout: 3) {
+            if checkForLatePasswordPrompt {
+                dismissSavePasswordPrompt(in: app, installMonitor: false)
+                if !open.exists, !close.exists {
+                    actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                }
+            }
+            if !close.exists, open.waitForExistence(timeout: 3) {
+                tapDiaryElement(open, in: app, horizontalFraction: 0.6, verticalFraction: 0.9)
+            }
+        }
         guard close.waitForExistence(timeout: 5) else { throw EntryRelayError("Экран привычек не открылся") }
     }
 
@@ -1767,6 +1781,7 @@ final class DemoHistoryTests: XCTestCase {
     private func tapDiaryElement(
         _ element: XCUIElement, in app: XCUIApplication,
         horizontalFraction: CGFloat = 0.5,
+        verticalFraction: CGFloat = 0.5,
         file: StaticString = #filePath, line: UInt = #line
     ) {
         guard element.exists else {
@@ -1775,7 +1790,7 @@ final class DemoHistoryTests: XCTestCase {
         }
         let frame = element.frame
         let appFrame = app.frame
-        let point = CGPoint(x: frame.minX + frame.width * horizontalFraction, y: frame.midY)
+        let point = CGPoint(x: frame.minX + frame.width * horizontalFraction, y: frame.minY + frame.height * verticalFraction)
         guard !frame.isEmpty, appFrame.contains(point) else {
             XCTFail("Точка нажатия элемента дневника вне видимой области", file: file, line: line)
             return
