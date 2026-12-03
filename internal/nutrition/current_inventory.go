@@ -68,7 +68,7 @@ const inventoryLotsQuery = `WITH lots AS (
 SELECT l.name, l.purchased_at, l.received_at, l.remaining_quantity_milli,
 	COALESCE(l.expires_on < $4::text::date, false),
 	COALESCE(d.count_covers_lot, false), COALESCE(d.possible_quantity, 0)::text,
-	(COALESCE(d.exact_quantity, 0) + COALESCE(a.quantity, 0) + COALESCE(p.quantity, 0))::text
+	COALESCE(d.exact_quantity, 0)::text, COALESCE(a.quantity, 0)::text, COALESCE(p.quantity, 0)::text
 FROM lots l
 LEFT JOIN meal_debits d ON d.lot_id = l.id
 LEFT JOIN adjustments a ON a.lot_id = l.id
@@ -79,6 +79,10 @@ func (s *Store) CurrentInventory(ctx context.Context, account, rawName, unit str
 }
 
 func (s *Store) currentInventory(ctx context.Context, account, rawName, unit string, at time.Time) (CurrentInventory, error) {
+	return s.calculateCurrentInventory(ctx, account, rawName, unit, at, nil)
+}
+
+func (s *Store) calculateCurrentInventory(ctx context.Context, account, rawName, unit string, at time.Time, details *inventoryExplanation) (CurrentInventory, error) {
 	name, key, err := stockCountName(rawName)
 	if err != nil {
 		return CurrentInventory{}, err
@@ -92,7 +96,9 @@ func (s *Store) currentInventory(ctx context.Context, account, rawName, unit str
 	// Read the count and all movements from the same snapshot, including concurrent restorations.
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var countedAt *time.Time
-		var lower, upper, expiredAdditions, eligibleAfterCount big.Int
+		var expiredAdditions, eligibleAfterCount big.Int
+		balance := inventoryBalance{explanation: details}
+		lower, upper := &balance.lower, &balance.upper
 		count, err := readStockCount(tx.QueryRow(ctx, latestStockCountQuery, account, key, unit))
 		switch {
 		case err == nil:
@@ -111,11 +117,13 @@ func (s *Store) currentInventory(ctx context.Context, account, rawName, unit str
 
 		hasLot, adjusted := false, false
 		for rows.Next() {
-			var lotName, mealSum, exactSum string
+			var lotName string
+			var debits inventoryDebits
 			var purchasedAt, receivedAt time.Time
 			var remaining int64
 			var expired, countCoversLot bool
-			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &expired, &countCoversLot, &mealSum, &exactSum); err != nil {
+			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &expired, &countCoversLot,
+				&debits.possibleMeal, &debits.meal, &debits.adjustment, &debits.preparation); err != nil {
 				return err
 			}
 			if stockCountNameKey(lotName) != key {
@@ -125,15 +133,13 @@ func (s *Store) currentInventory(ctx context.Context, account, rawName, unit str
 			switch {
 			case countedAt == nil:
 				quantity := big.NewInt(remaining)
-				lower.Add(&lower, quantity)
-				upper.Add(&upper, quantity)
+				balance.apply(movementTrackedLotBalances, quantity, quantity)
 				if expired {
 					expiredAdditions.Add(&expiredAdditions, quantity)
 				}
 			case receivedAt.After(*countedAt) && purchasedAt.After(*countedAt):
 				quantity := big.NewInt(remaining)
-				lower.Add(&lower, quantity)
-				upper.Add(&upper, quantity)
+				balance.apply(movementNewLotBalances, quantity, quantity)
 				if expired {
 					expiredAdditions.Add(&expiredAdditions, quantity)
 				} else {
@@ -141,33 +147,30 @@ func (s *Store) currentInventory(ctx context.Context, account, rawName, unit str
 				}
 				adjusted = true
 			default:
-				var mealDebits, exactDebits big.Int
-				if _, ok := mealDebits.SetString(mealSum, 10); !ok {
-					return errors.New("invalid meal debit total")
+				// A lot recorded late may already have contributed to the count.
+				lateUnanchored := receivedAt.After(*countedAt) && !countCoversLot
+				changed, err := balance.applyDebits(debits, lateUnanchored, remaining)
+				if err != nil {
+					return err
 				}
-				if _, ok := exactDebits.SetString(exactSum, 10); !ok {
-					return errors.New("invalid exact stock debit total")
-				}
-				lower.Sub(&lower, &mealDebits)
-				lower.Sub(&lower, &exactDebits)
-				if receivedAt.After(*countedAt) && !countCoversLot {
-					// Without a matching timing anchor or a confirmed earlier debit, a late
-					// registration could be included in the count or be an additional lot.
-					upper.Add(&upper, big.NewInt(remaining))
-					adjusted = true
-				} else {
-					upper.Sub(&upper, &exactDebits)
-					adjusted = adjusted || mealDebits.Sign() != 0 || exactDebits.Sign() != 0
-				}
+				adjusted = adjusted || changed
 			}
 		}
 		if err := rows.Err(); err != nil {
 			return err
 		}
+		if details != nil {
+			if err := details.readPendingTiming(ctx, tx, account, key, unit); err != nil {
+				return err
+			}
+		}
 		if countedAt == nil && !hasLot {
 			return nil
 		}
 		if lower.Sign() < 0 {
+			if details != nil {
+				details.lowerClampedAtZero = true
+			}
 			lower.SetInt64(0)
 		}
 		if upper.Sign() < 0 || !upper.IsInt64() || !lower.IsInt64() {
@@ -177,7 +180,7 @@ func (s *Store) currentInventory(ctx context.Context, account, rawName, unit str
 		result.MinQuantityMilli = &minimum
 		result.MaxQuantityMilli = &maximum
 		if minimum > 0 {
-			recipe := new(big.Int).Sub(&lower, &expiredAdditions)
+			recipe := new(big.Int).Sub(lower, &expiredAdditions)
 			if countedAt != nil {
 				mixedExpiry, err := countMayIncludeExpiredLots(ctx, tx, account, key, count, day)
 				if err != nil {
@@ -188,8 +191,8 @@ func (s *Store) currentInventory(ctx context.Context, account, rawName, unit str
 					recipe = &eligibleAfterCount
 				}
 			}
-			if recipe.Cmp(&lower) > 0 {
-				recipe = &lower
+			if recipe.Cmp(lower) > 0 {
+				recipe = lower
 			}
 			if recipe.Sign() > 0 {
 				result.RecipeAvailableMilli = new(recipe.Int64())

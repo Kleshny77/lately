@@ -233,4 +233,20 @@ func TestCurrentInventoryIncludesPreparationExactlyOnce(t *testing.T) {
 	late := f.receive(inventoryOwner, f.receipt(inventoryOwner, name, "piece", 1500, past), time.Time{})
 	prepare("uncertain-receipt-preparation", late, 300)
 	f.expectInventory(name, "piece", "calculated", 3700, 5700, &count)
+	explanation, err := f.store.ExplainCurrentStock(ctx, inventoryOwner, name, "piece")
+	want := StockBalanceExplanation{
+		Status: "calculated", Name: name, QuantityUnit: "piece",
+		MinQuantityMilli: new("3700"), MaxQuantityMilli: new("5700"), RecipeAvailableMilli: new("3700"),
+		LastCount: new(StockCountObservation(count)),
+		Movements: []StockBalanceMovement{
+			{Kind: "post_count_new_lot_balances", MinDeltaMilli: "500", MaxDeltaMilli: "500"},
+			{Kind: "stock_adjustment", MinDeltaMilli: "-300", MaxDeltaMilli: "-300"},
+			{Kind: "preparation", MinDeltaMilli: "-700", MaxDeltaMilli: "-700"},
+			{Kind: "possible_meal_debit", MinDeltaMilli: "-500", MaxDeltaMilli: "0"},
+			{Kind: "ambiguous_late_lot", MinDeltaMilli: "-300", MaxDeltaMilli: "1200"},
+		},
+	}
+	if err != nil || !reflect.DeepEqual(explanation, want) {
+		t.Fatalf("explanation = %+v, want %+v: %v", explanation, want, err)
+	}
 }
