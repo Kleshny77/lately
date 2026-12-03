@@ -113,9 +113,11 @@ func TestReadOneMealThroughMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 2 || tools.Tools[0].Name != dailyProteinChangeTool || tools.Tools[1].Name != "get_meal" ||
+	if len(tools.Tools) != 3 || tools.Tools[0].Name != dailyProteinChangeTool || tools.Tools[1].Name != "get_meal" ||
+		tools.Tools[2].Name != listMealsForDateTool ||
 		tools.Tools[0].Annotations == nil || !tools.Tools[0].Annotations.ReadOnlyHint ||
-		tools.Tools[1].Annotations == nil || !tools.Tools[1].Annotations.ReadOnlyHint {
+		tools.Tools[1].Annotations == nil || !tools.Tools[1].Annotations.ReadOnlyHint ||
+		tools.Tools[2].Annotations == nil || !tools.Tools[2].Annotations.ReadOnlyHint {
 		t.Fatalf("unexpected MCP tools: %+v", tools.Tools)
 	}
 

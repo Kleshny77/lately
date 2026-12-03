@@ -288,7 +288,8 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	narrowed, err := both.ListTools(ctx, nil)
-	if err != nil || len(narrowed.Tools) != 2 || narrowed.Tools[0].Name != dailyProteinChangeTool || narrowed.Tools[1].Name != "get_meal" {
+	if err != nil || len(narrowed.Tools) != 3 || narrowed.Tools[0].Name != dailyProteinChangeTool ||
+		narrowed.Tools[1].Name != "get_meal" || narrowed.Tools[2].Name != listMealsForDateTool {
 		t.Fatalf("tools after scope withdrawal: %+v, %v", narrowed, err)
 	}
 	expectMCPToolUnavailable(t, both, tool, args)
