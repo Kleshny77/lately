@@ -2,10 +2,10 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  correctPortion, getDiaryAccess, getHistory, getMeal, mealIdFromFragment, revokeSession, SessionRequired, setDiaryAccess, signIn,
-  validCorrectionRevision, validPortionGrams,
+  correctPortion, getDiaryAccess, getHistory, getLatestWeight, getMeal, mealIdFromFragment, revokeSession,
+  SessionRequired, setDiaryAccess, signIn, validCorrectionRevision, validPortionGrams,
 } from "./api";
-import type { DiaryAccess, Meal, PortionCorrection, Session } from "./api";
+import type { DiaryAccess, Meal, PortionCorrection, Session, WeightMeasurement } from "./api";
 import { HabitConnectionSettings } from "./HabitConnectionSettings";
 import { MealExport } from "./MealExport";
 import "./styles.css";
@@ -15,8 +15,13 @@ type Screen =
   | { kind: "loading"; session: Session; mealId: string | null }
   | { kind: "load-error"; session: Session; mealId: string | null }
   | { kind: "history"; session: Session; meals: Meal[] }
+  | { kind: "weight"; session: Session; reading: WeightReading }
   | ConnectionsScreen
   | DetailScreen;
+
+type WeightReading =
+  | { kind: "loading" | "error" }
+  | { kind: "ready"; latest: WeightMeasurement | null };
 
 type CorrectionState =
   | { kind: "idle" | "saving" | "saved" | "conflict" }
@@ -41,6 +46,14 @@ type ReadyConnections = ConnectionsScreen & { settings: Extract<DiarySettings, {
 
 const correctionTimeoutMs = 20_000;
 const diarySettingsTimeoutMs = 20_000;
+const weightTimeoutMs = 20_000;
+
+const pageTitles: Partial<Record<Screen["kind"], string>> = {
+  connections: "Подключения",
+  weight: "Вес",
+};
+const weightNumberFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
+const weightTimeFormat = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" });
 
 const diaryAccessLabels: Record<DiaryAccess, string> = {
   off: "Выключен",
@@ -208,6 +221,24 @@ function App() {
     }
   }
 
+  async function loadWeight(session: Session) {
+    const signal = startRequest();
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(weightTimeoutMs)]);
+    setScreen({ kind: "weight", session, reading: { kind: "loading" } });
+    try {
+      const latest = await getLatestWeight(session, requestSignal);
+      requestSignal.throwIfAborted();
+      setScreen({ kind: "weight", session, reading: { kind: "ready", latest } });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof SessionRequired) {
+        endExpiredSession();
+      } else {
+        setScreen({ kind: "weight", session, reading: { kind: "error" } });
+      }
+    }
+  }
+
   async function saveDiaryAccess(event: FormEvent<HTMLFormElement>, connections: ReadyConnections) {
     event.preventDefault();
     const { session, settings } = connections;
@@ -267,11 +298,14 @@ function App() {
   return (
     <main>
       <header className="page-header">
-        <h1 id="page-title">{screen.kind === "connections" ? "Подключения" : "История питания"}</h1>
+        <h1 id="page-title">{pageTitles[screen.kind] ?? "История питания"}</h1>
         {screen.kind !== "signed-out" && (
           <div className="page-actions">
             {(screen.kind === "history" || (screen.kind === "load-error" && screen.mealId === null)) && (
-              <button type="button" onClick={() => void loadConnections(screen.session)}>Подключения</button>
+              <>
+                <button type="button" onClick={() => void loadWeight(screen.session)}>Вес</button>
+                <button type="button" onClick={() => void loadConnections(screen.session)}>Подключения</button>
+              </>
             )}
             <button type="button" onClick={() => signOut(screen.session)}>Выйти</button>
           </div>
@@ -321,8 +355,16 @@ function App() {
         </>
       )}
 
-      {screen.kind !== "signed-out" && screen.kind !== "history" && screen.kind !== "connections" &&
-        (screen.kind === "detail" || screen.mealId !== null) && (
+      {screen.kind === "weight" && (
+        <WeightSummary
+          reading={screen.reading}
+          onClose={() => void openPage(screen.session, null)}
+          onRetry={() => void loadWeight(screen.session)}
+        />
+      )}
+
+      {(screen.kind === "detail" ||
+        ((screen.kind === "loading" || screen.kind === "load-error") && screen.mealId !== null)) && (
           <button type="button" onClick={() => void openPage(screen.session, null)}>К списку</button>
         )}
 
@@ -348,6 +390,39 @@ function App() {
         />
       )}
     </main>
+  );
+}
+
+type WeightSummaryProps = {
+  reading: WeightReading;
+  onClose: () => void;
+  onRetry: () => void;
+};
+
+function WeightSummary({ reading, onClose, onRetry }: WeightSummaryProps) {
+  return (
+    <section aria-labelledby="page-title">
+      <button type="button" onClick={onClose}>К истории</button>
+      {reading.kind === "loading" && <p role="status">Загрузка веса…</p>}
+      {reading.kind === "error" && (
+        <>
+          <p role="alert">Не удалось загрузить вес.</p>
+          <button type="button" onClick={onRetry}>Повторить</button>
+        </>
+      )}
+      {reading.kind === "ready" && (reading.latest === null ? (
+        <p>Замеров веса пока нет.</p>
+      ) : (
+        <dl>
+          <dt>Последний замер</dt>
+          <dd>{weightNumberFormat.format(reading.latest.kilograms)} кг</dd>
+          <dt>Время замера</dt>
+          <dd><time dateTime={reading.latest.measuredAt}>
+            {weightTimeFormat.format(new Date(reading.latest.measuredAt))}
+          </time></dd>
+        </dl>
+      ))}
+    </section>
   );
 }
 
