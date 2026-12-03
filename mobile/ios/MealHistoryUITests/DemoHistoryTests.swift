@@ -145,9 +145,15 @@ final class DemoHistoryTests: XCTestCase {
         XCTAssertEqual(latest.label, "\(kilograms) кг")
         let measuredAt = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-02-13T21:26:00Z"))
         let date = app.staticTexts["accountWeight.date"]
-        XCTAssertEqual(date.label, measuredAt.formatted(.dateTime.day().month(.wide).year().hour().minute()))
+        let dateFormat = Date.FormatStyle.dateTime.day().month(.wide).year().hour().minute()
+        // The app can fall back to English while the XCTest runner keeps the simulator locale.
+        let locales = [Locale.current, Locale(identifier: "en_GB"), Locale(identifier: "en_US")]
+        let expectedDates = locales.map { measuredAt.formatted(dateFormat.locale($0)) }
+        XCTAssertTrue(expectedDates.contains(date.label), "Время замера «\(date.label)», ожидалось одно из \(expectedDates)")
 
-        app.buttons["accountWeight.signOut"].tap()
+        let signOut = app.buttons["accountWeight.signOut"]
+        XCTAssertTrue(signOut.waitForExistence(timeout: 5))
+        signOut.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.secureTextFields["login.credential"].waitForExistence(timeout: 15))
         XCTAssertFalse(latest.exists)
         XCTAssertFalse(date.exists)

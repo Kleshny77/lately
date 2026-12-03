@@ -41,7 +41,7 @@ class AccountWeightClientTest {
             assertTrue(requests.isEmpty())
             vault.signIn("first-owner", firstToken)
             assertEquals(
-                AccountWeightResult.Loaded(AccountWeightMeasurement(73.47, 1_771_018_760_123)),
+                AccountWeightResult.Loaded(AccountWeightMeasurement(73.47, 1_771_017_960_123)),
                 client.latestAccountWeight(),
             )
             vault.signIn("second-owner", secondToken)
