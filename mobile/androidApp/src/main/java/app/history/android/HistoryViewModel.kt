@@ -3,6 +3,8 @@ package app.history.android
 import android.icu.lang.UCharacter
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.history.core.AccountWeightMeasurement
+import app.history.core.AccountWeightResult
 import app.history.core.CompoundHabitCreationCommand
 import app.history.core.CompoundHabitCreationResult
 import app.history.core.DiaryClarificationCommand
@@ -55,7 +57,15 @@ internal data class HistoryScreenState(
     val habits: HabitDemoState? = null,
     val wellbeing: WellbeingDemoState? = null,
     val weightOpen: Boolean = false,
+    val accountWeight: AccountWeightState? = null,
 )
+
+internal sealed interface AccountWeightState {
+    data object Loading : AccountWeightState
+    data class Loaded(val latest: AccountWeightMeasurement?) : AccountWeightState
+    data object Offline : AccountWeightState
+    data object Failed : AccountWeightState
+}
 
 internal data class HabitDemoState(
     val items: List<HabitListEntry> = emptyList(),
@@ -343,6 +353,7 @@ internal class HistoryViewModel(
     private var demoGeneration = 0L
     private var habitDetailJob: Job? = null
     private var wellbeingJob: Job? = null
+    private var accountWeightJob: Job? = null
     private var wellbeingOnReopen: WellbeingDemoState? = null
     val state = mutableState.asStateFlow()
 
@@ -396,11 +407,52 @@ internal class HistoryViewModel(
         mutableState.value = mutableState.value.copy(weightOpen = false)
     }
 
+    fun openAccountWeight() {
+        if (canOpenDemo()) loadAccountWeight()
+    }
+
+    fun retryAccountWeight() {
+        val weight = mutableState.value.accountWeight
+        if (weight == AccountWeightState.Offline || weight == AccountWeightState.Failed) loadAccountWeight()
+    }
+
+    fun backFromAccountWeight() {
+        ++demoGeneration
+        cancelAccountWeightJob()
+        setAccountWeight(null)
+    }
+
+    private fun loadAccountWeight() {
+        val generation = ++demoGeneration
+        setAccountWeight(AccountWeightState.Loading)
+        accountWeightJob = viewModelScope.launch {
+            val result = client.latestAccountWeight()
+            ensureActive()
+            if (generation != demoGeneration) return@launch
+            accountWeightJob = null
+            when (result) {
+                is AccountWeightResult.Loaded -> setAccountWeight(AccountWeightState.Loaded(result.latest))
+                AccountWeightResult.AuthRequired -> demoAuthRequired()
+                AccountWeightResult.Offline -> setAccountWeight(AccountWeightState.Offline)
+                AccountWeightResult.Error -> setAccountWeight(AccountWeightState.Failed)
+            }
+        }
+    }
+
+    private fun setAccountWeight(weight: AccountWeightState?) {
+        mutableState.value = mutableState.value.copy(accountWeight = weight)
+    }
+
+    private fun cancelAccountWeightJob() {
+        accountWeightJob?.cancel()
+        accountWeightJob = null
+    }
+
     private fun canOpenDemo(): Boolean {
         val screen = mutableState.value
         val history = screen.history ?: return false
         return BuildConfig.DEBUG && !screen.busy && screen.diary == null && screen.habits == null &&
-            screen.wellbeing == null && !screen.weightOpen && history.signedIn &&
+            screen.wellbeing == null && !screen.weightOpen && screen.accountWeight == null && history.signedIn &&
             history.status != HistoryStatus.AUTH_REQUIRED
     }
 
@@ -1711,6 +1763,7 @@ internal class HistoryViewModel(
         ++demoGeneration
         cancelHabitDetailJob()
         cancelWellbeingJob()
+        cancelAccountWeightJob()
         wellbeingOnReopen = null
         val screen = mutableState.value
         mutableState.value = screen.copy(
@@ -1719,6 +1772,7 @@ internal class HistoryViewModel(
             habits = null,
             wellbeing = null,
             weightOpen = false,
+            accountWeight = null,
         )
     }
 
@@ -1729,6 +1783,7 @@ internal class HistoryViewModel(
         ++demoGeneration
         cancelHabitDetailJob()
         cancelWellbeingJob()
+        cancelAccountWeightJob()
         if (resetWellbeing) wellbeingOnReopen = null
         mutableState.value = previous.copy(
             busy = true,
@@ -1736,6 +1791,7 @@ internal class HistoryViewModel(
             habits = null,
             wellbeing = null,
             weightOpen = false,
+            accountWeight = null,
         )
         viewModelScope.launch {
             val history = operation()

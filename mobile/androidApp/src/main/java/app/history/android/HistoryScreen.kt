@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -68,6 +70,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     val habits = if (BuildConfig.DEBUG) screen.habits else null
     val wellbeing = if (BuildConfig.DEBUG) screen.wellbeing else null
     val weightOpen = BuildConfig.DEBUG && screen.weightOpen
+    val accountWeight = if (BuildConfig.DEBUG) screen.accountWeight else null
     val detailHabit = habits?.detailHabit
     val meals = history?.meals.orEmpty()
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -78,7 +81,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     }
     val selected = meals.firstOrNull { it.id == selectedId }
     val showingHistory = history?.signedIn == true && !renewing
-    val demoOpen = diary != null || habits != null || wellbeing != null || weightOpen
+    val demoOpen = diary != null || habits != null || wellbeing != null || weightOpen || accountWeight != null
     val canGoBack = demoOpen || selected != null || renewing
     val backEnabled = demoOpen || selected != null || (renewing && !screen.busy)
     val back = {
@@ -87,6 +90,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             habits != null -> presenter.backFromHabits()
             wellbeing != null -> presenter.backFromWellbeing()
             weightOpen -> presenter.backFromWeight()
+            accountWeight != null -> presenter.backFromAccountWeight()
             else -> {
                 selectedId = null
                 if (renewing) {
@@ -110,6 +114,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                         habits != null -> stringResource(R.string.habit_title)
                         wellbeing != null -> stringResource(R.string.wellbeing_title)
                         weightOpen -> stringResource(R.string.weight_title)
+                        accountWeight != null -> stringResource(R.string.account_weight_title)
                         selected != null && showingHistory -> stringResource(R.string.meal_title)
                         showingHistory -> stringResource(R.string.history_title)
                         else -> stringResource(R.string.sign_in_title)
@@ -126,6 +131,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                                 habits != null -> Modifier.testTag("habit_back")
                                 wellbeing != null -> Modifier.testTag("wellbeing_back")
                                 weightOpen -> Modifier.testTag("weight_back")
+                                accountWeight != null -> Modifier.testTag("account_weight_back")
                                 else -> Modifier
                             },
                         ) {
@@ -148,6 +154,13 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                         }
                     } else if (weightOpen) {
                         TextButton(onClick = presenter::signOut, modifier = Modifier.testTag("weight_sign_out")) {
+                            Text(stringResource(R.string.sign_out))
+                        }
+                    } else if (accountWeight != null) {
+                        TextButton(
+                            onClick = presenter::signOut,
+                            modifier = Modifier.testTag("account_weight_sign_out"),
+                        ) {
                             Text(stringResource(R.string.sign_out))
                         }
                     } else if (showingHistory && selected == null) {
@@ -185,6 +198,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             habits != null -> HabitDemoScreen(content, habits, presenter)
             wellbeing != null -> WellbeingDemoScreen(content, wellbeing, presenter)
             weightOpen -> WeightDemoScreen(content)
+            accountWeight != null -> AccountWeightDemoScreen(content, accountWeight, presenter::retryAccountWeight)
             selected != null -> MealDetails(content, selected)
             else -> HistoryList(
                 modifier = content,
@@ -205,6 +219,11 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                 },
                 onOpenWeight = if (BuildConfig.DEBUG && history.status != HistoryStatus.AUTH_REQUIRED) {
                     presenter::openWeight
+                } else {
+                    null
+                },
+                onOpenAccountWeight = if (BuildConfig.DEBUG && history.status != HistoryStatus.AUTH_REQUIRED) {
+                    presenter::openAccountWeight
                 } else {
                     null
                 },
@@ -281,6 +300,7 @@ private fun SignInForm(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HistoryList(
     modifier: Modifier,
@@ -292,6 +312,7 @@ private fun HistoryList(
     onOpenHabits: (() -> Unit)?,
     onOpenWellbeing: (() -> Unit)?,
     onOpenWeight: (() -> Unit)?,
+    onOpenAccountWeight: (() -> Unit)?,
 ) {
     Column(modifier) {
         if (busy) {
@@ -322,8 +343,8 @@ private fun HistoryList(
                 }
             }
         }
-        if (onOpenHabits != null || onOpenWellbeing != null || onOpenWeight != null) {
-            Row(Modifier.padding(horizontal = 16.dp)) {
+        if (onOpenHabits != null || onOpenWellbeing != null || onOpenWeight != null || onOpenAccountWeight != null) {
+            FlowRow(Modifier.padding(horizontal = 16.dp)) {
                 if (onOpenHabits != null) {
                     TextButton(onClick = onOpenHabits, enabled = !busy, modifier = Modifier.testTag("habit_open")) {
                         Text(stringResource(R.string.habit_title))
@@ -341,6 +362,15 @@ private fun HistoryList(
                 if (onOpenWeight != null) {
                     TextButton(onClick = onOpenWeight, enabled = !busy, modifier = Modifier.testTag("weight_open")) {
                         Text(stringResource(R.string.weight_title))
+                    }
+                }
+                if (onOpenAccountWeight != null) {
+                    TextButton(
+                        onClick = onOpenAccountWeight,
+                        enabled = !busy,
+                        modifier = Modifier.testTag("account_weight_open"),
+                    ) {
+                        Text(stringResource(R.string.account_weight_title))
                     }
                 }
             }

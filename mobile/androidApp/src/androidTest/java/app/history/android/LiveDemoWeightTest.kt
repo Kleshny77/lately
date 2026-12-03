@@ -9,6 +9,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -19,6 +20,12 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.math.BigDecimal
+import java.text.NumberFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -98,31 +105,92 @@ class LiveDemoWeightTest {
         node("weight_open").assertDoesNotExist()
     }
 
+    @Test
+    fun readsAccountWeightAndClearsOnAccountSwitch() {
+        val args = InstrumentationRegistry.getArguments()
+        val origin = args.getString("account_weight_origin")
+        assumeTrue("Live account weight demo requires account_weight_origin", origin != null)
+        val populated = checkNotNull(origin)
+        val empty = checkNotNull(args.getString("account_weight_empty_origin"))
+        val populatedCredential = args.getString("account_weight_credential").orEmpty()
+        val emptyCredential = args.getString("account_weight_empty_credential").orEmpty()
+        check(populatedCredential != emptyCredential)
+        validateDemoSignIn(populated, populatedCredential)
+        validateDemoSignIn(empty, emptyCredential)
+
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val locale = context.resources.configuration.locales[0]
+        val expectedMass = NumberFormat.getNumberInstance(locale).format(BigDecimal("73.465"))
+        val expectedDate = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+            .withLocale(locale)
+            .withZone(ZoneId.systemDefault())
+            .format(Instant.parse("2026-02-13T21:26:00Z"))
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            waitFor("sign_in")
+            signIn(populated, populatedCredential)
+            openAccountWeight()
+            waitFor("account_weight_latest")
+            node("account_weight_latest").assertTextEquals(context.getString(R.string.weight_kilograms, expectedMass))
+            node("account_weight_date").assertTextEquals(expectedDate)
+            node("weight_access").assertDoesNotExist()
+
+            node("account_weight_sign_out").performClick()
+            waitFor("sign_in")
+            node("account_weight_latest").assertDoesNotExist()
+            node("account_weight_date").assertDoesNotExist()
+
+            signIn(empty, emptyCredential)
+            openAccountWeight()
+            waitFor("account_weight_empty")
+            node("account_weight_latest").assertDoesNotExist()
+            node("account_weight_date").assertDoesNotExist()
+            node("weight_access").assertDoesNotExist()
+            node("account_weight_sign_out").performClick()
+            waitFor("sign_in")
+        }
+    }
+
     private fun withDemo(action: () -> Unit) {
         val args = InstrumentationRegistry.getArguments()
         val origin = args.getString("weight_origin")
         assumeTrue("Live demo requires weight_origin", origin != null)
         val endpoint = checkNotNull(origin)
-        check(Regex("""http://10\.0\.2\.2:[1-9][0-9]{0,4}""").matches(endpoint))
         val credential = args.getString("weight_credential").orEmpty()
-        check(Regex("[A-Za-z0-9_-]{24,128}").matches(credential))
+        validateDemoSignIn(endpoint, credential)
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(15_000) { hasTag("sign_in") || hasTag("weight_open") }
-            if (hasTag("sign_in")) {
-                try {
-                    for ((tag, value) in listOf("server_address" to endpoint, "credential" to credential)) {
-                        val field = node(tag)
-                        field.performClick()
-                        field.performTextClearance()
-                        field.performTextInput(value)
-                    }
-                    node("sign_in").performScrollTo().performClick()
-                } catch (_: AssertionError) {
-                    throw AssertionError("Could not sign in to the temporary demo")
-                }
-            }
+            if (hasTag("sign_in")) signIn(endpoint, credential)
             action()
         }
+    }
+
+    private fun validateDemoSignIn(endpoint: String, credential: String) {
+        check(Regex("""http://10\.0\.2\.2:[1-9][0-9]{0,4}""").matches(endpoint))
+        check(Regex("[A-Za-z0-9_-]{24,128}").matches(credential))
+    }
+
+    private fun signIn(endpoint: String, credential: String) {
+        try {
+            for ((tag, value) in listOf("server_address" to endpoint, "credential" to credential)) {
+                val field = node(tag)
+                field.performClick()
+                field.performTextClearance()
+                field.performTextInput(value)
+            }
+            node("sign_in").performScrollTo().performClick()
+        } catch (_: AssertionError) {
+            throw AssertionError("Could not sign in to the temporary demo")
+        }
+    }
+
+    private fun openAccountWeight() {
+        compose.waitUntil(15_000) {
+            compose.onAllNodesWithTag("account_weight_open").fetchSemanticsNodes()
+                .any { !it.config.contains(SemanticsProperties.Disabled) }
+        }
+        node("account_weight_open").performClick()
+        waitFor("account_weight_back")
     }
 
     private fun openWeight() {
