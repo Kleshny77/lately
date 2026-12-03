@@ -97,6 +97,76 @@ final class DemoHistoryTests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testReadsLatestAccountWeightAndClearsOnAccountSwitch() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_WEIGHT_EMPTY_URL"] != nil || env["LATELY_IOS_WEIGHT_EMPTY_KEY"] != nil else {
+            throw XCTSkip("Задайте два локальных аккаунта для проверки веса")
+        }
+        let populated = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let empty = try diaryEndpoint(env, url: "LATELY_IOS_WEIGHT_EMPTY_URL", key: "LATELY_IOS_WEIGHT_EMPTY_KEY")
+        XCTAssertNotEqual(populated.credential, empty.credential)
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": populated.address,
+            "LATELY_IOS_DEMO_NAMESPACE": try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: populated)
+
+        func openAccountWeight() {
+            let actions = app.buttons["history.actions"]
+            let open = app.buttons.matching(NSPredicate(
+                format: "identifier == %@ OR label == %@", "accountWeight.open", "Вес аккаунта"
+            )).firstMatch
+            let close = app.buttons["accountWeight.close"]
+            XCTAssertTrue(actions.waitForExistence(timeout: 5))
+            let menuButton = actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            menuButton.tap()
+            if !open.waitForExistence(timeout: 3) {
+                // A password interruption can consume the first tap on the menu.
+                dismissSavePasswordPrompt(in: app, installMonitor: false)
+                if !open.exists { menuButton.tap() }
+            }
+            XCTAssertTrue(open.waitForExistence(timeout: 5), "Пункт «Вес аккаунта» не появился")
+            open.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            if !close.waitForExistence(timeout: 3) {
+                if !open.exists { menuButton.tap() }
+                XCTAssertTrue(open.waitForExistence(timeout: 5), "Пункт «Вес аккаунта» не появился повторно")
+                open.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5)).tap()
+            }
+            XCTAssertTrue(close.waitForExistence(timeout: 5), "Экран «Вес аккаунта» не открылся")
+        }
+
+        openAccountWeight()
+        let latest = app.staticTexts["accountWeight.latest"]
+        XCTAssertTrue(latest.waitForExistence(timeout: 15))
+        let kilograms = 73.465.formatted(.number.precision(.fractionLength(0...3)))
+        XCTAssertEqual(latest.label, "\(kilograms) кг")
+        let measuredAt = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-02-13T21:26:00Z"))
+        let date = app.staticTexts["accountWeight.date"]
+        let dateFormat = Date.FormatStyle.dateTime.day().month(.wide).year().hour().minute()
+        // The app can fall back to English while the XCTest runner keeps the simulator locale.
+        let locales = [Locale.current, Locale(identifier: "en_GB"), Locale(identifier: "en_US")]
+        let expectedDates = locales.map { measuredAt.formatted(dateFormat.locale($0)) }
+        XCTAssertTrue(expectedDates.contains(date.label), "Время замера «\(date.label)», ожидалось одно из \(expectedDates)")
+
+        let signOut = app.buttons["accountWeight.signOut"]
+        XCTAssertTrue(signOut.waitForExistence(timeout: 5))
+        signOut.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.secureTextFields["login.credential"].waitForExistence(timeout: 15))
+        XCTAssertFalse(latest.exists)
+        XCTAssertFalse(date.exists)
+
+        signInToDemo(in: app, endpoint: empty)
+        openAccountWeight()
+        let emptyMessage = app.descendants(matching: .any).matching(identifier: "accountWeight.empty").firstMatch
+        XCTAssertTrue(emptyMessage.waitForExistence(timeout: 15))
+        XCTAssertFalse(latest.exists)
+        XCTAssertFalse(date.exists)
+    }
+
+    @MainActor
     func testOpensDiaryPagesAndClearsOnAccountSwitch() throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment

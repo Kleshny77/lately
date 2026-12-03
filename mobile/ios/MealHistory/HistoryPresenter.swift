@@ -11,6 +11,7 @@ final class HistoryPresenter {
     let habitWeek: HabitWeekDemo
     let wellbeing: WellbeingDemo
     let weight = WeightDemo()
+    let accountWeight: AccountWeightDemo
     #endif
     private var state: HistoryState?
     private var requestFailed = false
@@ -25,6 +26,7 @@ final class HistoryPresenter {
         diary = DiaryDemo(client: client)
         habitWeek = HabitWeekDemo(client: client)
         wellbeing = WellbeingDemo(client: client)
+        accountWeight = AccountWeightDemo(client: client)
         #endif
     }
 
@@ -90,6 +92,7 @@ final class HistoryPresenter {
         habitWeek.close()
         wellbeing.resetSession()
         weight.close()
+        accountWeight.close()
         #endif
         let result = await perform {
             try await client.signIn(baseUrl: endpoint, credential: credential)
@@ -100,6 +103,7 @@ final class HistoryPresenter {
             diary.didSignIn()
             habitWeek.didSignIn()
             wellbeing.didSignIn()
+            accountWeight.didSignIn()
         }
         #endif
         if isRenewing {
@@ -115,6 +119,7 @@ final class HistoryPresenter {
         habitWeek.close()
         wellbeing.resetSession()
         weight.close()
+        accountWeight.close()
         #endif
         await perform { try await client.signOut() }
     }
@@ -135,9 +140,13 @@ final class HistoryPresenter {
                 diary.requireSignIn()
                 habitWeek.requireSignIn()
                 wellbeing.requireSignIn()
+                accountWeight.requireSignIn()
             }
             if result.status == .authRequired || !result.signedIn {
                 weight.close()
+            }
+            if !result.signedIn {
+                accountWeight.close()
             }
             #endif
             return result

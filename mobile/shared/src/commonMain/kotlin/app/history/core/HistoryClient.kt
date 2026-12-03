@@ -166,6 +166,19 @@ class HistoryClient internal constructor(
             api.sendDiaryClarification(session, command)
         }
 
+    /** Reads the latest weight saved in the active account. */
+    suspend fun latestAccountWeight(): AccountWeightResult =
+        serialized(onFailure = { AccountWeightResult.Error }) {
+            val session = readSession() ?: return@serialized AccountWeightResult.AuthRequired
+            try {
+                AccountWeightResult.Loaded(api.latestAccountWeight(session))
+            } catch (_: AuthenticationRequired) {
+                AccountWeightResult.AuthRequired
+            } catch (_: IOException) {
+                AccountWeightResult.Offline
+            }
+        }
+
     /** Reads a day's wellbeing entries in insertion order. Pass nextAfter to continue. */
     suspend fun wellbeingDay(date: String, after: String? = null, limit: Int = 20): WellbeingDayResult =
         serialized(onFailure = { WellbeingDayResult.Error }) {
