@@ -23,6 +23,7 @@ import app.history.core.HabitCalendarWindow
 import app.history.core.HabitCompletionMarkResult
 import app.history.core.HabitDayParts
 import app.history.core.HabitDayPartsResult
+import app.history.core.HabitGoalUpdateResult
 import app.history.core.HabitHistoryPeriod
 import app.history.core.HabitHistoryResult
 import app.history.core.HabitKind
@@ -114,8 +115,15 @@ internal data class HabitWeekState(
     val error: Int? = null,
     val mark: HabitMarkState? = null,
     val parts: HabitPartsState? = null,
+    val goalEditor: HabitGoalEditor? = null,
 ) {
-    val canMark: Boolean
+    val canMark: Boolean get() = canChangeSimpleHabit && goalEditor == null
+
+    val canOpenGoal: Boolean get() = canMark
+
+    val canUseGoalEditor: Boolean get() = canChangeSimpleHabit && goalEditor?.requestRunning == false
+
+    private val canChangeSimpleHabit: Boolean
         get() = isCurrent && habit.kind == HabitKind.SIMPLE && !loading && error == null && days.isNotEmpty() &&
             mark?.isPending != true
 
@@ -125,6 +133,37 @@ internal data class HabitWeekState(
 
     val canOpenMonth: Boolean
         get() = isCurrent && mark?.isPending != true && parts?.mark?.pendingCommand == null
+}
+
+internal data class HabitGoalEditor(
+    val date: LocalDate,
+    val count: String,
+    val phase: HabitGoalPhase = HabitGoalPhase.Editing,
+) {
+    val timesPerDay: Long?
+        get() = count.takeIf { it.isNotEmpty() && it.all { digit -> digit in '0'..'9' } }
+            ?.toLongOrNull()?.takeIf { it in 1..maxHabitGoal }
+
+    val requestRunning: Boolean get() = phase == HabitGoalPhase.Saving || phase == HabitGoalPhase.Reading
+
+    val canEdit: Boolean
+        get() = phase == HabitGoalPhase.Editing || phase == HabitGoalPhase.Saved ||
+            phase is HabitGoalPhase.Observed || phase is HabitGoalPhase.Rejected
+
+    private companion object {
+        const val maxHabitGoal = 9_007_199_254_740_991L
+    }
+}
+
+internal sealed interface HabitGoalPhase {
+    data object Editing : HabitGoalPhase
+    data object Saving : HabitGoalPhase
+    data object Reading : HabitGoalPhase
+    data object Saved : HabitGoalPhase
+    data object Unconfirmed : HabitGoalPhase
+    data class ReadFailed(val writeConfirmed: Boolean) : HabitGoalPhase
+    data class Observed(val count: String?) : HabitGoalPhase
+    data class Rejected(val message: Int) : HabitGoalPhase
 }
 
 internal data class HabitSummaryState(
@@ -679,7 +718,7 @@ internal class HistoryViewModel(
         val habits = mutableState.value.habits ?: return
         val week = habits.week ?: return
         val window = week.window ?: return
-        if (week.loading || week.mark != null || week.parts != null) return
+        if (week.loading || week.mark != null || week.parts != null || week.goalEditor?.requestRunning == true) return
         val habitId = week.habit.id
         val generation = ++demoGeneration
         setHabits(habits.copy(week = week.copy(loading = true, error = null)))
@@ -773,6 +812,146 @@ internal class HistoryViewModel(
         showCurrentHabitWeek(habits, summary.habit)
     }
 
+    fun openHabitGoal() {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        if (!week.canOpenGoal) return
+        val date = habitToday()
+        val count = week.days.firstOrNull { it.firstDay == date.toString() }?.goalTotal.orEmpty()
+        setHabitGoalEditor(habits, week, HabitGoalEditor(date, count))
+    }
+
+    fun closeHabitGoal() {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        if (week.goalEditor?.requestRunning != false) return
+        setHabitGoalEditor(habits, week, null)
+    }
+
+    fun selectHabitGoalDate(date: LocalDate) {
+        if (date.year !in 1..9999) return
+        editHabitGoal { it.copy(date = date, phase = HabitGoalPhase.Editing) }
+    }
+
+    fun changeHabitGoalCount(count: String) = editHabitGoal { it.copy(count = count, phase = HabitGoalPhase.Editing) }
+
+    private fun editHabitGoal(change: (HabitGoalEditor) -> HabitGoalEditor) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val editor = week.goalEditor?.takeIf { it.canEdit && week.canUseGoalEditor } ?: return
+        setHabitGoalEditor(habits, week, change(editor))
+    }
+
+    fun updateHabitGoal(clear: Boolean) {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val window = week.window ?: return
+        val editor = week.goalEditor?.takeIf { it.canEdit && week.canUseGoalEditor } ?: return
+        val count = if (clear) null else (editor.timesPerDay ?: return)
+        val generation = ++demoGeneration
+        val habitId = week.habit.id
+        val date = editor.date.toString()
+        val saving = editor.copy(phase = HabitGoalPhase.Saving)
+        setHabitGoalEditor(habits, week, saving)
+        habitDetailJob = viewModelScope.launch {
+            if (currentHabits(generation, habitId) == null) return@launch
+            val result = client.setHabitGoal(habitId, date, count)
+            val current = currentHabits(generation, habitId) ?: return@launch
+            val currentWeek = current.week ?: return@launch
+            val phase = when (result) {
+                HabitGoalUpdateResult.Accepted -> {
+                    // The save is confirmed now. Updating the calendar is a separate read.
+                    val reading = saving.copy(count = count?.toString().orEmpty(), phase = HabitGoalPhase.Reading)
+                    setHabitGoalEditor(current, currentWeek, reading)
+                    readAfterHabitGoal(habitId, window, generation, writeConfirmed = true)
+                    return@launch
+                }
+                HabitGoalUpdateResult.AuthRequired -> {
+                    demoAuthRequired()
+                    return@launch
+                }
+                HabitGoalUpdateResult.Unavailable -> HabitGoalPhase.Rejected(R.string.habit_week_unavailable)
+                HabitGoalUpdateResult.InvalidRequest -> HabitGoalPhase.Rejected(R.string.habit_goal_invalid)
+                HabitGoalUpdateResult.DateConflict -> HabitGoalPhase.Rejected(R.string.habit_goal_date_conflict)
+                HabitGoalUpdateResult.UsesParts -> HabitGoalPhase.Rejected(R.string.habit_goal_uses_parts)
+                HabitGoalUpdateResult.Unconfirmed -> HabitGoalPhase.Unconfirmed
+            }
+            setHabitGoalEditor(current, currentWeek, saving.copy(phase = phase))
+        }
+    }
+
+    fun checkHabitGoal() {
+        val habits = mutableState.value.habits ?: return
+        val week = habits.week ?: return
+        val window = week.window ?: return
+        val editor = week.goalEditor ?: return
+        val writeConfirmed = when (val phase = editor.phase) {
+            is HabitGoalPhase.ReadFailed -> phase.writeConfirmed
+            HabitGoalPhase.Unconfirmed -> false
+            else -> return
+        }
+        if (!week.canUseGoalEditor) return
+        val generation = ++demoGeneration
+        setHabitGoalEditor(habits, week, editor.copy(phase = HabitGoalPhase.Reading))
+        habitDetailJob = viewModelScope.launch {
+            readAfterHabitGoal(week.habit.id, window, generation, writeConfirmed)
+        }
+    }
+
+    private suspend fun readAfterHabitGoal(
+        habitId: String,
+        window: HabitCalendarWindow,
+        generation: Long,
+        writeConfirmed: Boolean,
+    ) {
+        if (currentHabits(generation, habitId) == null) return
+        val result = client.habitHistory(habitId, window.from, window.to, window.grouping)
+        val current = currentHabits(generation, habitId) ?: return
+        val week = current.week ?: return
+        val editor = week.goalEditor ?: return
+        if (result == HabitHistoryResult.AuthRequired) {
+            demoAuthRequired()
+            return
+        }
+        val days = loadedHabitDays(result, window)
+        if (days == null) {
+            setHabitGoalEditor(current, week, editor.copy(phase = HabitGoalPhase.ReadFailed(writeConfirmed)))
+            return
+        }
+        val updated = week.copy(days = days, error = null)
+        if (writeConfirmed) {
+            setHabitGoalEditor(current, updated, editor.copy(phase = HabitGoalPhase.Saved))
+            return
+        }
+        val date = editor.date.toString()
+        val day = days.firstOrNull { it.firstDay == date }
+        if (day != null) {
+            setHabitGoalEditor(current, updated, editor.observing(day))
+            return
+        }
+
+        setHabits(current.copy(week = updated))
+        // A selected date in another week still needs its own readback after an uncertain save.
+        val dayWindow = HabitCalendarWindow(HabitCalendarScale.WEEK, date, date)
+        val selected = client.habitHistory(habitId, date, date, dayWindow.grouping)
+        val latest = currentHabits(generation, habitId) ?: return
+        val latestWeek = latest.week ?: return
+        if (selected == HabitHistoryResult.AuthRequired) {
+            demoAuthRequired()
+            return
+        }
+        val matched = loadedHabitDays(selected, dayWindow)?.singleOrNull()
+        val checked = if (matched == null) editor.copy(phase = HabitGoalPhase.ReadFailed(false)) else editor.observing(matched)
+        setHabitGoalEditor(latest, latestWeek, checked)
+    }
+
+    private fun HabitGoalEditor.observing(day: HabitHistoryPeriod): HabitGoalEditor =
+        copy(count = day.goalTotal.orEmpty(), phase = HabitGoalPhase.Observed(day.goalTotal))
+
+    private fun setHabitGoalEditor(habits: HabitDemoState, week: HabitWeekState, editor: HabitGoalEditor?) {
+        setHabits(habits.copy(week = week.copy(goalEditor = editor)))
+    }
+
     fun markHabitToday(habitId: String) {
         val habits = mutableState.value.habits ?: return
         val week = habits.week ?: return
@@ -829,7 +1008,7 @@ internal class HistoryViewModel(
         val habits = mutableState.value.habits ?: return
         val week = habits.week ?: return
         val window = week.window ?: return
-        if (week.habit.id != habitId || week.mark != HabitMarkState.RefreshFailed) return
+        if (week.habit.id != habitId || week.mark != HabitMarkState.RefreshFailed || week.goalEditor?.requestRunning == true) return
         val generation = ++demoGeneration
         setHabits(habits.copy(week = week.copy(mark = HabitMarkState.Refreshing)))
         habitDetailJob = viewModelScope.launch { readHabitWeek(habitId, window, generation, afterMark = true) }

@@ -4,6 +4,7 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.toByteArray
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -3743,6 +3744,92 @@ class HabitCompletionMarkTest {
                 started.await()
                 job.cancelAndJoin()
                 assertTrue(propagated.isCompleted)
+            }
+        }
+    }
+}
+
+class HabitGoalUpdateTest {
+    @Test
+    fun writesTheDatedGoalOrExplicitNullAndDoesNotRetryAnUnconfirmedWrite() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            val stored = historyJson.encodeToString(StoredSession(origin, accountID, token))
+            vault.write(stored)
+            val requests = mutableListOf<String>()
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Put, request.method)
+                assertEquals("$origin/v1/habits/$historyHabitId/goals/$historyDay", request.url.toString())
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                val body = assertIs<OutgoingContent.WriteChannelContent>(request.body)
+                assertEquals(ContentType.Application.Json, body.contentType)
+                val payload = body.toByteArray()
+                assertEquals(payload.size.toLong(), body.contentLength)
+                requests += payload.decodeToString()
+                if (requests.size == 2) throw IOException("response lost after writing")
+                respond("", HttpStatusCode.NoContent)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HabitGoalUpdateResult.Accepted, client.setHabitGoal(historyHabitId.uppercase(), historyDay, 3))
+                assertEquals(HabitGoalUpdateResult.Unconfirmed, client.setHabitGoal(historyHabitId, historyDay, null))
+                assertEquals(listOf("""{"times_per_day":3}""", """{"times_per_day":null}"""), requests)
+                assertEquals(stored, vault.read())
+            }
+        }
+    }
+
+    @Test
+    fun writesBufferedJsonWhenTheTransportHandlesOneShotDelivery() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val goalPath = "/v1/habits/$historyHabitId/goals/$historyDay"
+            withHttp(MockEngine { request ->
+                assertEquals(goalPath, request.url.encodedPath)
+                assertTrue(isHabitGoalWrite(request.method.value, request.url.encodedPath))
+                assertFalse(isHabitGoalWrite(HttpMethod.Get.value, request.url.encodedPath))
+                assertFalse(isHabitGoalWrite(request.method.value, habitHistoryPath))
+                val body = assertIs<TextContent>(request.body)
+                assertEquals(ContentType.Application.Json, body.contentType)
+                assertEquals("""{"times_per_day":null}""", body.text)
+                respond("", HttpStatusCode.NoContent)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true, streamHabitGoalBody = false)
+                assertEquals(HabitGoalUpdateResult.Accepted, client.setHabitGoal(historyHabitId, historyDay, null))
+            }
+        }
+    }
+
+    @Test
+    fun validatesSessionAndInputBeforeSendingAndDistinguishesKnownResponses() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            withHttp(MockEngine { error("This input must not send HTTP") }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertEquals(HabitGoalUpdateResult.AuthRequired, client.setHabitGoal(historyHabitId, historyDay, 2))
+                vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+                assertEquals(HabitGoalUpdateResult.Unavailable, client.setHabitGoal("../another", historyDay, 2))
+                assertEquals(HabitGoalUpdateResult.InvalidRequest, client.setHabitGoal(historyHabitId, "2024-02-30", 2))
+                for (count in listOf(0L, -1L, 9_007_199_254_740_992L)) {
+                    assertEquals(HabitGoalUpdateResult.InvalidRequest, client.setHabitGoal(historyHabitId, historyDay, count))
+                }
+            }
+
+            data class Case(val status: HttpStatusCode, val result: HabitGoalUpdateResult, val body: String = "")
+            for (case in listOf(
+                Case(HttpStatusCode.BadRequest, HabitGoalUpdateResult.InvalidRequest),
+                Case(HttpStatusCode.Unauthorized, HabitGoalUpdateResult.AuthRequired),
+                Case(HttpStatusCode.NotFound, HabitGoalUpdateResult.Unavailable),
+                Case(HttpStatusCode.Conflict, HabitGoalUpdateResult.DateConflict, """{"code":"habit_goal_date_conflict"}"""),
+                Case(HttpStatusCode.Conflict, HabitGoalUpdateResult.UsesParts, """{"code":"habit_uses_parts"}"""),
+                Case(HttpStatusCode.Conflict, HabitGoalUpdateResult.Unconfirmed, """{"code":"unexpected"}"""),
+                Case(HttpStatusCode.OK, HabitGoalUpdateResult.Unconfirmed),
+                Case(HttpStatusCode.ServiceUnavailable, HabitGoalUpdateResult.Unconfirmed),
+            )) {
+                withHttp(MockEngine { respond(case.body, case.status) }) { http ->
+                    val client = historyClient(http, path, vault, allowLocalHttp = true)
+                    assertEquals(case.result, client.setHabitGoal(historyHabitId, historyDay, 9_007_199_254_740_991L))
+                }
             }
         }
     }

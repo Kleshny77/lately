@@ -141,6 +141,38 @@ fileprivate struct HabitPartsRead {
     }
 }
 
+fileprivate struct HabitGoalDraft {
+    enum Phase {
+        case editing
+        case saving
+        case checking
+        case needsCheck(String, confirmed: Bool)
+        case rejected(String)
+    }
+
+    var date: Date
+    var repetitions: String
+    var phase: Phase = .editing
+    private static let maximumExactJSONInteger: Int64 = 9_007_199_254_740_991
+
+    var canEdit: Bool {
+        switch phase {
+        case .editing, .rejected: return true
+        default: return false
+        }
+    }
+
+    var timesPerDay: Int64? {
+        guard let value = Int64(repetitions), (1...Self.maximumExactJSONInteger).contains(value) else { return nil }
+        return value
+    }
+}
+
+fileprivate enum HabitGoalFeedback {
+    case saved(String)
+    case observed(String, goal: String?)
+}
+
 struct HabitWeekRead {
     let habitID: String
     var window: HabitCalendarWindow?
@@ -149,9 +181,11 @@ struct HabitWeekRead {
     var issue: HabitReadIssue?
     fileprivate var mark: HabitMarkState?
     fileprivate var parts: HabitPartsRead?
+    fileprivate var goalDraft: HabitGoalDraft?
+    fileprivate var goalFeedback: HabitGoalFeedback?
 
-    fileprivate var canMark: Bool {
-        !loading && issue == nil && !days.isEmpty && mark?.isPending != true
+    fileprivate var canEditSimpleHabit: Bool {
+        !loading && issue == nil && !days.isEmpty && mark?.isPending != true && goalDraft == nil
     }
 
     fileprivate var hasPendingMark: Bool {
@@ -501,9 +535,139 @@ final class HabitWeekDemo {
         await readWeek(client, habitID: habitID, window: window, generation: generation, afterMark: false)
     }
 
+    fileprivate func openGoal(habitID: String) {
+        guard path.last?.destination == .currentWeek, isCurrent(habitID, generation),
+              let selected = week, selected.habitID == habitID, selected.canEditSimpleHabit,
+              habits.contains(where: { $0.id == habitID && $0.kind == .simple }),
+              let today = Self.todayAndWeek()?.date, let date = Self.goalDate(today) else { return }
+        let currentGoal = selected.days.first(where: { $0.firstDay == today })?.goalTotal
+        week?.goalDraft = HabitGoalDraft(date: date, repetitions: currentGoal ?? "")
+        week?.goalFeedback = nil
+    }
+
+    fileprivate func changeGoalDate(_ date: Date) {
+        guard week?.goalDraft?.canEdit == true, Self.serverDay(date) != nil else { return }
+        week?.goalDraft?.date = date
+        week?.goalDraft?.phase = .editing
+    }
+
+    fileprivate func moveGoalDate(by days: Int) {
+        guard let date = week?.goalDraft?.date,
+              let next = Self.goalCalendar.date(byAdding: .day, value: days, to: date) else { return }
+        changeGoalDate(next)
+    }
+
+    fileprivate func changeGoalRepetitions(_ repetitions: String) {
+        guard week?.goalDraft?.canEdit == true else { return }
+        week?.goalDraft?.repetitions = repetitions
+        week?.goalDraft?.phase = .editing
+    }
+
+    fileprivate func cancelGoal() {
+        guard week?.goalDraft?.canEdit == true else { return }
+        week?.goalDraft = nil
+    }
+
+    fileprivate func saveGoal(habitID: String, remove: Bool = false) {
+        let requestGeneration = generation
+        guard let client, let selected = week, let window = selected.window, let draft = selected.goalDraft,
+              draft.canEdit, isCurrent(habitID, requestGeneration), let date = Self.serverDay(draft.date) else { return }
+        let timesPerDay = remove ? nil : draft.timesPerDay
+        guard remove || timesPerDay != nil else { return }
+        week?.goalDraft?.phase = .saving
+        detailTask = Task {
+            defer {
+                if isCurrent(habitID, requestGeneration) { detailTask = nil }
+            }
+            guard isCurrent(habitID, requestGeneration) else { return }
+            let result = try? await client.setHabitGoal(
+                habitId: habitID, date: date, timesPerDay: timesPerDay.map { KotlinLong(value: $0) }
+            )
+            guard isCurrent(habitID, requestGeneration) else { return }
+            switch result {
+            case is HabitGoalUpdateResult.Accepted:
+                week?.goalDraft?.phase = .checking
+                await readAfterGoal(client, habitID: habitID, date: date, window: window,
+                                    generation: requestGeneration, confirmed: true)
+            case is HabitGoalUpdateResult.AuthRequired:
+                requireSignIn()
+            case is HabitGoalUpdateResult.Unavailable:
+                week?.goalDraft?.phase = .rejected("Привычка недоступна.")
+            case is HabitGoalUpdateResult.DateConflict:
+                week?.goalDraft?.phase = .rejected("На более позднюю дату уже есть настройка. Выберите дату не раньше неё.")
+            case is HabitGoalUpdateResult.UsesParts:
+                week?.goalDraft?.phase = .rejected("Цель этой привычки определяется её частями.")
+            case is HabitGoalUpdateResult.InvalidRequest:
+                week?.goalDraft?.phase = .rejected("Проверьте дату и число повторов.")
+            default:
+                week?.goalDraft?.phase = .needsCheck(date, confirmed: false)
+            }
+        }
+    }
+
+    fileprivate func checkGoal(habitID: String) {
+        let requestGeneration = generation
+        guard let client, let window = week?.window,
+              case let .needsCheck(date, confirmed)? = week?.goalDraft?.phase,
+              isCurrent(habitID, requestGeneration) else { return }
+        week?.goalDraft?.phase = .checking
+        detailTask = Task {
+            defer {
+                if isCurrent(habitID, requestGeneration) { detailTask = nil }
+            }
+            await readAfterGoal(client, habitID: habitID, date: date, window: window,
+                                generation: requestGeneration, confirmed: confirmed)
+        }
+    }
+
+    private func readAfterGoal(
+        _ client: HistoryClient, habitID: String, date: String, window: HabitCalendarWindow,
+        generation: Int, confirmed: Bool
+    ) async {
+        guard isCurrent(habitID, generation) else { return }
+        let result = try? await client.habitHistory(
+            habitId: habitID, from: window.from, to: window.to, grouping: window.grouping
+        )
+        guard isCurrent(habitID, generation) else { return }
+        if result is HabitHistoryResult.AuthRequired {
+            requireSignIn()
+            return
+        }
+        guard let loaded = result as? HabitHistoryResult.Loaded,
+              Self.matchesWeek(loaded.history.periods, window: window) else {
+            week?.goalDraft?.phase = .needsCheck(date, confirmed: confirmed)
+            return
+        }
+        let feedback: HabitGoalFeedback
+        if confirmed {
+            feedback = .saved(date)
+        } else if let selectedDay = loaded.history.periods.first(where: { $0.firstDay == date }) {
+            feedback = .observed(date, goal: selectedDay.goalTotal)
+        } else {
+            let selected = try? await client.habitHistory(
+                habitId: habitID, from: date, to: date, grouping: window.grouping
+            )
+            guard isCurrent(habitID, generation) else { return }
+            if selected is HabitHistoryResult.AuthRequired {
+                requireSignIn()
+                return
+            }
+            guard let days = (selected as? HabitHistoryResult.Loaded)?.history.periods,
+                  days.count == 1, let day = days.first,
+                  day.periodStart == date, day.firstDay == date, day.lastDay == date else {
+                week?.goalDraft?.phase = .needsCheck(date, confirmed: false)
+                return
+            }
+            feedback = .observed(date, goal: day.goalTotal)
+        }
+        week?.days = loaded.history.periods
+        week?.goalDraft = nil
+        week?.goalFeedback = feedback
+    }
+
     func markToday(habitID: String) {
         guard path.last?.destination == .currentWeek,
-              let client, let selected = week, selected.habitID == habitID, selected.canMark,
+              let client, let selected = week, selected.habitID == habitID, selected.canEditSimpleHabit,
               isCurrent(habitID, generation), habits.contains(where: { $0.id == habitID && $0.kind == .simple }),
               let today = Self.todayAndWeek() else { return }
         let command = HabitCompletionCommand(
@@ -776,6 +940,26 @@ final class HabitWeekDemo {
         return day.completedCount == 0
     }
 
+    fileprivate static var goalCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar
+    }
+
+    private static func serverDay(_ date: Date) -> String? {
+        let parts = goalCalendar.dateComponents([.era, .year, .month, .day], from: date)
+        guard parts.era == 1, let year = parts.year, (1...9999).contains(year),
+              let month = parts.month, let day = parts.day else { return nil }
+        return String(format: "%04d-%02d-%02d", locale: Locale(identifier: "en_US_POSIX"), year, month, day)
+    }
+
+    private static func goalDate(_ day: String) -> Date? {
+        let parts = day.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        let date = goalCalendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
+        return date.flatMap { serverDay($0) == day ? $0 : nil }
+    }
+
     private static func todayAndWeek() -> (date: String, window: HabitCalendarWindow)? {
         #if targetEnvironment(simulator)
         if let day = PlatformStorage.habitTodayOverride,
@@ -783,12 +967,8 @@ final class HabitWeekDemo {
             return (day, window)
         }
         #endif
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        let today = calendar.dateComponents([.year, .month, .day], from: Date())
-        guard let year = today.year, let month = today.month, let day = today.day else { return nil }
-        let canonical = String(format: "%04d-%02d-%02d", locale: Locale(identifier: "en_US_POSIX"), year, month, day)
-        guard let window = HabitCalendar.shared.currentWeek(today: canonical) else { return nil }
+        guard let canonical = serverDay(.now),
+              let window = HabitCalendar.shared.currentWeek(today: canonical) else { return nil }
         return (canonical, window)
     }
 
@@ -868,6 +1048,7 @@ struct HabitWeekDemoScreen: View {
     ]
     private enum CreationField: Hashable { case name, part(UUID) }
     @FocusState private var creationFocus: CreationField?
+    @FocusState private var goalRepetitionsFocused: Bool
 
     var body: some View {
         @Bindable var demo = presenter.habitWeek
@@ -1026,6 +1207,7 @@ struct HabitWeekDemoScreen: View {
             if demo.path.last == route, let week = demo.week {
                 if route.destination == .currentWeek {
                     if habit.kind == .simple {
+                        goalControls(demo, week: week)
                         markControls(demo, week: week)
                     } else if habit.kind == .compound {
                         if let parts = week.parts {
@@ -1057,6 +1239,7 @@ struct HabitWeekDemoScreen: View {
             }
         }
         .accessibilityIdentifier("habit.week.\(habit.id)")
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(habit.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1292,6 +1475,95 @@ struct HabitWeekDemoScreen: View {
     }
 
     @ViewBuilder
+    private func goalControls(_ demo: HabitWeekDemo, week: HabitWeekRead) -> some View {
+        if let draft = week.goalDraft {
+            Section("Дневная цель") {
+                HStack {
+                    Button("Предыдущий день", systemImage: "chevron.left") { demo.moveGoalDate(by: -1) }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("habit.goal.previousDay")
+                    DatePicker("Действует с", selection: Binding(
+                        get: { demo.week?.goalDraft?.date ?? draft.date }, set: demo.changeGoalDate
+                    ), displayedComponents: .date)
+                    .datePickerStyle(.compact)
+                    .environment(\.calendar, HabitWeekDemo.goalCalendar)
+                    Button("Следующий день", systemImage: "chevron.right") { demo.moveGoalDate(by: 1) }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("habit.goal.nextDay")
+                }
+                .disabled(!draft.canEdit)
+
+                TextField("Раз в день", text: Binding(
+                    get: { demo.week?.goalDraft?.repetitions ?? "" }, set: demo.changeGoalRepetitions
+                ))
+                .keyboardType(.numbersAndPunctuation)
+                .submitLabel(.done)
+                .onSubmit { goalRepetitionsFocused = false }
+                .focused($goalRepetitionsFocused)
+                .disabled(!draft.canEdit)
+                .accessibilityIdentifier("habit.goal.repetitions")
+
+                goalStatus(demo, habitID: week.habitID, phase: draft.phase)
+                if draft.canEdit {
+                    markAction("Сохранить цель", id: "habit.goal.save") {
+                        goalRepetitionsFocused = false
+                        demo.saveGoal(habitID: week.habitID)
+                    }
+                    .disabled(draft.timesPerDay == nil)
+                    markAction("Снять цель", id: "habit.goal.remove") {
+                        goalRepetitionsFocused = false
+                        demo.saveGoal(habitID: week.habitID, remove: true)
+                    }
+                    markAction("Отмена", id: "habit.goal.cancel") {
+                        goalRepetitionsFocused = false
+                        demo.cancelGoal()
+                    }
+                }
+            }
+        } else {
+            switch week.goalFeedback {
+            case let .saved(date):
+                Text("Изменение для \(date) сохранено.")
+                    .accessibilityIdentifier("habit.goal.saved")
+            case let .observed(date, goal):
+                Text(goal.map { "На \(date) действует цель \($0) в день." } ?? "На \(date) цели нет.")
+                    .accessibilityIdentifier("habit.goal.observed")
+            case nil:
+                EmptyView()
+            }
+            if week.canEditSimpleHabit {
+                markAction("Дневная цель", id: "habit.goal.open") { demo.openGoal(habitID: week.habitID) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func goalStatus(_ demo: HabitWeekDemo, habitID: String, phase: HabitGoalDraft.Phase) -> some View {
+        switch phase {
+        case .editing:
+            EmptyView()
+        case .saving:
+            ProgressView("Сохранение цели…")
+                .accessibilityIdentifier("habit.goal.saving")
+        case .checking:
+            ProgressView("Обновление календаря…")
+                .accessibilityIdentifier("habit.goal.checking")
+        case let .needsCheck(date, confirmed):
+            Text(confirmed ? "Изменение для \(date) сохранено. Не удалось обновить календарь." :
+                "Сохранение цели на \(date) не подтверждено.")
+                .accessibilityIdentifier("habit.goal.needsCheck")
+            markAction(confirmed ? "Обновить неделю" : "Проверить цель", id: "habit.goal.check") {
+                demo.checkGoal(habitID: habitID)
+            }
+        case let .rejected(message):
+            Text(verbatim: message)
+                .accessibilityIdentifier("habit.goal.error")
+        }
+    }
+
+    @ViewBuilder
     private func markControls(_ demo: HabitWeekDemo, week: HabitWeekRead) -> some View {
         switch week.mark {
         case .saving:
@@ -1318,7 +1590,7 @@ struct HabitWeekDemoScreen: View {
         case nil:
             EmptyView()
         }
-        if week.canMark {
+        if week.canEditSimpleHabit {
             markAction("Отметить сегодня", id: "habit.mark") { demo.markToday(habitID: week.habitID) }
         }
     }

@@ -223,6 +223,19 @@ private fun HabitWeekDays(modifier: Modifier, week: HabitWeekState, presenter: H
         if (week.habit.kind == HabitKind.SIMPLE && (week.canMark || week.mark != null)) {
             item { HabitMarkControls(week, presenter) }
         }
+        val goalEditor = week.goalEditor
+        if (goalEditor != null) {
+            item { HabitGoalControls(goalEditor, week.canUseGoalEditor, presenter) }
+        } else if (week.canOpenGoal) {
+            item {
+                TextButton(
+                    onClick = presenter::openHabitGoal,
+                    modifier = Modifier.padding(horizontal = 16.dp).testTag("habit_goal_open"),
+                ) {
+                    Text(stringResource(R.string.habit_goal_open))
+                }
+            }
+        }
         val parts = week.parts
         if (parts != null) {
             habitParts(week.habit.id, parts, presenter)

@@ -24,6 +24,7 @@ on:
           - full
           - wellbeing
           - weight
+          - habit_goal
 
 permissions:
   contents: read
@@ -144,6 +145,10 @@ jobs:
           fi
           if [[ "$DEMO_SCOPE" == weight ]]; then
             python3 -u -B mobile/androidApp/test/smoke_weight.py
+            exit
+          fi
+          if [[ "$DEMO_SCOPE" == habit_goal ]]; then
+            python3 -u -B mobile/androidApp/test/smoke_history.py --only-habit-goal
             exit
           fi
           for attempt in {1..60}; do

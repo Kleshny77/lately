@@ -1121,6 +1121,140 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testSetsDatedGoalForSimpleHabit() async throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_HABIT_GOAL_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_HABIT_GOAL_FIXTURE=1 для проверки цели привычки")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let habitID = UUID().uuidString.lowercased()
+        let name = "Цель \(habitID.prefix(6))"
+        try await seedHabitForGoalTest(endpoint, id: habitID, name: name)
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace,
+            "LATELY_IOS_HABIT_TODAY": "2025-01-01",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        try openHabits(in: app, checkForLatePasswordPrompt: true)
+
+        let row = app.descendants(matching: .any)["habit.item.\(habitID)"].firstMatch
+        let more = app.buttons["habit.list.more"]
+        let clock = ContinuousClock()
+        let listDeadline = clock.now + .seconds(12)
+        while !row.waitForExistence(timeout: 3), more.exists, clock.now < listDeadline {
+            if !more.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
+            try scrollToDiaryRow(more, in: app)
+            more.tap()
+        }
+        if !row.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
+        try scrollToDiaryRow(row, in: app)
+        tapDiaryElement(row, in: app, horizontalFraction: 0.18)
+        let open = app.buttons["habit.goal.open"]
+        if !open.waitForExistence(timeout: 3), row.exists {
+            dismissSavePasswordPrompt(in: app, installMonitor: false)
+            try scrollToDiaryRow(row, in: app)
+            tapDiaryElement(row, in: app, horizontalFraction: 0.18)
+        }
+        let nextDay = app.buttons["habit.goal.nextDay"]
+        let repetitions = app.textFields["habit.goal.repetitions"]
+        let save = app.buttons["habit.goal.save"]
+        let saved = app.staticTexts["habit.goal.saved"]
+        let count = app.staticTexts["habit.count.2025-01-01"]
+
+        func verifyLabel(_ element: XCUIElement, _ label: String) throws {
+            try scrollToDiaryRow(element, in: app)
+            let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", label), object: element)
+            XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 8), .completed)
+        }
+
+        func openGoal(daysFromToday: Int) throws {
+            try scrollToDiaryRow(open, in: app)
+            open.tap()
+            if !repetitions.waitForExistence(timeout: 2), open.exists {
+                try scrollToDiaryRow(open, in: app)
+                // Tap the label if the list did not deliver the synthesized center tap.
+                tapDiaryElement(open, in: app, horizontalFraction: 0.18)
+            }
+            if !repetitions.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
+            try scrollToDiaryRow(repetitions, in: app)
+            for _ in 0..<daysFromToday { nextDay.tap() }
+        }
+
+        func setGoal(_ value: String, on date: String) throws {
+            let current = repetitions.value as? String ?? ""
+            let deleteCount = Int64(current) == nil ? 0 : current.count
+            if !repetitions.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
+            repetitions.tap()
+            repetitions.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: deleteCount) + value)
+            XCTAssertEqual(repetitions.value as? String, value)
+            try scrollToDiaryRow(save, in: app)
+            save.tap()
+            try verifyLabel(saved, "Изменение для \(date) сохранено.")
+        }
+
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        let mark = app.buttons["habit.mark"]
+        try scrollToDiaryRow(mark, in: app)
+        mark.tap()
+        try verifyLabel(count, "1")
+
+        try openGoal(daysFromToday: 0)
+        XCTAssertFalse(save.isEnabled)
+        try setGoal("2", on: "2025-01-01")
+        try verifyLabel(app.staticTexts["habit.goal.2025-01-01"], "2")
+
+        try openGoal(daysFromToday: 1)
+        try setGoal("3", on: "2025-01-02")
+        try verifyLabel(app.staticTexts["habit.goal.2025-01-02"], "3")
+
+        try openGoal(daysFromToday: 2)
+        let remove = app.buttons["habit.goal.remove"]
+        try scrollToDiaryRow(remove, in: app)
+        remove.tap()
+        try verifyLabel(saved, "Изменение для 2025-01-03 сохранено.")
+        try verifyLabel(app.staticTexts["habit.goal.2025-01-01"], "2")
+        try verifyLabel(app.staticTexts["habit.goal.2025-01-02"], "3")
+        try verifyLabel(app.staticTexts["habit.day.2025-01-03"], "2025-01-03")
+        XCTAssertFalse(app.staticTexts["habit.goal.2025-01-03"].exists)
+        try verifyLabel(count, "1")
+
+        try openGoal(daysFromToday: 0)
+        try scrollToDiaryRow(save, in: app)
+        save.tap()
+        XCTAssertTrue(app.staticTexts["habit.goal.error"].waitForExistence(timeout: 8))
+        app.navigationBars[name].buttons["habit.signOut"].tap()
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(open.exists)
+    }
+
+    private func seedHabitForGoalTest(_ endpoint: DiaryEndpoint, id: String, name: String) async throws {
+        struct SetupSession: Decodable {
+            let accessToken: String
+            enum CodingKeys: String, CodingKey { case accessToken = "access_token" }
+        }
+
+        let data = try await fixtureRequest(endpoint, path: "/v1/auth/sessions", method: "POST", status: 201,
+                                            body: ["credential": endpoint.credential])
+        let token = try JSONDecoder().decode(SetupSession.self, from: data).accessToken
+        func revoke() async throws {
+            _ = try await fixtureRequest(endpoint, path: "/v1/auth/session", method: "DELETE", status: 204, token: token)
+        }
+        do {
+            _ = try await fixtureRequest(endpoint, path: "/v1/habits/\(id)", method: "PUT", status: 201,
+                                         body: ["name": name], token: token)
+        } catch {
+            try? await revoke()
+            throw error
+        }
+        try await revoke()
+    }
+
+    @MainActor
     func testCreatesSimpleHabitAndKeepsTheSameRequest() async throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
@@ -1465,13 +1599,17 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
-    private func openHabits(in app: XCUIApplication) throws {
+    private func openHabits(in app: XCUIApplication, checkForLatePasswordPrompt: Bool = false) throws {
         let actions = app.buttons["history.actions"]
         let open = app.buttons["habit.open"]
         let close = app.buttons["habit.close"]
         guard actions.waitForExistence(timeout: 5) else { throw EntryRelayError("Меню «Действия» не найдено") }
         actions.tap()
-        if !open.waitForExistence(timeout: 3) {
+        let menuOpened = open.waitForExistence(timeout: 3)
+        let passwordSheet = app.sheets.matching(NSPredicate(
+            format: "label ==[c] %@ OR label ==[c] %@", "Сохранить пароль?", "Save Password?"
+        )).firstMatch
+        if !menuOpened || (checkForLatePasswordPrompt && passwordSheet.exists) {
             dismissSavePasswordPrompt(in: app, installMonitor: false)
             // The password interruption can consume the first tap on the menu.
             if !open.exists {
@@ -1479,7 +1617,19 @@ final class DemoHistoryTests: XCTestCase {
             }
         }
         guard open.waitForExistence(timeout: 4) else { throw EntryRelayError("Пункт «Привычки» не появился") }
-        open.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        // The menu's top overlay can cover the first item's center on iOS 26.
+        open.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.9)).tap()
+        if !close.waitForExistence(timeout: 3) {
+            if checkForLatePasswordPrompt {
+                dismissSavePasswordPrompt(in: app, installMonitor: false)
+                if !open.exists, !close.exists {
+                    actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                }
+            }
+            if !close.exists, open.waitForExistence(timeout: 3) {
+                tapDiaryElement(open, in: app, horizontalFraction: 0.6, verticalFraction: 0.9)
+            }
+        }
         guard close.waitForExistence(timeout: 5) else { throw EntryRelayError("Экран привычек не открылся") }
     }
 
@@ -1531,13 +1681,19 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     private func fixtureRequest(
-        _ endpoint: DiaryEndpoint, path: String, method: String, status: Int
+        _ endpoint: DiaryEndpoint, path: String, method: String, status: Int,
+        body: [String: String]? = nil, token: String? = nil
     ) async throws -> Data {
         guard let url = URL(string: "\(endpoint.address)\(path)") else {
             throw EntryRelayError("Некорректный адрес стенда")
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
         request.httpMethod = method
+        if let body {
+            request.httpBody = try JSONEncoder().encode(body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == status else {
             throw EntryRelayError("Неожиданный ответ стенда")
@@ -1625,6 +1781,7 @@ final class DemoHistoryTests: XCTestCase {
     private func tapDiaryElement(
         _ element: XCUIElement, in app: XCUIApplication,
         horizontalFraction: CGFloat = 0.5,
+        verticalFraction: CGFloat = 0.5,
         file: StaticString = #filePath, line: UInt = #line
     ) {
         guard element.exists else {
@@ -1633,7 +1790,7 @@ final class DemoHistoryTests: XCTestCase {
         }
         let frame = element.frame
         let appFrame = app.frame
-        let point = CGPoint(x: frame.minX + frame.width * horizontalFraction, y: frame.midY)
+        let point = CGPoint(x: frame.minX + frame.width * horizontalFraction, y: frame.minY + frame.height * verticalFraction)
         guard !frame.isEmpty, appFrame.contains(point) else {
             XCTFail("Точка нажатия элемента дневника вне видимой области", file: file, line: line)
             return

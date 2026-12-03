@@ -289,6 +289,16 @@ sealed class HabitDayPartsResult {
     data object Error : HabitDayPartsResult()
 }
 
+sealed class HabitGoalUpdateResult {
+    data object Accepted : HabitGoalUpdateResult()
+    data object InvalidRequest : HabitGoalUpdateResult()
+    data object AuthRequired : HabitGoalUpdateResult()
+    data object Unavailable : HabitGoalUpdateResult()
+    data object DateConflict : HabitGoalUpdateResult()
+    data object UsesParts : HabitGoalUpdateResult()
+    data object Unconfirmed : HabitGoalUpdateResult()
+}
+
 sealed class HabitCompletionMarkResult {
     data object Accepted : HabitCompletionMarkResult()
     data object InvalidRequest : HabitCompletionMarkResult()

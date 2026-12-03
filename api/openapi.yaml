@@ -2827,6 +2827,73 @@ paths:
           $ref: '#/components/responses/HabitNotFound'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/habits/{id}/goals/{date}:
+    put:
+      operationId: setHabitGoal
+      summary: Задать дневную цель простой привычки с выбранной даты
+      description: |
+        Положительное число задаёт число повторов с этой даты. Явное `null` выключает цель
+        с этой даты. Дни до неё сохраняют прежнюю цель. Цель на самой свежей дате можно
+        заменить. Более ранняя дата отклоняется. У составной привычки цель определяется её частями.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: UUID привычки владельца сессии.
+          schema:
+            type: string
+            format: uuid
+        - name: date
+          in: path
+          required: true
+          description: Первая календарная дата действия этой настройки.
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 1 КиБ.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [times_per_day]
+              additionalProperties: false
+              properties:
+                times_per_day:
+                  type: [integer, 'null']
+                  minimum: 1
+                  maximum: 9007199254740991
+            examples:
+              enable:
+                value: {times_per_day: 2}
+              disable:
+                value: {times_per_day: null}
+      responses:
+        '204':
+          description: Цель сохранена для выбранной даты.
+        '400':
+          description: Неверная дата, отсутствующее или неверное число повторов либо неверное тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: times_per_day}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/HabitNotFound'
+        '409':
+          description: Дата раньше последней настройки цели либо привычка отмечается по частям.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, enum: [habit_goal_date_conflict, habit_uses_parts]}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/habits/{id}/completions/{completion_id}:
     put:
       operationId: recordHabitCompletion
