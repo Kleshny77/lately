@@ -29,6 +29,9 @@ import io.ktor.utils.io.writeFully
 import kotlinx.io.IOException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
+import kotlin.time.Instant
 
 private val localHosts = setOf("127.0.0.1", "localhost", "10.0.2.2")
 private const val habitApiPath = "/v1/habits"
@@ -210,6 +213,19 @@ internal class HistoryApi(private val http: HttpClient, private val streamHabitG
             }
             else -> DiaryClarificationResult.Unconfirmed
         }
+    }
+
+    suspend fun latestAccountWeight(session: StoredSession): AccountWeightMeasurement? {
+        val response = http.get("${session.origin}/v1/health/weight") {
+            bearerAuth(session.token)
+            parameter("limit", 1)
+        }
+        response.requireStatus(HttpStatusCode.OK)
+        val measurement = historyJson.decodeFromString<AccountWeightResponse>(response.bodyAsText()).latest
+            ?: return null
+        val kilograms = checkNotNull(measurement.kilograms.doubleOrNull)
+        check(!measurement.kilograms.isString && kilograms.isFinite() && kilograms > 0)
+        return AccountWeightMeasurement(kilograms, Instant.parse(measurement.measuredAt).toEpochMilliseconds())
     }
 
     suspend fun wellbeingDay(session: StoredSession, date: String, after: String?, limit: Int): WellbeingDayResult {
@@ -542,6 +558,15 @@ private fun HttpResponse.requireStatus(expected: HttpStatusCode) {
     }
     check(status == expected) { "Unexpected history API response" }
 }
+
+@Serializable
+private data class AccountWeightResponse(val latest: AccountWeightPayload?)
+
+@Serializable
+private data class AccountWeightPayload(
+    val kilograms: JsonPrimitive,
+    @SerialName("measured_at") val measuredAt: String,
+)
 
 @Serializable
 private data class LoginRequest(val credential: String)
