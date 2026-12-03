@@ -204,9 +204,10 @@ func run() error {
 			mux.Handle(httpapi.MCPGrantPath, httpapi.NewMCPGrantManagementHandler(sessions, binding, grants))
 			mux.Handle(httpapi.MCPDiaryGrantPath, httpapi.NewMCPDiaryGrantManagementHandler(sessions, binding, grants))
 			mux.Handle(httpapi.MCPHabitsGrantPath, httpapi.NewMCPHabitsGrantManagementHandler(sessions, binding, grants))
+			mux.Handle(httpapi.MCPWeightGrantPath, httpapi.NewMCPWeightGrantManagementHandler(sessions, binding, grants))
 		}
 		oauthMCP, err := httpapi.NewOAuthMCPHandlerWithOptions(store, mcpResource, issuer, mcpVerifier, resolver, httpapi.OAuthMCPOptions{
-			DiaryStore: diaryStore, HabitStore: habitStore, WebOrigin: webOrigin,
+			DiaryStore: diaryStore, HabitStore: habitStore, WeightStore: weightStore, WebOrigin: webOrigin,
 		})
 		if err != nil {
 			return err

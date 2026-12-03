@@ -10,6 +10,7 @@ import (
 
 	"lately/internal/diary"
 	"lately/internal/habits"
+	"lately/internal/healthweight"
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
 )
@@ -48,9 +49,10 @@ func NewOAuthMCPHandlerWithWebOrigin(store *nutrition.Store, diaryStore *diary.S
 }
 
 type OAuthMCPOptions struct {
-	DiaryStore *diary.Store
-	HabitStore *habits.Store
-	WebOrigin  string
+	DiaryStore  *diary.Store
+	HabitStore  *habits.Store
+	WeightStore *healthweight.Store
+	WebOrigin   string
 }
 
 // NewOAuthMCPHandlerWithOptions exposes optional tools through current owner grants.
@@ -76,12 +78,16 @@ func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer stri
 	}
 	diaryEnabled := options.DiaryStore != nil && grants != nil
 	habitsEnabled := options.HabitStore != nil && grants != nil
+	weightEnabled := options.WeightStore != nil && grants != nil
 	if diaryEnabled {
 		metadata.ScopesSupported = append(metadata.ScopesSupported, mcpauth.ScopeDiaryRead, mcpauth.ScopeDiaryTranscriptRead)
 	}
 
 	if habitsEnabled {
 		metadata.ScopesSupported = append(metadata.ScopesSupported, mcpauth.ScopeHabitsRead)
+	}
+	if weightEnabled {
+		metadata.ScopesSupported = append(metadata.ScopesSupported, mcpauth.ScopeWeightRead)
 	}
 
 	authorizedAccount := func(ctx context.Context) string {
@@ -94,9 +100,10 @@ func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer stri
 		withDiaryTranscript
 	)
 	const habitScopeMask = 1 << 3
-	var transports [2 * habitScopeMask][withDiaryTranscript + 1]http.Handler
+	const weightScopeMask = 1 << 4
+	var transports [2 * weightScopeMask][withDiaryTranscript + 1]http.Handler
 	for mask := range transports {
-		if !habitsEnabled && mask&habitScopeMask != 0 {
+		if (!habitsEnabled && mask&habitScopeMask != 0) || (!weightEnabled && mask&weightScopeMask != 0) {
 			continue
 		}
 		for disclosure := range transports[mask] {
@@ -110,6 +117,9 @@ func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer stri
 			}
 			if mask&habitScopeMask != 0 {
 				registerRemainingHabitsTool(server, options.HabitStore, authorizedAccount)
+			}
+			if mask&weightScopeMask != 0 {
+				registerLatestWeightTool(server, options.WeightStore, authorizedAccount)
 			}
 			transports[mask][disclosure] = streamableMealMCP(server)
 		}
@@ -152,6 +162,9 @@ func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer stri
 			}
 			if habitsEnabled && hasScope(mcpauth.ScopeHabitsRead) {
 				mask |= habitScopeMask
+			}
+			if weightEnabled && hasScope(mcpauth.ScopeWeightRead) {
+				mask |= weightScopeMask
 			}
 			disclosure := withoutDiary
 			if diaryEnabled && hasScope(mcpauth.ScopeDiaryRead) {
