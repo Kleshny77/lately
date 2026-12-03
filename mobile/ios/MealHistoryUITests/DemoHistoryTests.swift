@@ -1121,13 +1121,16 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
-    func testSetsDatedGoalForSimpleHabit() throws {
+    func testSetsDatedGoalForSimpleHabit() async throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
         guard env["LATELY_IOS_HABIT_GOAL_FIXTURE"] == "1" else {
             throw XCTSkip("Задайте LATELY_IOS_HABIT_GOAL_FIXTURE=1 для проверки цели привычки")
         }
         let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let habitID = UUID().uuidString.lowercased()
+        let name = "Цель \(habitID.prefix(6))"
+        try await seedHabitForGoalTest(endpoint, id: habitID, name: name)
         let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
         let app = XCUIApplication()
         app.launchEnvironment = [
@@ -1139,24 +1142,24 @@ final class DemoHistoryTests: XCTestCase {
         signInToDemo(in: app, endpoint: endpoint)
         try openHabits(in: app)
 
-        let name = "Цель \(UUID().uuidString.prefix(6))"
-        let create = app.buttons["habit.create.open"]
-        let nameField = app.textFields["habit.create.name"]
-        XCTAssertTrue(create.waitForExistence(timeout: 8))
-        if !create.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
-        create.tap()
-        if !nameField.waitForExistence(timeout: 3) {
-            dismissSavePasswordPrompt(in: app, installMonitor: false)
-            if create.isHittable { create.tap() }
+        let row = app.descendants(matching: .any)["habit.item.\(habitID)"].firstMatch
+        let more = app.buttons["habit.list.more"]
+        let clock = ContinuousClock()
+        let listDeadline = clock.now + .seconds(12)
+        while !row.waitForExistence(timeout: 3), more.exists, clock.now < listDeadline {
+            if !more.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
+            try scrollToDiaryRow(more, in: app)
+            more.tap()
         }
-        XCTAssertTrue(nameField.waitForExistence(timeout: 5))
-        nameField.tap()
-        nameField.typeText(name)
-        let createSave = app.buttons["habit.create.save"]
-        try scrollToDiaryRow(createSave, in: app)
-        createSave.tap()
-
+        if !row.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
+        try scrollToDiaryRow(row, in: app)
+        tapDiaryElement(row, in: app, horizontalFraction: 0.18)
         let open = app.buttons["habit.goal.open"]
+        if !open.waitForExistence(timeout: 3), row.exists {
+            dismissSavePasswordPrompt(in: app, installMonitor: false)
+            try scrollToDiaryRow(row, in: app)
+            tapDiaryElement(row, in: app, horizontalFraction: 0.18)
+        }
         let nextDay = app.buttons["habit.goal.nextDay"]
         let repetitions = app.textFields["habit.goal.repetitions"]
         let save = app.buttons["habit.goal.save"]
@@ -1177,6 +1180,7 @@ final class DemoHistoryTests: XCTestCase {
                 // Tap the label if the list did not deliver the synthesized center tap.
                 tapDiaryElement(open, in: app, horizontalFraction: 0.18)
             }
+            if !repetitions.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
             try scrollToDiaryRow(repetitions, in: app)
             for _ in 0..<daysFromToday { nextDay.tap() }
         }
@@ -1184,6 +1188,7 @@ final class DemoHistoryTests: XCTestCase {
         func setGoal(_ value: String, on date: String) throws {
             let current = repetitions.value as? String ?? ""
             let deleteCount = Int64(current) == nil ? 0 : current.count
+            if !repetitions.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
             repetitions.tap()
             repetitions.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: deleteCount) + value)
             XCTAssertEqual(repetitions.value as? String, value)
@@ -1225,6 +1230,28 @@ final class DemoHistoryTests: XCTestCase {
         app.navigationBars[name].buttons["habit.signOut"].tap()
         XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
         XCTAssertFalse(open.exists)
+    }
+
+    private func seedHabitForGoalTest(_ endpoint: DiaryEndpoint, id: String, name: String) async throws {
+        struct SetupSession: Decodable {
+            let accessToken: String
+            enum CodingKeys: String, CodingKey { case accessToken = "access_token" }
+        }
+
+        let data = try await fixtureRequest(endpoint, path: "/v1/auth/sessions", method: "POST", status: 201,
+                                            body: ["credential": endpoint.credential])
+        let token = try JSONDecoder().decode(SetupSession.self, from: data).accessToken
+        func revoke() async throws {
+            _ = try await fixtureRequest(endpoint, path: "/v1/auth/session", method: "DELETE", status: 204, token: token)
+        }
+        do {
+            _ = try await fixtureRequest(endpoint, path: "/v1/habits/\(id)", method: "PUT", status: 201,
+                                         body: ["name": name], token: token)
+        } catch {
+            try? await revoke()
+            throw error
+        }
+        try await revoke()
     }
 
     @MainActor
@@ -1640,13 +1667,19 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     private func fixtureRequest(
-        _ endpoint: DiaryEndpoint, path: String, method: String, status: Int
+        _ endpoint: DiaryEndpoint, path: String, method: String, status: Int,
+        body: [String: String]? = nil, token: String? = nil
     ) async throws -> Data {
         guard let url = URL(string: "\(endpoint.address)\(path)") else {
             throw EntryRelayError("Некорректный адрес стенда")
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
         request.httpMethod = method
+        if let body {
+            request.httpBody = try JSONEncoder().encode(body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == status else {
             throw EntryRelayError("Неожиданный ответ стенда")
