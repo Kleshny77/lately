@@ -22,6 +22,7 @@ from habit_calendar_fixture import HabitMonthRelay, HabitYearRelay
 from habit_compound_create_fixture import CompoundHabitCreationRelay
 from habit_create_fixture import FIRST, SECOND, HabitCreationRelay
 from habit_fixture import habit_relay, serve_habit_relay
+from habit_goal_fixture import HabitGoalRelay
 from wellbeing_fixture import WellbeingRelay
 
 
@@ -256,6 +257,7 @@ def smoke_habits(serial, port, credential):
     smoke_habit_calendar(serial, HabitMonthRelay, "readsHabitMonthAndReturnsToCurrentWeek", "month")
     # Both creation tests share their own temporary database and leave a signed-out app.
     smoke_habit_creation(serial)
+    smoke_habit_goal(serial)
 
     def request(method, path, status, payload=None, token=None):
         return demo_request(port, method, path, status, payload, token, None)
@@ -312,6 +314,22 @@ def smoke_habit_calendar(serial, relay_type, method, scale):
             raise RuntimeError("Не удалось остановить стенд проверки календаря привычки.")
 
 
+def smoke_habit_goal(serial):
+    require_emulator(serial)
+    demo = Demo(SimpleNamespace(requested=False))
+    try:
+        port, _, credential, _ = demo.start_backend(wal_segment_size_mb=1)
+        relay = HabitGoalRelay(port, demo.request_for(port), credential)
+        relay.seed()
+        with serve_habit_relay(relay) as relay_port:
+            run_habit_test(serial, relay_port, credential, "changesHabitGoalAndChecksLostReply")
+            relay.verify()
+        print("Android habit goal verified: dated changes, original marks, read-only recovery and sign-out.")
+    finally:
+        if not demo.close():
+            raise RuntimeError("Не удалось остановить стенд проверки цели привычки.")
+
+
 def run_habit_test(serial, relay_port, credential, method):
     result = adb(serial, "shell", "am", "instrument", "-w", "-r", "-e", "class", f"{HABIT_WEEK_TEST}#{method}",
                  "-e", "habit_origin", f"http://10.0.2.2:{relay_port}", "-e", "habit_credential", credential,
@@ -360,15 +378,20 @@ def main():
     parser.add_argument("--with-diary", action="store_true")
     parser.add_argument("--with-habits", action="store_true")
     parser.add_argument("--with-wellbeing", action="store_true")
-    parser.add_argument("--only-wellbeing", action="store_true")
+    separate = parser.add_mutually_exclusive_group()
+    separate.add_argument("--only-wellbeing", action="store_true")
+    separate.add_argument("--only-habit-goal", action="store_true")
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-\d+", args.serial):
         parser.error("Укажите серию отдельного эмулятора.")
-    if args.only_wellbeing:
+    if args.only_wellbeing or args.only_habit_goal:
         if args.api or args.key_file or args.with_diary or args.with_habits or args.with_wellbeing:
-            parser.error("Отдельная проверка самочувствия запускает свой демостенд.")
+            parser.error("Отдельная проверка запускает свой демостенд.")
         try:
-            smoke_wellbeing(args.serial)
+            if args.only_habit_goal:
+                smoke_habit_goal(args.serial)
+            else:
+                smoke_wellbeing(args.serial)
         except (DemoError, OSError, RuntimeError, UnicodeError) as error:
             print(error, file=sys.stderr)
             return 1

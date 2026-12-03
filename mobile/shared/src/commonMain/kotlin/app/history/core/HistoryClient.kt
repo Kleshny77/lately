@@ -11,6 +11,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.io.IOException
 import kotlin.uuid.Uuid
 
+private const val maxHabitTimesPerDay = 9_007_199_254_740_991L
+
 class HistoryClient internal constructor(
     private val api: HistoryApi,
     private val cache: HistoryCache,
@@ -252,6 +254,21 @@ class HistoryClient internal constructor(
                 HabitDayPartsResult.AuthRequired
             } catch (_: IOException) {
                 HabitDayPartsResult.Offline
+            }
+        }
+
+    /** Saves a simple habit's goal from a civil date. A null count removes the goal. */
+    suspend fun setHabitGoal(habitId: String, date: String, timesPerDay: Long?): HabitGoalUpdateResult =
+        serialized(onFailure = { HabitGoalUpdateResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized HabitGoalUpdateResult.AuthRequired
+            val id = canonicalUuid(habitId) ?: return@serialized HabitGoalUpdateResult.Unavailable
+            if (parseCalendarDate(date) == null || (timesPerDay != null && timesPerDay !in 1L..maxHabitTimesPerDay)) {
+                return@serialized HabitGoalUpdateResult.InvalidRequest
+            }
+            try {
+                api.setHabitGoal(session, id, date, timesPerDay)
+            } catch (_: AuthenticationRequired) {
+                HabitGoalUpdateResult.AuthRequired
             }
         }
 

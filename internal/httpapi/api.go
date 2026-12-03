@@ -104,6 +104,7 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 		mux.HandleFunc("PUT /v1/habits/{id}", api.withSession(api.createSimpleHabit))
 		mux.HandleFunc("PUT /v1/habits/{id}/compound", api.withSession(api.createCompoundHabit))
 		mux.HandleFunc("GET /v1/habits/{id}/history", api.withSession(api.getHabitHistory))
+		mux.HandleFunc("PUT /v1/habits/{id}/goals/{date}", api.withSession(api.setHabitGoal))
 		mux.HandleFunc("GET /v1/habits/{id}/parts", api.withSession(api.getHabitDayParts))
 		mux.HandleFunc("PUT /v1/habits/{id}/completions/{completion_id}", api.withSession(api.recordHabitCompletion))
 		mux.HandleFunc("PUT /v1/habits/{id}/parts/{part_id}/completions/{date}", api.withSession(api.recordHabitPartCompletion))

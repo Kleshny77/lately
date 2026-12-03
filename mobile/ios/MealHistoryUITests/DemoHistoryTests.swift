@@ -1121,6 +1121,103 @@ final class DemoHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testSetsDatedGoalForSimpleHabit() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_HABIT_GOAL_FIXTURE"] == "1" else {
+            throw XCTSkip("Задайте LATELY_IOS_HABIT_GOAL_FIXTURE=1 для проверки цели привычки")
+        }
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let namespace = try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": namespace,
+            "LATELY_IOS_HABIT_TODAY": "2025-01-01",
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        try openHabits(in: app)
+
+        let name = "Цель \(UUID().uuidString.prefix(6))"
+        let create = app.buttons["habit.create.open"]
+        XCTAssertTrue(create.waitForExistence(timeout: 8))
+        create.tap()
+        let nameField = app.textFields["habit.create.name"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 5))
+        nameField.tap()
+        nameField.typeText(name)
+        let createSave = app.buttons["habit.create.save"]
+        try scrollToDiaryRow(createSave, in: app)
+        createSave.tap()
+
+        let open = app.buttons["habit.goal.open"]
+        let nextDay = app.buttons["habit.goal.nextDay"]
+        let repetitions = app.textFields["habit.goal.repetitions"]
+        let save = app.buttons["habit.goal.save"]
+        let saved = app.staticTexts["habit.goal.saved"]
+        let count = app.staticTexts["habit.count.2025-01-01"]
+
+        func verifyLabel(_ element: XCUIElement, _ label: String) throws {
+            try scrollToDiaryRow(element, in: app)
+            let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", label), object: element)
+            XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 8), .completed)
+        }
+
+        func openGoal(daysFromToday: Int) throws {
+            try scrollToDiaryRow(open, in: app)
+            open.tap()
+            XCTAssertTrue(repetitions.waitForExistence(timeout: 5))
+            for _ in 0..<daysFromToday { nextDay.tap() }
+        }
+
+        func setGoal(_ value: String, on date: String) throws {
+            let current = repetitions.value as? String ?? ""
+            let deleteCount = Int64(current) == nil ? 0 : current.count
+            repetitions.tap()
+            repetitions.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: deleteCount) + value)
+            XCTAssertEqual(repetitions.value as? String, value)
+            try scrollToDiaryRow(save, in: app)
+            save.tap()
+            try verifyLabel(saved, "Изменение для \(date) сохранено.")
+        }
+
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        let mark = app.buttons["habit.mark"]
+        try scrollToDiaryRow(mark, in: app)
+        mark.tap()
+        try verifyLabel(count, "1")
+
+        try openGoal(daysFromToday: 0)
+        XCTAssertFalse(save.isEnabled)
+        try setGoal("2", on: "2025-01-01")
+        try verifyLabel(app.staticTexts["habit.goal.2025-01-01"], "2")
+
+        try openGoal(daysFromToday: 1)
+        try setGoal("3", on: "2025-01-02")
+        try verifyLabel(app.staticTexts["habit.goal.2025-01-02"], "3")
+
+        try openGoal(daysFromToday: 2)
+        let remove = app.buttons["habit.goal.remove"]
+        try scrollToDiaryRow(remove, in: app)
+        remove.tap()
+        try verifyLabel(saved, "Изменение для 2025-01-03 сохранено.")
+        try verifyLabel(app.staticTexts["habit.goal.2025-01-01"], "2")
+        try verifyLabel(app.staticTexts["habit.goal.2025-01-02"], "3")
+        try verifyLabel(app.staticTexts["habit.day.2025-01-03"], "2025-01-03")
+        XCTAssertFalse(app.staticTexts["habit.goal.2025-01-03"].exists)
+        try verifyLabel(count, "1")
+
+        try openGoal(daysFromToday: 0)
+        try scrollToDiaryRow(save, in: app)
+        save.tap()
+        XCTAssertTrue(app.staticTexts["habit.goal.error"].waitForExistence(timeout: 8))
+        app.navigationBars[name].buttons["habit.signOut"].tap()
+        XCTAssertTrue(app.textFields["login.endpoint"].waitForExistence(timeout: 15))
+        XCTAssertFalse(open.exists)
+    }
+
+    @MainActor
     func testCreatesSimpleHabitAndKeepsTheSameRequest() async throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
@@ -1479,7 +1576,9 @@ final class DemoHistoryTests: XCTestCase {
             }
         }
         guard open.waitForExistence(timeout: 4) else { throw EntryRelayError("Пункт «Привычки» не появился") }
-        open.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        // The menu's top overlay can cover the first item's center on iOS 26.
+        open.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.9)).tap()
+        if !close.waitForExistence(timeout: 3), open.exists { open.tap() }
         guard close.waitForExistence(timeout: 5) else { throw EntryRelayError("Экран привычек не открылся") }
     }
 

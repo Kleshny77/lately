@@ -466,6 +466,67 @@ class LiveDemoHabitWeekTest {
         node("habit_list").assertDoesNotExist()
     }
 
+    @Test
+    fun changesHabitGoalAndChecksLostReply() = withDemo { origin ->
+        fun goal(tag: String) = showInWeek(SIMPLE_ID, "habit_goal_$tag")
+
+        fun typeGoal(value: String) {
+            val field = goal("count")
+            field.performTextClearance()
+            field.performTextInput(value)
+        }
+
+        fun verifySaved(date: String) {
+            await("The saved goal did not refresh the week") { hasTag("habit_goal_saved") }
+            goal("saved").assertTextContains(date, substring = true)
+        }
+
+        openSecondPage()
+        selectHabit(COMPOUND_ID)
+        verifyToday(COMPOUND_ID, "1")
+        node("habit_goal_open").assertDoesNotExist()
+        node("habit_back").performClick()
+
+        selectHabit(SIMPLE_ID)
+        verifyToday(SIMPLE_ID, "0")
+        goal("open").assertIsEnabled().performClick()
+        goal("date").assertTextEquals("2025-01-01")
+        node("habit_mark").assertDoesNotExist()
+        typeGoal("0")
+        goal("save").assertIsNotEnabled()
+        typeGoal("2")
+        goal("save").assertIsEnabled().performClick()
+        verifySaved("2025-01-01")
+        goal("2025-01-01").assertTextEquals("2")
+
+        goal("next_day").performClick()
+        goal("date").assertTextEquals("2025-01-02")
+        typeGoal("3")
+        goal("save").performClick()
+        verifySaved("2025-01-02")
+        goal("2025-01-01").assertTextEquals("2")
+        goal("2025-01-02").assertTextEquals("3")
+        showInWeek(SIMPLE_ID, NEIGHBOR_COUNT).assertTextEquals("2")
+
+        repeat(4) { goal("next_day").performClick() }
+        goal("date").assertTextEquals("2025-01-06")
+        goal("remove").performClick()
+        await("The lost response did not offer to check the goal") { hasTag("habit_goal_check") }
+        goal("check").assertIsEnabled().performClick()
+        await("The next week date was not checked") { hasTag("habit_goal_observed") }
+        goal("observed").assertTextEquals("На 2025-01-06 дневная цель выключена.")
+        node("habit_goal_saved").assertDoesNotExist()
+        goal("2025-01-02").assertTextEquals("3")
+
+        goal("next_day").performClick()
+        goal("date").assertTextEquals("2025-01-07")
+        typeGoal("4")
+        goal("save").performClick()
+        await("The pending goal was not shown") { hasTag("habit_goal_progress") }
+        signOutBeforeReply(origin, SIMPLE_ID)
+        node("habit_goal_saved").assertDoesNotExist()
+    }
+
     private fun showInList(tag: String) = node(tag).also {
         node("habit_list").performScrollToNode(hasTestTag(tag))
         it.performScrollTo()

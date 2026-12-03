@@ -19,8 +19,11 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.URLBuilder
 import io.ktor.http.URLProtocol
 import io.ktor.http.Url
+import io.ktor.http.content.OutgoingContent
 import io.ktor.http.contentType
 import io.ktor.http.encodedPath
+import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.writeFully
 import kotlinx.io.IOException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -316,6 +319,34 @@ internal class HistoryApi(private val http: HttpClient) {
         return HabitDayPartsResult.Loaded(day)
     }
 
+    suspend fun setHabitGoal(session: StoredSession, habitId: String, date: String, timesPerDay: Long?): HabitGoalUpdateResult {
+        val payload = historyJson.encodeToString(HabitGoalRequest(timesPerDay)).encodeToByteArray()
+        val response = http.put("${session.origin}/v1/habits/$habitId/goals/$date") {
+            bearerAuth(session.token)
+            // OkHttp marks streamed content as one-shot. Recovery must not replay a date's old goal.
+            setBody(object : OutgoingContent.WriteChannelContent() {
+                override val contentType = ContentType.Application.Json
+                override val contentLength = payload.size.toLong()
+
+                override suspend fun writeTo(channel: ByteWriteChannel) {
+                    channel.writeFully(payload)
+                }
+            })
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return HabitGoalUpdateResult.InvalidRequest
+            HttpStatusCode.NotFound -> return HabitGoalUpdateResult.Unavailable
+            HttpStatusCode.Conflict -> {
+                when (response.errorCode()) {
+                    "habit_goal_date_conflict" -> return HabitGoalUpdateResult.DateConflict
+                    "habit_uses_parts" -> return HabitGoalUpdateResult.UsesParts
+                }
+            }
+        }
+        response.requireStatus(HttpStatusCode.NoContent)
+        return HabitGoalUpdateResult.Accepted
+    }
+
     suspend fun markHabitCompletion(
         session: StoredSession,
         habitId: String,
@@ -524,6 +555,9 @@ internal fun encodeWellbeingEntryRequest(mood: Int?, energy: Int?): String =
 
 @Serializable
 private data class WellbeingEntryRequest(val mood: Int?, val energy: Int?)
+
+@Serializable
+private data class HabitGoalRequest(@SerialName("times_per_day") val timesPerDay: Long?)
 
 @Serializable
 private data class HabitCompletionRequest(val date: String)
