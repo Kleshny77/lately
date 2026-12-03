@@ -616,32 +616,41 @@ func summarizeCalendarMeals(ctx context.Context, db mealQueryer, account, date s
 	return summarizeMeals(ctx, db, account, date, "event_date = $2::text::date", date)
 }
 
+// Round each serving before summing so the total matches the visible entries.
+const exactMealProteinSQL = `COALESCE(prepared_protein_mg, (grams::bigint*protein_mg_per_100g+50)/100)`
+const measuredProteinEstimateSQL = `(grams::bigint*protein_estimate_mg_per_100g+50)/100`
+const mealProteinContributionsSQL = exactMealProteinSQL + ` AS protein_mg,
+	COALESCE(` + measuredProteinEstimateSQL + `, (household_portion #>> '{estimated_protein_mg,min}')::bigint) AS estimated_min,
+	COALESCE(` + measuredProteinEstimateSQL + `, (household_portion #>> '{estimated_protein_mg,max}')::bigint) AS estimated_max`
+
+const proteinSummarySQL = `
+	count(protein_mg) AS meals_with_protein,
+	sum(protein_mg)::bigint AS known_protein_mg,
+	sum(estimated_min)::bigint AS estimated_min, sum(estimated_max)::bigint AS estimated_max,
+	sum(COALESCE(protein_mg,estimated_min))::bigint AS total_min,
+	sum(COALESCE(protein_mg,estimated_max))::bigint AS total_max`
+
 func summarizeMeals(ctx context.Context, db mealQueryer, account, date, mealPredicate string, args ...any) (Summary, error) {
 	result := Summary{Date: date}
-	// Round each serving before summing so the total matches the visible entries.
 	var estimatedMin, estimatedMax, totalMin, totalMax *int64
-	err := db.QueryRow(ctx, `WITH portions AS (
-		SELECT COALESCE(prepared_protein_mg, (grams::bigint*protein_mg_per_100g+50)/100) AS protein_mg,
-			(grams::bigint*protein_estimate_mg_per_100g+50)/100 AS measured_estimate, household_portion
+	err := db.QueryRow(ctx, `WITH contributions AS (
+		SELECT `+mealProteinContributionsSQL+`
 		FROM meals WHERE account_id=$1 AND deleted_at IS NULL AND `+mealPredicate+`
-	), contributions AS (
-		SELECT protein_mg,
-			COALESCE(measured_estimate,(household_portion #>> '{estimated_protein_mg,min}')::bigint) AS estimated_min,
-			COALESCE(measured_estimate,(household_portion #>> '{estimated_protein_mg,max}')::bigint) AS estimated_max
-		FROM portions
 	)
-	SELECT count(*), count(protein_mg), sum(protein_mg)::bigint, sum(estimated_min)::bigint, sum(estimated_max)::bigint,
-		sum(COALESCE(protein_mg,estimated_min))::bigint, sum(COALESCE(protein_mg,estimated_max))::bigint
+	SELECT count(*), `+proteinSummarySQL+`
 	FROM contributions`, append([]any{account}, args...)...).
 		Scan(&result.MealCount, &result.ProteinCount, &result.KnownProtein, &estimatedMin, &estimatedMax, &totalMin, &totalMax)
 	if err != nil {
 		return Summary{}, err
 	}
-	if estimatedMin != nil && estimatedMax != nil {
-		result.EstimatedProteinMg = &AmountRange{Min: *estimatedMin, Max: *estimatedMax}
-	}
-	if totalMin != nil && totalMax != nil {
-		result.TotalProteinMg = &AmountRange{Min: *totalMin, Max: *totalMax}
-	}
+	result.EstimatedProteinMg = summaryProteinRange(estimatedMin, estimatedMax)
+	result.TotalProteinMg = summaryProteinRange(totalMin, totalMax)
 	return result, nil
+}
+
+func summaryProteinRange(min, max *int64) *AmountRange {
+	if min == nil || max == nil {
+		return nil
+	}
+	return &AmountRange{Min: *min, Max: *max}
 }

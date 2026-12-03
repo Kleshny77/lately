@@ -3185,6 +3185,38 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/nutrition/weeks/{date}:
+    parameters:
+      - name: date
+        in: path
+        required: true
+        description: Последняя календарная дата периода включительно. Самая ранняя допустимая дата — 0001-01-07.
+        schema:
+          $ref: '#/components/schemas/CalendarDate'
+        example: '2026-11-24'
+    get:
+      operationId: getNutritionWeek
+      summary: Получить итог питания за семь календарных дат
+      responses:
+        '200':
+          description: |
+            Сводка действующих записей аккаунта по календарным датам записей.
+            Результат включает все семь дат, в том числе даты без записей.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NutritionWeek'
+        '400':
+          description: Некорректная дата или начало периода раньше 0001-01-01.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
 components:
   headers:
     StockLotLocation:
@@ -5014,6 +5046,68 @@ components:
         total_protein_mg:
           $ref: '#/components/schemas/HouseholdAmountRange'
           description: Сумма известного белка и оценочных вкладов. При наличии estimated_protein_mg её можно отобразить с «≈».
+    NutritionWeek:
+      type: object
+      required: [from, to, days]
+      additionalProperties: false
+      properties:
+        from:
+          $ref: '#/components/schemas/CalendarDate'
+        to:
+          $ref: '#/components/schemas/CalendarDate'
+        days:
+          type: array
+          description: Даты от первой до последней в порядке возрастания.
+          minItems: 7
+          maxItems: 7
+          items:
+            $ref: '#/components/schemas/NutritionWeekDay'
+    NutritionWeekDay:
+      type: object
+      required: [date, meal_count, meals_with_energy, known_energy_kcal, meals_with_protein, meals_with_estimated_protein, known_protein_mg]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        meal_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число действующих записей питания за дату. Ноль означает пропуск.
+        meals_with_energy:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число записей с известными калориями, включая подтверждённый ноль.
+        known_energy_kcal:
+          type: [string, 'null']
+          pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$'
+          description: |
+            Сумма известных калорий в ккал. Каждая порция округляется до шести
+            десятичных знаков по правилу CSV перед суммированием. null означает
+            отсутствие известных значений, строка "0" означает нулевую сумму после округления.
+          examples: ['0', '420.001', null]
+        meals_with_protein:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число записей с известным белком, включая нулевые значения.
+        meals_with_estimated_protein:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число записей с оценкой белка без точного значения.
+        known_protein_mg:
+          type: [integer, 'null']
+          format: int64
+          minimum: 0
+          description: Сумма известного белка в миллиграммах. null означает отсутствие известных значений.
+        estimated_protein_mg:
+          $ref: '#/components/schemas/HouseholdAmountRange'
+          description: Сумма оценочных вкладов в миллиграммах.
+        total_protein_mg:
+          $ref: '#/components/schemas/HouseholdAmountRange'
+          description: Сумма известного белка и оценочных вкладов в миллиграммах.
     InvalidRequestError:
       type: object
       required: [code, field]
