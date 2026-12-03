@@ -6,7 +6,7 @@ import {
   SessionRequired, setDiaryAccess, signIn, validCorrectionRevision, validPortionGrams,
 } from "./api";
 import type { DiaryAccess, Meal, PortionCorrection, Session, WeightMeasurement } from "./api";
-import { HabitConnectionSettings } from "./HabitConnectionSettings";
+import { ConnectionReadSettings } from "./ConnectionReadSettings";
 import { MealExport } from "./MealExport";
 import "./styles.css";
 
@@ -351,7 +351,8 @@ function App() {
             onChange={(settings, selected) => setScreen({ ...screen, settings: { ...settings, selected, notice: undefined } })}
             onSave={(event, settings) => void saveDiaryAccess(event, { ...screen, settings })}
           />
-          <HabitConnectionSettings session={screen.session} onSessionExpired={endExpiredSession} />
+          <ConnectionReadSettings access="habit" session={screen.session} onSessionExpired={endExpiredSession} />
+          <ConnectionReadSettings access="weight" session={screen.session} onSessionExpired={endExpiredSession} />
         </>
       )}
 

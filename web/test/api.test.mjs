@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   correctPortion, getDiaryAccess, getHabitAccess, getHistory, getLatestWeight, getMeal, getMealExport, mealIdFromFragment,
-  revokeSession, SessionRequired, setDiaryAccess, setHabitAccess, signIn, validCorrectionRevision, validPortionGrams,
+  getWeightAccess, revokeSession, SessionRequired, setDiaryAccess, setHabitAccess, setWeightAccess,
+  signIn, validCorrectionRevision, validPortionGrams,
 } from "../src/api.ts";
 
 const id = "0e4694f6-7d0a-40f1-95d5-998c720d631d";
@@ -196,57 +197,63 @@ test("distinguishes inaccessible diary settings from an expired session and an u
   await assert.rejects(setDiaryAccess(session, "off", signal), SessionRequired);
 });
 
-test("reads and changes habit access using only its own grant route", async (t) => {
-  const calls = [];
-  const replies = [false, true, false];
-  t.mock.method(globalThis, "fetch", async (path, init) => {
-    calls.push([path, init]);
-    return Response.json({ enabled: replies.shift() });
-  });
-  const { signal } = new AbortController();
-  const session = { accessToken: token };
-  assert.equal(await getHabitAccess(session, signal), false);
-  assert.equal(await setHabitAccess(session, true, signal), true);
-  assert.equal(await setHabitAccess(session, false, signal), false);
-  const path = "/v1/mcp/grant/habits";
-  const common = { cache: "no-store", credentials: "omit", redirect: "error", signal };
-  const headers = { Authorization: "Bearer " + token };
-  assert.deepEqual(calls, [
-    [path, { ...common, headers }],
-    [path, {
-      ...common, method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: '{"enabled":true}',
-    }],
-    [path, {
-      ...common, method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: '{"enabled":false}',
-    }],
-  ]);
-});
+const grantSwitches = [
+  { grant: "habit", path: "/v1/mcp/grant/habits", getAccess: getHabitAccess, setAccess: setHabitAccess },
+  { grant: "weight", path: "/v1/mcp/grant/weight", getAccess: getWeightAccess, setAccess: setWeightAccess },
+];
 
-test("distinguishes unavailable habit access, expired sessions, and unconfirmed saves", async (t) => {
-  const replies = [
-    new Response(null, { status: 403 }),
-    new Response("route not found", { status: 404 }),
-    new Response(null, { status: 401 }),
-    Response.json({ enabled: null }),
-    Response.json({ enabled: "false" }),
-    Response.json({ enabled: false, extra: true }),
-    Response.json({ enabled: false }),
-    new Response(null, { status: 403 }),
-    new Response(null, { status: 401 }),
-  ];
-  t.mock.method(globalThis, "fetch", async () => replies.shift());
-  const { signal } = new AbortController();
-  const session = { accessToken: token };
-  assert.equal(await getHabitAccess(session, signal), null);
-  assert.equal(await getHabitAccess(session, signal), null);
-  await assert.rejects(getHabitAccess(session, signal), SessionRequired);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await assert.rejects(getHabitAccess(session, signal), /Invalid habit access response/);
-  }
-  await assert.rejects(setHabitAccess(session, true, signal), /Unexpected saved habit access/);
-  assert.equal(await setHabitAccess(session, true, signal), null);
-  await assert.rejects(setHabitAccess(session, true, signal), SessionRequired);
-});
+for (const { grant, path, getAccess, setAccess } of grantSwitches) {
+  test(`reads and changes ${grant} access using only its own grant route`, async (t) => {
+    const calls = [];
+    const replies = [false, true, false];
+    t.mock.method(globalThis, "fetch", async (path, init) => {
+      calls.push([path, init]);
+      return Response.json({ enabled: replies.shift() });
+    });
+    const { signal } = new AbortController();
+    const session = { accessToken: token };
+    assert.equal(await getAccess(session, signal), false);
+    assert.equal(await setAccess(session, true, signal), true);
+    assert.equal(await setAccess(session, false, signal), false);
+    const common = { cache: "no-store", credentials: "omit", redirect: "error", signal };
+    const headers = { Authorization: "Bearer " + token };
+    assert.deepEqual(calls, [
+      [path, { ...common, headers }],
+      [path, {
+        ...common, method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: '{"enabled":true}',
+      }],
+      [path, {
+        ...common, method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: '{"enabled":false}',
+      }],
+    ]);
+  });
+
+  test(`distinguishes unavailable ${grant} access, expired sessions, and unconfirmed saves`, async (t) => {
+    const replies = [
+      new Response(null, { status: 403 }),
+      new Response("route not found", { status: 404 }),
+      new Response(null, { status: 401 }),
+      Response.json({ enabled: null }),
+      Response.json({ enabled: "false" }),
+      Response.json({ enabled: false, extra: true }),
+      Response.json({ enabled: false }),
+      new Response(null, { status: 403 }),
+      new Response(null, { status: 401 }),
+    ];
+    t.mock.method(globalThis, "fetch", async () => replies.shift());
+    const { signal } = new AbortController();
+    const session = { accessToken: token };
+    assert.equal(await getAccess(session, signal), null);
+    assert.equal(await getAccess(session, signal), null);
+    await assert.rejects(getAccess(session, signal), SessionRequired);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await assert.rejects(getAccess(session, signal), { message: `Invalid ${grant} access response` });
+    }
+    await assert.rejects(setAccess(session, true, signal), { message: `Unexpected saved ${grant} access` });
+    assert.equal(await setAccess(session, true, signal), null);
+    await assert.rejects(setAccess(session, true, signal), SessionRequired);
+  });
+}
 
 const correction = Object.freeze({ mealId: id, grams: 28, revision: 1, idempotencyKey: "test-correction-1" });
 const correctedMeal = { ...oldMeal, grams: correction.grams, revision: 2 };
