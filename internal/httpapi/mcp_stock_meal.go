@@ -58,13 +58,17 @@ type completedStockMealDebit struct {
 	StockDebit mcpStockDebitState `json:"stock_debit"`
 }
 
-func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
+func stockMealRecordingSchema(requireStockDebit bool) *jsonschema.Schema {
 	recordSchema, err := jsonschema.For[recordStockMealInput](nil)
 	if err != nil {
 		panic(err)
 	}
-	recordSchema.OneOf = []*jsonschema.Schema{
-		{Required: []string{"stock_debit"}}, {Required: []string{"stock_debit_pending_reason"}},
+	if requireStockDebit {
+		recordSchema.OneOf = []*jsonschema.Schema{
+			{Required: []string{"stock_debit"}}, {Required: []string{"stock_debit_pending_reason"}},
+		}
+	} else {
+		recordSchema.Not = &jsonschema.Schema{Required: []string{"stock_debit", "stock_debit_pending_reason"}}
 	}
 	fields := recordSchema.Properties
 	fields["idempotency_key"].Pattern = operationPattern.String()
@@ -76,6 +80,11 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 	debit := fields["stock_debit"]
 	debit.Type, debit.Types = "object", nil
 	setMCPStockDebitSchema(debit.Properties)
+	return recordSchema
+}
+
+func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
+	recordSchema := stockMealRecordingSchema(true)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "record_stock_meal",
 		InputSchema: recordSchema,
@@ -181,11 +190,17 @@ func parseStockMealRecording(args json.RawMessage) (string, nutrition.CreateMeal
 		}
 		return "", nutrition.CreateMeal{}, mcpInvalidField("")
 	}
+	command, err := mealRecordingCommand(input, true)
+	return input.IdempotencyKey, command, err
+}
+
+func mealRecordingCommand(input recordStockMealInput, requireStockDebit bool) (nutrition.CreateMeal, error) {
 	if !operationPattern.MatchString(input.IdempotencyKey) {
-		return "", nutrition.CreateMeal{}, mcpInvalidField("idempotency_key")
+		return nutrition.CreateMeal{}, mcpInvalidField("idempotency_key")
 	}
-	if (input.StockDebit == nil) == (input.StockDebitPendingReason == nil) {
-		return "", nutrition.CreateMeal{}, mcpInvalidField("stock_debit")
+	hasDebit, hasPendingDebit := input.StockDebit != nil, input.StockDebitPendingReason != nil
+	if (hasDebit && hasPendingDebit) || (requireStockDebit && !hasDebit && !hasPendingDebit) {
+		return nutrition.CreateMeal{}, mcpInvalidField("stock_debit")
 	}
 	command := nutrition.CreateMeal{
 		Name: input.Name, Date: input.Date, Grams: input.Grams, ProductID: input.ProductID,
@@ -195,14 +210,14 @@ func parseStockMealRecording(args json.RawMessage) (string, nutrition.CreateMeal
 	if input.StockDebit != nil {
 		debit, err := parseMCPStockDebit(*input.StockDebit, "stock_debit.")
 		if err != nil {
-			return "", nutrition.CreateMeal{}, err
+			return nutrition.CreateMeal{}, err
 		}
 		command.StockDebit = &debit
 	}
 	if field := normalizeCreateMeal(&command); field != "" {
-		return "", nutrition.CreateMeal{}, mcpInvalidField(field)
+		return nutrition.CreateMeal{}, mcpInvalidField(field)
 	}
-	return input.IdempotencyKey, command, nil
+	return command, nil
 }
 
 func stockMealRecording(meal nutrition.Meal, command nutrition.CreateMeal) recordedStockMeal {
@@ -212,7 +227,10 @@ func stockMealRecording(meal nutrition.Meal, command nutrition.CreateMeal) recor
 		debit := nutrition.StockDebitState{Status: "completed", Debit: command.StockDebit}
 		return recordedStockMeal{Meal: meal, StockDebit: stockDebitResult(debit)}
 	}
-	return recordedStockMeal{Meal: meal, StockDebit: mcpStockDebitState{Status: "pending", Reason: *command.StockDebitPendingReason}}
+	if command.StockDebitPendingReason != nil {
+		return recordedStockMeal{Meal: meal, StockDebit: mcpStockDebitState{Status: "pending", Reason: *command.StockDebitPendingReason}}
+	}
+	return recordedStockMeal{Meal: meal, StockDebit: mcpStockDebitState{Status: "not_requested"}}
 }
 
 func setMCPStockDebitSchema(fields map[string]*jsonschema.Schema) {
