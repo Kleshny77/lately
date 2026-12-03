@@ -19,7 +19,7 @@ final class HistoryPresenter {
     private(set) var isBusy = false
 
     init() {
-        let client = try? PlatformStorage.makeClient()
+        let client = PlatformStorage.historyClient()
         self.client = client
         #if DEBUG
         diary = DiaryDemo(client: client)
@@ -90,6 +90,8 @@ final class HistoryPresenter {
         habitWeek.close()
         wellbeing.resetSession()
         weight.close()
+        WeightBackgroundSync.shared.suspendForSessionChange()
+        defer { WeightBackgroundSync.shared.sessionDidChange() }
         #endif
         let result = await perform {
             try await client.signIn(baseUrl: endpoint, credential: credential)
@@ -115,6 +117,8 @@ final class HistoryPresenter {
         habitWeek.close()
         wellbeing.resetSession()
         weight.close()
+        WeightBackgroundSync.shared.suspendForSessionChange()
+        defer { WeightBackgroundSync.shared.sessionDidChange() }
         #endif
         await perform { try await client.signOut() }
     }

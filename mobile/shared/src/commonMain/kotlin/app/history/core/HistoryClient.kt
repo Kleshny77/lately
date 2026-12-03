@@ -29,6 +29,37 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    suspend fun weightSyncScope(): WeightSyncScope? =
+        serialized(onFailure = { null }) { readSession()?.weightSyncScope() }
+
+    suspend fun readWeightSync(scope: WeightSyncScope): WeightSyncResult =
+        withWeightSync(scope) { session -> api.readWeightSync(session) }
+
+    suspend fun setWeightSync(
+        scope: WeightSyncScope,
+        sourceID: String?,
+        enabled: Boolean,
+        baseRevision: Long,
+    ): WeightSyncResult = withWeightSync(scope) { session ->
+        val source = sourceID?.let(::canonicalUuid)
+        if (!isWeightWriteRevision(baseRevision) ||
+            (enabled && source == null) || (!enabled && sourceID != null)
+        ) return@withWeightSync WeightSyncResult(WeightSyncStatus.INVALID_REQUEST)
+        api.setWeightSync(session, WeightSyncSettingsRequest(enabled, baseRevision, source))
+    }
+
+    suspend fun applyWeightSync(
+        scope: WeightSyncScope,
+        sourceID: String,
+        baseRevision: Long,
+        upserts: List<AccountWeightSample>,
+        deletes: List<String>,
+    ): WeightSyncResult = withWeightSync(scope) { session ->
+        val batch = weightSyncBatch(sourceID, baseRevision, upserts, deletes)
+            ?: return@withWeightSync WeightSyncResult(WeightSyncStatus.INVALID_REQUEST)
+        api.applyWeightSync(session, batch)
+    }
+
     /** Reads saved diary days newest first. Pass nextBefore to request the next page. */
     suspend fun diaryDays(before: String? = null, limit: Int = 20): DiaryDaysResult =
         serialized(onFailure = { DiaryDaysResult.Error }) {
@@ -663,6 +694,19 @@ class HistoryClient internal constructor(
         historyJson.decodeFromString<StoredSession>(it).also { session ->
             check(originFor(session.origin, allowLocalHttp) == session.origin)
             check(session.accountID.isNotBlank() && bearerToken.matches(session.token))
+        }
+    }
+
+    private suspend fun withWeightSync(
+        scope: WeightSyncScope,
+        operation: suspend (StoredSession) -> WeightSyncResult,
+    ): WeightSyncResult = serialized(onFailure = { WeightSyncResult(WeightSyncStatus.ERROR) }) {
+        val session = readSession() ?: return@serialized WeightSyncResult(WeightSyncStatus.AUTH_REQUIRED)
+        if (scope != session.weightSyncScope()) return@serialized WeightSyncResult(WeightSyncStatus.STALE_SCOPE)
+        try {
+            operation(session)
+        } catch (_: IOException) {
+            WeightSyncResult(WeightSyncStatus.OFFLINE)
         }
     }
 
