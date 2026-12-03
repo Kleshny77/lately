@@ -127,10 +127,12 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 }
 
 type apiError struct {
-	Code      string          `json:"code"`
-	Field     string          `json:"field,omitempty"`
-	Current   *nutrition.Meal `json:"current,omitempty"`
-	ReceiptID string          `json:"receipt_id,omitempty"`
+	Code              string                       `json:"code"`
+	Field             string                       `json:"field,omitempty"`
+	Current           *nutrition.Meal              `json:"current,omitempty"`
+	ReceiptID         string                       `json:"receipt_id,omitempty"`
+	TimeCount         *nutrition.CurrentStockCount `json:"time_count,omitempty"`
+	RequiresExactTime bool                         `json:"requires_exact_time,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -153,6 +155,7 @@ func apiErrorResponse(err error) (int, apiError) {
 	var invalidReceipt nutrition.InvalidReceipt
 	var invalidStock nutrition.InvalidStockInput
 	var invalidReading nutrition.InvalidPackageReading
+	var replacementTiming nutrition.StockDebitReplacementNeedsTiming
 	switch {
 	case errors.Is(err, accounts.ErrUnauthorized):
 		return http.StatusUnauthorized, apiError{Code: "unauthorized"}
@@ -210,6 +213,12 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "stock_debit_not_pending"}
 	case errors.Is(err, nutrition.ErrStockDebitAlreadyCompleted):
 		return http.StatusConflict, apiError{Code: "stock_debit_already_completed"}
+	case errors.As(err, &replacementTiming):
+		return http.StatusConflict, apiError{
+			Code:              "stock_timing_confirmation_required",
+			TimeCount:         new(nutrition.StockCountObservation(replacementTiming.Count)),
+			RequiresExactTime: replacementTiming.RequiresExactTime,
+		}
 	case errors.Is(err, nutrition.ErrStockTimingConfirmationRequired):
 		return http.StatusConflict, apiError{Code: "stock_timing_confirmation_required"}
 	case errors.Is(err, nutrition.ErrProductNotFound):

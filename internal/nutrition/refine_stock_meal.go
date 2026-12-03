@@ -10,13 +10,14 @@ import (
 )
 
 type RefineStockMeal struct {
-	Revision      int64       `json:"revision"`
-	ProductID     string      `json:"product_id"`
-	Grams         *int        `json:"grams,omitempty"`
-	StockDebit    *StockDebit `json:"stock_debit,omitempty"`
-	ConsumedAt    *time.Time  `json:"consumed_at,omitempty"`
-	CountID       *string     `json:"count_id,omitempty"`
-	CountPosition string      `json:"position,omitempty"`
+	Revision        int64       `json:"revision"`
+	ProductID       string      `json:"product_id"`
+	Grams           *int        `json:"grams,omitempty"`
+	StockDebit      *StockDebit `json:"stock_debit,omitempty"`
+	ConsumedAt      *time.Time  `json:"consumed_at,omitempty"`
+	CountID         *string     `json:"count_id,omitempty"`
+	CountPosition   string      `json:"position,omitempty"`
+	ReplaceExisting bool        `json:"replace_existing,omitempty"`
 }
 
 type RefinedStockMeal struct {
@@ -33,6 +34,8 @@ func normalizeStockMealRefinement(input RefineStockMeal) (RefineStockMeal, error
 		return input, InvalidStockInput{Field: "revision"}
 	case !valid:
 		return input, InvalidStockInput{Field: "product_id"}
+	case input.ReplaceExisting && input.StockDebit == nil:
+		return input, InvalidStockInput{Field: "stock_debit"}
 	case input.Grams != nil && (*input.Grams < 1 || *input.Grams > 100_000):
 		return input, InvalidStockInput{Field: "grams"}
 	}
@@ -97,15 +100,40 @@ func refineStockMeal(ctx context.Context, tx pgx.Tx, account, id string, input R
 	if current.Revision != input.Revision {
 		return RefinedStockMeal{}, VersionConflict{Current: current}
 	}
-	var provided *ProteinEstimate
-	if current.ProductID != nil && *current.ProductID == input.ProductID {
-		provided = current.ProteinEstimate
+	sameProduct := current.ProductID != nil && *current.ProductID == input.ProductID
+	if input.ReplaceExisting && current.ProductID == nil && current.CompositionVersionID != nil {
+		err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_product_composition_versions
+			WHERE account_id = $1 AND id = $2 AND product_id = $3)`,
+			account, *current.CompositionVersionID, input.ProductID).Scan(&sameProduct)
+		if err != nil {
+			return RefinedStockMeal{}, err
+		}
 	}
-	source, err := readMealProductProtein(ctx, tx, account, input.ProductID, provided)
-	if err != nil {
-		return RefinedStockMeal{}, err
+	var source mealProductProtein
+	if input.ReplaceExisting && sameProduct {
+		source = mealProductProtein{versionID: current.CompositionVersionID, exact: current.ProteinMgPer100g, estimate: current.ProteinEstimate}
+	} else {
+		var provided *ProteinEstimate
+		if sameProduct {
+			provided = current.ProteinEstimate
+		}
+		source, err = readMealProductProtein(ctx, tx, account, input.ProductID, provided)
+		if err != nil {
+			return RefinedStockMeal{}, err
+		}
 	}
-	debit, question, err := refineMealDebit(ctx, tx, account, id, input)
+	var debit StockDebitState
+	var question *stockTimingQuestion
+	var replacementName *string
+	if input.ReplaceExisting {
+		var name string
+		debit, name, err = replaceMealStockDebit(ctx, tx, account, current, input)
+		if !sameProduct {
+			replacementName = &name
+		}
+	} else {
+		debit, question, err = refineMealDebit(ctx, tx, account, id, input)
+	}
 	if err != nil {
 		return RefinedStockMeal{}, err
 	}
@@ -121,10 +149,10 @@ func refineStockMeal(ctx context.Context, tx pgx.Tx, account, id string, input R
 	meal, err := readChangedMeal(ctx, tx, account, id, tx.QueryRow(ctx, `UPDATE meals SET
 		product_id = $4, grams = COALESCE($5::integer, grams), household_portion = $6,
 		composition_version_id = $7, protein_mg_per_100g = $8, protein_estimate_mg_per_100g = $9,
-		protein_estimate_source_url = $10, revision = revision + 1
+		protein_estimate_source_url = $10, name = COALESCE($11::text, name), revision = revision + 1
 		WHERE account_id = $1 AND id = $2 AND revision = $3 AND deleted_at IS NULL
 		RETURNING `+mealColumns, account, id, input.Revision, input.ProductID, input.Grams, household,
-		source.versionID, source.exact, estimated, estimateURL))
+		source.versionID, source.exact, estimated, estimateURL, replacementName))
 	if err != nil {
 		return RefinedStockMeal{}, err
 	}
@@ -219,14 +247,7 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 			}
 		}
 	}
-	if _, err := debitStockLot(ctx, tx, account, debit); err != nil {
-		return StockDebitState{}, nil, err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO meal_stock_debits
-		(account_id, meal_id, lot_id, quantity_milli, spent_not_before, spent_not_after, time_count_id, count_position)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''))`, account, mealID,
-		debit.LotID, debit.QuantityMilli, first, last, countID, position)
-	if err != nil {
+	if err := recordTimedStockDebit(ctx, tx, account, mealID, debit, first, last, countID, position); err != nil {
 		return StockDebitState{}, nil, err
 	}
 	if question != nil {
@@ -235,6 +256,17 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 		}
 	}
 	return StockDebitState{Status: "completed", Debit: &debit}, nil, nil
+}
+
+func recordTimedStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, debit StockDebit, first, last time.Time, countID *string, position string) error {
+	if _, err := debitStockLot(ctx, tx, account, debit); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO meal_stock_debits
+		(account_id, meal_id, lot_id, quantity_milli, spent_not_before, spent_not_after, time_count_id, count_position)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''))`, account, mealID,
+		debit.LotID, debit.QuantityMilli, first, last, countID, position)
+	return err
 }
 
 type refinementLot struct {

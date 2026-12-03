@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 32
+const latestNutritionTestSchema = 33
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -243,7 +243,7 @@ func snapshotLegacyDebitsAfterTimingUpgrade(t *testing.T, pool *pgxpool.Pool, sn
 	var timed int
 	err := pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data), '[]')::text,
 		count(*) FILTER (WHERE has_timing) FROM (
-			SELECT to_jsonb(d) - ARRAY['spent_not_before','spent_not_after','time_count_id','count_position'] AS row_data,
+			SELECT to_jsonb(d) - ARRAY['id','spent_not_before','spent_not_after','time_count_id','count_position'] AS row_data,
 				spent_not_before IS NOT NULL OR spent_not_after IS NOT NULL OR time_count_id IS NOT NULL OR count_position IS NOT NULL AS has_timing
 			FROM meal_stock_debits d
 		) projected`).Scan(&debits, &timed)

@@ -45,7 +45,7 @@ const mealStockDebitQuery = `SELECT COALESCE(p.reason, ''), COALESCE(d.lot_id::t
 	COALESCE(d.quantity_milli, 0), COALESCE(l.quantity_unit, '')
 	FROM meals m
 	LEFT JOIN meal_pending_stock_debits p ON (p.account_id, p.meal_id) = (m.account_id, m.id)
-	LEFT JOIN meal_stock_debits d ON (d.account_id, d.meal_id) = (m.account_id, m.id)
+	LEFT JOIN meal_stock_debits d ON (d.account_id, d.meal_id) = (m.account_id, m.id) AND d.restored_at IS NULL
 	LEFT JOIN inventory_lots l ON (l.account_id, l.id) = (d.account_id, d.lot_id)
 	WHERE m.account_id = $1 AND m.id = $2 AND m.deleted_at IS NULL`
 
