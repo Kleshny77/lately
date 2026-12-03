@@ -3779,6 +3779,28 @@ class HabitGoalUpdateTest {
     }
 
     @Test
+    fun writesBufferedJsonWhenTheTransportHandlesOneShotDelivery() = runTest {
+        withDatabase { path ->
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val goalPath = "/v1/habits/$historyHabitId/goals/$historyDay"
+            withHttp(MockEngine { request ->
+                assertEquals(goalPath, request.url.encodedPath)
+                assertTrue(isHabitGoalWrite(request.method.value, request.url.encodedPath))
+                assertFalse(isHabitGoalWrite(HttpMethod.Get.value, request.url.encodedPath))
+                assertFalse(isHabitGoalWrite(request.method.value, habitHistoryPath))
+                val body = assertIs<TextContent>(request.body)
+                assertEquals(ContentType.Application.Json, body.contentType)
+                assertEquals("""{"times_per_day":null}""", body.text)
+                respond("", HttpStatusCode.NoContent)
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true, streamHabitGoalBody = false)
+                assertEquals(HabitGoalUpdateResult.Accepted, client.setHabitGoal(historyHabitId, historyDay, null))
+            }
+        }
+    }
+
+    @Test
     fun validatesSessionAndInputBeforeSendingAndDistinguishesKnownResponses() = runTest {
         withDatabase { path ->
             val vault = TestVault()

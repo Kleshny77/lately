@@ -19,6 +19,7 @@ WRITES = [(DATES[2], 2), (DATES[3], 3), (CLEAR_DATE, None), (AFTER_CLEAR, 4)]
 class HabitGoalRelay(HabitRelay):
     def __init__(self, backend_port, request, credential):
         super().__init__(backend_port, request, credential)
+        self.goal_requests = []
         self.goal_writes = []
         self.dropped = False
 
@@ -27,6 +28,9 @@ class HabitGoalRelay(HabitRelay):
         if handler.command != "PUT" or not path.startswith(GOAL_PATH):
             return super().handle(handler)
         day = path.removeprefix(GOAL_PATH)
+        framed = "Content-Length" in handler.headers
+        chunked = handler.headers.get("Transfer-Encoding", "").lower() == "chunked"
+        self.goal_requests.append((day, framed, chunked))
         payload, status, body, mime = forward_habit_request(self.backend_port, handler)
         self.goal_writes.append((day, json.loads(payload or b"{}"), status))
         if day == CLEAR_DATE and status == 204:

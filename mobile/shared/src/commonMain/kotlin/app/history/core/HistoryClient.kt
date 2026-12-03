@@ -724,7 +724,8 @@ internal fun historyClient(
     databasePath: String,
     vault: SessionVault,
     allowLocalHttp: Boolean,
-): HistoryClient = HistoryClient(HistoryApi(http), HistoryCache(databasePath), vault, allowLocalHttp)
+    streamHabitGoalBody: Boolean = true,
+): HistoryClient = HistoryClient(HistoryApi(http, streamHabitGoalBody), HistoryCache(databasePath), vault, allowLocalHttp)
 
 private val bearerToken = Regex("[A-Za-z0-9_-]{43}")
 private const val MAX_PORTION_GRAMS = 100_000

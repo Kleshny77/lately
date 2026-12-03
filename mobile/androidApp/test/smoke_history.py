@@ -326,8 +326,12 @@ def smoke_habit_goal(serial):
                 run_habit_test(serial, relay_port, credential, "changesHabitGoalAndChecksLostReply")
                 relay.verify()
             except RuntimeError:
+                print(f"Goal requests (date, content length present, chunked): {relay.goal_requests!r}", file=sys.stderr)
                 print(f"Goal writes and responses: {relay.goal_writes!r}", file=sys.stderr)
                 print(f"Habit calendar reads and responses: {relay.history_reads!r}", file=sys.stderr)
+                transport = adb(serial, "logcat", "-d", "-s", "LatelyHabitGoal:D")
+                if transport.returncode == 0 and transport.stdout.strip():
+                    print(transport.stdout.replace(credential, "[temporary demo key]"), file=sys.stderr)
                 raise
         print("Android habit goal verified: dated changes, original marks, read-only recovery and sign-out.")
     finally:
