@@ -3185,6 +3185,35 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/nutrition/days/{date}/meals:
+    parameters:
+      - name: date
+        in: path
+        required: true
+        description: Календарная дата записи в формате `YYYY-MM-DD`.
+        schema:
+          $ref: '#/components/schemas/CalendarDate'
+    get:
+      operationId: getNutritionDayMeals
+      summary: Получить записи, из которых складывается итог дня
+      responses:
+        '200':
+          description: Действующие записи аккаунта в порядке времени записи и ID. Для пустого дня список пуст.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NutritionDayMeals'
+        '400':
+          description: Некорректная календарная дата.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/nutrition/weeks/{date}:
     parameters:
       - name: date
@@ -5046,6 +5075,42 @@ components:
         total_protein_mg:
           $ref: '#/components/schemas/HouseholdAmountRange'
           description: Сумма известного белка и оценочных вкладов. При наличии estimated_protein_mg её можно отобразить с «≈».
+    NutritionDayMeals:
+      type: object
+      required: [date, meals]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        meals:
+          type: array
+          items:
+            $ref: '#/components/schemas/NutritionDayMeal'
+    NutritionDayMeal:
+      type: object
+      required: [id, name, energy_kcal, protein_mg, estimated_protein_mg]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        energy_kcal:
+          type: [string, 'null']
+          pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$'
+          description: Вклад порции в калориях по тому же правилу, что и в недельной сводке. null означает отсутствие значения.
+          examples: ['0', '600', null]
+        protein_mg:
+          type: [integer, 'null']
+          format: int64
+          minimum: 0
+          description: Известный белок порции в миллиграммах. null означает отсутствие точного значения.
+        estimated_protein_mg:
+          description: Диапазон белка порции в миллиграммах при наличии оценки и отсутствии точного значения.
+          oneOf:
+            - $ref: '#/components/schemas/HouseholdAmountRange'
+            - type: 'null'
     NutritionWeek:
       type: object
       required: [from, to, days]

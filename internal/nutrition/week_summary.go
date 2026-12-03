@@ -44,12 +44,7 @@ func (s *Store) WeekSummary(ctx context.Context, account, date string) (WeekSumm
 	// Each pinned composition has at most one row for a nutrient code.
 	rows, err := s.db.Query(ctx, `WITH contributions AS (
 		SELECT event_date, macros.energy_kcal, `+mealProteinContributionsSQL+`
-		FROM meals
-		LEFT JOIN LATERAL (
-			SELECT portion AS energy_kcal
-			FROM (`+mealNutrientPortionsSQL+`) AS nutrient_amounts
-			WHERE nutrient_code = 'energy'
-		) AS macros ON true
+		FROM meals `+mealEnergyJoinSQL+`
 		WHERE meals.account_id = $1 AND meals.deleted_at IS NULL
 			AND meals.event_date BETWEEN $2::text::date AND $3::text::date
 	), daily AS (
