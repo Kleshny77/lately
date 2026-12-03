@@ -199,6 +199,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "prepared_fraction_limit"}
 	case errors.Is(err, nutrition.ErrPreparedPortionRequiresFraction):
 		return http.StatusConflict, apiError{Code: "prepared_portion_requires_fraction"}
+	case errors.Is(err, nutrition.ErrRepeatWeighedMealRequired):
+		return http.StatusConflict, apiError{Code: "weighed_meal_required"}
 	case errors.Is(err, nutrition.ErrMealHasNoPreparedPortion):
 		return http.StatusConflict, apiError{Code: "meal_has_no_prepared_portion"}
 	case errors.Is(err, nutrition.ErrStockCountConflict):
