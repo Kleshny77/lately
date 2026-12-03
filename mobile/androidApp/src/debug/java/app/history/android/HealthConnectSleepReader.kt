@@ -6,6 +6,7 @@ import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -20,6 +21,7 @@ internal sealed interface SleepReadResult {
     data object Unavailable : SleepReadResult
     data object ProviderRequired : SleepReadResult
     data object Failed : SleepReadResult
+    data object IncompleteHistory : SleepReadResult
     data class Loaded(val starts: List<Instant>) : SleepReadResult
 }
 
@@ -40,15 +42,16 @@ internal class HealthConnectSleepReader(private val context: Context) {
         }
 
     private suspend fun readAvailable(date: LocalDate, zone: ZoneId): SleepReadResult {
-        val client = HealthConnectClient.getOrCreate(context)
-        if (readPermission !in client.permissionController.getGrantedPermissions()) return SleepReadResult.AccessNeeded
-
         val previousDate = date.minusDays(1)
         val start = previousDate.atTime(LocalTime.NOON).atZone(zone).toInstant()
         val end = date.atTime(LocalTime.NOON).atZone(zone).toInstant()
         val nightStart = previousDate.atTime(22, 0).atZone(zone).toInstant()
         val nightEnd = date.atTime(5, 0).atZone(zone).toInstant()
         if (start >= end || nightStart >= nightEnd) return SleepReadResult.Loaded(emptyList())
+        if (!sleepHistoryWindowIsWithinDefaultAccess(start, Instant.now())) return SleepReadResult.IncompleteHistory
+
+        val client = HealthConnectClient.getOrCreate(context)
+        if (readPermission !in client.permissionController.getGrantedPermissions()) return SleepReadResult.AccessNeeded
 
         val starts = sortedSetOf<Instant>()
         val seenPages = mutableSetOf<String>()
@@ -78,6 +81,13 @@ internal class HealthConnectSleepReader(private val context: Context) {
         val readPermission: String = HealthPermission.getReadPermission(SleepSessionRecord::class)
     }
 }
+
+private val defaultHistoryLookback = Duration.ofDays(30)
+
+internal fun sleepHistoryWindowIsWithinDefaultAccess(start: Instant, readAt: Instant): Boolean =
+    // The limit is relative to the first grant, whose time isn't exposed by the public API.
+    // Read time gives the latest possible cutoff, so a window after it cannot be clipped by that limit.
+    start >= readAt.minus(defaultHistoryLookback)
 
 private val asleepStageTypes = setOf(
     SleepSessionRecord.STAGE_TYPE_SLEEPING,
