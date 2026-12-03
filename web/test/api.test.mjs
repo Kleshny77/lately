@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  correctPortion, getDiaryAccess, getHabitAccess, getHistory, getMeal, getMealExport, mealIdFromFragment, revokeSession,
-  SessionRequired, setDiaryAccess, setHabitAccess, signIn, validCorrectionRevision, validPortionGrams,
+  correctPortion, getDiaryAccess, getHabitAccess, getHistory, getLatestWeight, getMeal, getMealExport, mealIdFromFragment,
+  revokeSession, SessionRequired, setDiaryAccess, setHabitAccess, signIn, validCorrectionRevision, validPortionGrams,
 } from "../src/api.ts";
 
 const id = "0e4694f6-7d0a-40f1-95d5-998c720d631d";
@@ -70,6 +70,53 @@ test("handles empty history, a prepared portion without weight, and an expired s
   assert.deepEqual(await getHistory(session, signal), []);
   assert.deepEqual(await getMeal(session, id, signal), { ...oldMeal, grams: null, prepared: true });
   await assert.rejects(getHistory(session, signal), SessionRequired);
+});
+
+test("reads the account's latest weight through an authenticated, abortable request", async (t) => {
+  const measuredAt = "2026-11-24T07:12:34.123456+03:00";
+  const latest = { id, measured_at: measuredAt, kilograms: 74.25 };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push([path, init]);
+    return Response.json({
+      latest,
+      measurements: [{ ...latest, kilograms: 73 }],
+      sync: { enabled: false },
+    });
+  });
+
+  const { signal } = new AbortController();
+  assert.deepEqual(await getLatestWeight({ accessToken: token }, signal), { kilograms: 74.25, measuredAt });
+  assert.deepEqual(calls, [["/v1/health/weight?limit=1", {
+    cache: "no-store",
+    credentials: "omit",
+    redirect: "error",
+    headers: { Authorization: "Bearer " + token },
+    signal,
+  }]]);
+});
+
+test("distinguishes no weight measurements from expired sessions and invalid replies", async (t) => {
+  const replies = [
+    Response.json({ latest: null, measurements: [] }),
+    new Response(null, { status: 401 }),
+    new Response(null, { status: 503 }),
+    Response.json({ measurements: [] }),
+    Response.json({ latest: { kilograms: "74.25", measured_at: "2026-11-24T07:12:34Z" } }),
+    Response.json({ latest: { kilograms: 0, measured_at: "2026-11-24T07:12:34Z" } }),
+    Response.json({ latest: { kilograms: 74.25, measured_at: "2026-11-24T07:12:34" } }),
+    Response.json({ latest: { kilograms: 74.25, measured_at: "2026-19-24T07:12:34Z" } }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+
+  const { signal } = new AbortController();
+  const read = () => getLatestWeight({ accessToken: token }, signal);
+  assert.equal(await read(), null);
+  await assert.rejects(read(), SessionRequired);
+  await assert.rejects(read(), /Unexpected API response/);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await assert.rejects(read(), /Invalid latest weight/);
+  }
 });
 
 test("downloads only CSV through the authenticated history route", async (t) => {

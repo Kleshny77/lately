@@ -11,6 +11,11 @@ export type Meal = Readonly<{
   prepared: boolean;
 }>;
 
+export type WeightMeasurement = Readonly<{
+  kilograms: number;
+  measuredAt: string;
+}>;
+
 export type PortionCorrection = Readonly<{
   mealId: string;
   grams: number;
@@ -27,6 +32,7 @@ export type PortionCorrectionOutcome =
 
 const mealIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const mealFragmentPrefix = "#meal=";
+const weightTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export function mealIdFromFragment(fragment: string): string | null {
   if (!fragment.startsWith(mealFragmentPrefix)) return null;
@@ -165,6 +171,24 @@ export async function getHistory(session: Session, signal: AbortSignal): Promise
   const data: unknown = await response.json();
   if (!object(data) || !Array.isArray(data.meals)) throw new Error("Invalid history response");
   return data.meals.map(parseMeal);
+}
+
+export async function getLatestWeight(session: Session, signal: AbortSignal): Promise<WeightMeasurement | null> {
+  const response = await request("/v1/health/weight?limit=1", 200, { headers: bearer(session), signal });
+  const data: unknown = await response.json();
+  if (!object(data)) throw new Error("Invalid weight response");
+  if (data.latest === null) return null;
+  if (!object(data.latest)) throw new Error("Invalid latest weight");
+
+  const { kilograms, measured_at: measuredAt } = data.latest;
+  if (
+    typeof kilograms !== "number" || !Number.isFinite(kilograms) || kilograms <= 0 ||
+    typeof measuredAt !== "string" || !weightTimestampPattern.test(measuredAt) ||
+    !Number.isFinite(Date.parse(measuredAt))
+  ) {
+    throw new Error("Invalid latest weight");
+  }
+  return { kilograms, measuredAt };
 }
 
 export async function getMealExport(

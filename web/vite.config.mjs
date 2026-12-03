@@ -19,6 +19,10 @@ export default defineConfig({
       [historyApiRoutes]: {
         target: "http://127.0.0.1:" + apiPort,
       },
+      "^/v1/health/weight\\?limit=1$": {
+        target: "http://127.0.0.1:" + apiPort,
+        bypass: (request) => request.method === "GET" ? undefined : false,
+      },
     },
   },
   preview: {
