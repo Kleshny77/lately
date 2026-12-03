@@ -38,10 +38,10 @@ func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, wr
 	authorizedAccount := func(context.Context) string { return account }
 	var readTransport, writeTransport http.Handler
 	if readTokenHash != nil {
-		readTransport = newMealMCPTransport(store, authorizedAccount, true, false, false)
+		readTransport = newMealMCPTransport(store, authorizedAccount, true, false, false, "")
 	}
 	if writeTokenHash != nil {
-		writeTransport = newMealMCPTransport(store, authorizedAccount, false, true, false)
+		writeTransport = newMealMCPTransport(store, authorizedAccount, false, true, false, "")
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -62,15 +62,16 @@ func NewMealMCPHandler(store *nutrition.Store, account string, readTokenHash, wr
 	})
 }
 
-func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite, canInventoryWrite bool) http.Handler {
+func newMealMCPTransport(store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite, canInventoryWrite bool, webOrigin string) http.Handler {
 	server := newMealMCPServer()
-	registerMealMCPTools(server, store, authorizedAccount, canRead, canWrite, canInventoryWrite)
+	registerMealMCPTools(server, store, authorizedAccount, canRead, canWrite, canInventoryWrite, webOrigin)
 	return streamableMealMCP(server)
 }
 
-func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite, canInventoryWrite bool) {
+func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canWrite, canInventoryWrite bool, webOrigin string) {
 	if canRead {
 		registerMealReadTool(server, store, authorizedAccount)
+		registerDailyProteinChangeTool(server, store, authorizedAccount, webOrigin)
 	}
 	if canWrite {
 		registerMealWriteTool(server, store, authorizedAccount)
