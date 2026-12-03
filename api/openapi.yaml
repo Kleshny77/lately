@@ -3,7 +3,7 @@ info:
   title: Lately API
   version: '1.0.0'
   description: |
-    Интерфейс аккаунта, питания, календаря привычек, дневника, самочувствия, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
+    Интерфейс аккаунта, питания, календаря привычек, дневника, самочувствия, замеров веса, синхронизации и управления доступом MCP. Все ответы имеют заголовок `Cache-Control: no-store`.
 servers:
   - url: http://127.0.0.1:8080
     description: Адрес локальной разработки по умолчанию
@@ -2398,6 +2398,98 @@ paths:
                   code: {type: string, const: wellbeing_entry_id_reused}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/health/weight:
+    get:
+      operationId: readWeight
+      summary: Получить синхронизированные замеры веса своего аккаунта
+      description: |
+        История упорядочена от новых замеров к старым, при равном времени – по UUID.
+        Будущие замеры скрыты до наступления указанного времени. Последний замер
+        вычисляется по всей доступной истории, независимо от фильтра.
+        Фильтр применяется к фактическому времени замера. История ограничена параметром
+        limit, признак has_more показывает усечение. Для пустой истории
+        возвращаются пустой массив и null в последнем замере.
+      parameters:
+        - name: from
+          in: query
+          description: Нижняя граница времени замера включительно.
+          schema: {type: string, format: date-time}
+        - name: before
+          in: query
+          description: Верхняя граница времени замера исключительно.
+          schema: {type: string, format: date-time}
+        - name: limit
+          in: query
+          description: Максимальное число замеров в истории ответа.
+          schema: {type: integer, minimum: 1, maximum: 100, default: 100}
+      responses:
+        '200':
+          description: Замеры веса и состояние их синхронизации.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WeightSnapshot'
+        '400':
+          $ref: '#/components/responses/InvalidWeightRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+    put:
+      operationId: applyWeightChanges
+      summary: Принять пакет изменений веса от выбранного источника
+      description: |
+        Сначала владелец включает импорт. Передайте source_id выбранной установки
+        и base_revision из последнего состояния синхронизации. Пакет сохраняется
+        целиком. Точный повтор последнего принятого пакета с прежней версией
+        возвращает тот же результат и не меняет время успешной синхронизации.
+        Удаление выполняется только по явно указанному UUID. Пустой пакет
+        подтверждает успешную синхронизацию без изменения замеров.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 32 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WeightBatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/WeightSyncStatus'
+        '400':
+          $ref: '#/components/responses/InvalidWeightRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/WeightSyncConflict'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/health/weight-sync:
+    put:
+      operationId: setWeightSync
+      summary: Включить или выключить импорт веса в аккаунт
+      description: |
+        Импорт выключен по умолчанию. При включении укажите UUID одной выбранной
+        установки. Владелец может выключить импорт с любого своего устройства.
+        Выключение останавливает новые записи, уже синхронизированные замеры
+        остаются доступны через авторизованный GET.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 1 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WeightSyncSetting'
+      responses:
+        '200':
+          $ref: '#/components/responses/WeightSyncStatus'
+        '400':
+          $ref: '#/components/responses/InvalidWeightRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/WeightSyncConflict'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/habits:
     get:
       operationId: listHabits
@@ -2890,6 +2982,37 @@ components:
         minLength: 1
         maxLength: 100
   responses:
+    InvalidWeightRequest:
+      description: Некорректный запрос веса или настройки его синхронизации.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code, field]
+            additionalProperties: false
+            properties:
+              code: {type: string, const: invalid_request}
+              field:
+                type: string
+                enum: [body, query, from, before, limit, enabled, source_id, base_revision, upserts]
+    WeightSyncStatus:
+      description: Текущее состояние после настройки импорта или приёма пакета.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WeightSyncState'
+    WeightSyncConflict:
+      description: Устаревшая версия, выключенный импорт, другой источник или уже удалённый замер.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code:
+                type: string
+                enum: [weight_revision_conflict, weight_sync_disabled, weight_source_conflict, weight_measurement_deleted]
     NutrientSearchResult:
       description: Текущее состояние задачи и ссылки на найденные сохранённые данные.
       content:
@@ -3071,6 +3194,93 @@ components:
               code: {type: string, const: storage_error}
           example: {code: storage_error}
   schemas:
+    WeightUUID:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    WeightMeasurement:
+      type: object
+      required: [id, measured_at, kilograms]
+      additionalProperties: false
+      properties:
+        id:
+          description: UUID замера из источника.
+          $ref: '#/components/schemas/WeightUUID'
+        measured_at: {type: string, format: date-time}
+        kilograms: {type: number, exclusiveMinimum: 0}
+    WeightSyncState:
+      type: object
+      required: [enabled, source_id, revision, last_synced_at]
+      additionalProperties: false
+      properties:
+        enabled: {type: boolean}
+        source_id:
+          description: UUID привязанной установки, null до первого включения.
+          anyOf:
+            - $ref: '#/components/schemas/WeightUUID'
+            - type: 'null'
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Версия состояния импорта. Используется для настройки источника и отправки изменений.
+        last_synced_at: {type: [string, 'null'], format: date-time}
+    WeightSnapshot:
+      type: object
+      required: [sync, latest, measurements, has_more]
+      additionalProperties: false
+      properties:
+        sync:
+          $ref: '#/components/schemas/WeightSyncState'
+        latest:
+          anyOf:
+            - $ref: '#/components/schemas/WeightMeasurement'
+            - type: 'null'
+        measurements:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/WeightMeasurement'
+        has_more:
+          type: boolean
+          description: История после применения фильтра усечена до limit.
+    WeightSyncSetting:
+      type: object
+      required: [enabled, base_revision]
+      additionalProperties: false
+      properties:
+        enabled: {type: boolean}
+        source_id:
+          description: UUID установки. Указывает источник, владелец определяется по сессии. Обязателен при включении, отсутствует при выключении.
+          $ref: '#/components/schemas/WeightUUID'
+        base_revision: {type: integer, format: int64, minimum: 0}
+      oneOf:
+        - properties:
+            enabled: {const: true}
+          required: [source_id]
+        - properties:
+            enabled: {const: false}
+          not:
+            required: [source_id]
+    WeightBatch:
+      type: object
+      required: [source_id, base_revision, upserts, deletes]
+      additionalProperties: false
+      description: Оба массива обязательны. Суммарно не более 100 изменений. Каждый UUID встречается в пакете только один раз.
+      properties:
+        source_id:
+          $ref: '#/components/schemas/WeightUUID'
+        base_revision: {type: integer, format: int64, minimum: 0}
+        upserts:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/WeightMeasurement'
+        deletes:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/WeightUUID'
     AliceGrantState:
       type: object
       required: [enabled]
