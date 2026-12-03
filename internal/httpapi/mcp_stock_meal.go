@@ -48,6 +48,11 @@ type recordedStockMeal struct {
 	StockDebit mcpStockDebitState `json:"stock_debit"`
 }
 
+type checkedStockMealRecording struct {
+	Status    string             `json:"status" jsonschema:"confirmed means the original command committed. unconfirmed means no matching receipt was visible at the time of this check."`
+	Recording *recordedStockMeal `json:"recording,omitempty"`
+}
+
 type completedStockMealDebit struct {
 	MealID     string             `json:"meal_id"`
 	StockDebit mcpStockDebitState `json:"stock_debit"`
@@ -77,57 +82,56 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 		Description: "Record one confirmed meal and one stock debit atomically, or record the meal with a pending debit. " +
 			"Ask for the actual eaten grams when unknown. Supply the actual stock quantity in the original lot unit separately. " +
 			"Use only an explicitly identified lot. If the lot or unit is unknown, record the corresponding pending reason. Never choose between lots or infer an expiry date. " +
-			"Reuse the same idempotency key and command after interruption. The returned stock status describes this original command.",
+			"After interruption, use check_stock_meal_recording or retry only after confirming that the same Lately account is connected. " +
+			"Send the exact original arguments, including the original idempotency key. If the account, arguments or key are uncertain, do not retry. " +
+			"The returned stock status describes this original command.",
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ recordStockMealInput) (*mcp.CallToolResult, recordedStockMeal, error) {
-		// Read exact integers before the SDK's float64 normalization can round them.
-		var input recordStockMealInput
-		if err := json.Unmarshal(req.Params.Arguments, &input); err != nil {
-			var typeError *json.UnmarshalTypeError
-			if errors.As(err, &typeError) {
-				return nil, recordedStockMeal{}, mcpInvalidField(typeError.Field)
-			}
-			return nil, recordedStockMeal{}, mcpInvalidField("")
-		}
-		if !operationPattern.MatchString(input.IdempotencyKey) {
-			return nil, recordedStockMeal{}, mcpInvalidField("idempotency_key")
-		}
-		if (input.StockDebit == nil) == (input.StockDebitPendingReason == nil) {
-			return nil, recordedStockMeal{}, mcpInvalidField("stock_debit")
-		}
-		command := nutrition.CreateMeal{
-			Name: input.Name, Date: input.Date, Grams: input.Grams, ProductID: input.ProductID,
-			CompositionVersionID: input.CompositionVersionID, ProteinMgPer100g: input.ProteinMgPer100g,
-			ProteinEstimate: input.ProteinEstimate, StockDebitPendingReason: input.StockDebitPendingReason,
-		}
-		if input.StockDebit != nil {
-			debit, err := parseMCPStockDebit(*input.StockDebit, "stock_debit.")
-			if err != nil {
-				return nil, recordedStockMeal{}, err
-			}
-			command.StockDebit = &debit
-		}
-		if field := normalizeCreateMeal(&command); field != "" {
-			return nil, recordedStockMeal{}, mcpInvalidField(field)
+		operation, command, err := parseStockMealRecording(req.Params.Arguments)
+		if err != nil {
+			return nil, recordedStockMeal{}, err
 		}
 		account := authorizedAccount(ctx)
 		if account == "" {
 			return nil, recordedStockMeal{}, mcpToolError(apiError{Code: "storage_error"})
 		}
-		meal, err := store.CreateStockMeal(ctx, account, input.IdempotencyKey, command)
+		meal, err := store.CreateStockMeal(ctx, account, operation, command)
 		if err != nil {
 			_, response := apiErrorResponse(err)
 			return nil, recordedStockMeal{}, mcpToolError(response)
 		}
-		// The shared idempotency receipt is the original meal. Its stock outcome
-		// is determined by the accepted command, even after a pending debit is completed.
-		result := recordedStockMeal{Meal: meal}
-		if command.StockDebit != nil {
-			result.StockDebit = stockDebitResult(nutrition.StockDebitState{Status: "completed", Debit: command.StockDebit})
-		} else {
-			result.StockDebit = mcpStockDebitState{Status: "pending", Reason: *command.StockDebitPendingReason}
+		return nil, stockMealRecording(meal, command), nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "check_stock_meal_recording",
+		InputSchema: recordSchema,
+		Description: "Check whether a previous record_stock_meal command committed after a connection problem. " +
+			"Use the same Lately account after reconnecting. Send the retained original arguments and idempotency key exactly as they were sent. " +
+			"If the account, original arguments or key are unknown, do not guess or automatically submit another recording. " +
+			"A confirmed result contains the original receipt, including the stock state when it was saved. " +
+			"An unconfirmed result means the server has no receipt yet; the original request may still commit. " +
+			"Only retry on the same account with the exact same arguments and key.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ recordStockMealInput) (*mcp.CallToolResult, checkedStockMealRecording, error) {
+		operation, command, err := parseStockMealRecording(req.Params.Arguments)
+		if err != nil {
+			return nil, checkedStockMealRecording{}, err
 		}
-		return nil, result, nil
+		account := authorizedAccount(ctx)
+		if account == "" {
+			return nil, checkedStockMealRecording{}, mcpToolError(apiError{Code: "storage_error"})
+		}
+		meal, err := store.StockMealRecording(ctx, account, operation, command)
+		if err != nil {
+			_, response := apiErrorResponse(err)
+			return nil, checkedStockMealRecording{}, mcpToolError(response)
+		}
+		if meal == nil {
+			return nil, checkedStockMealRecording{Status: "unconfirmed"}, nil
+		}
+		recording := stockMealRecording(*meal, command)
+		return nil, checkedStockMealRecording{Status: "confirmed", Recording: &recording}, nil
 	})
 
 	completeSchema, err := jsonschema.For[completeStockMealInput](nil)
@@ -165,6 +169,50 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 		}
 		return nil, completedStockMealDebit{MealID: id, StockDebit: stockDebitResult(result)}, nil
 	})
+}
+
+func parseStockMealRecording(args json.RawMessage) (string, nutrition.CreateMeal, error) {
+	// Read exact integers before the SDK's float64 normalization can round them.
+	var input recordStockMealInput
+	if err := json.Unmarshal(args, &input); err != nil {
+		var typeError *json.UnmarshalTypeError
+		if errors.As(err, &typeError) {
+			return "", nutrition.CreateMeal{}, mcpInvalidField(typeError.Field)
+		}
+		return "", nutrition.CreateMeal{}, mcpInvalidField("")
+	}
+	if !operationPattern.MatchString(input.IdempotencyKey) {
+		return "", nutrition.CreateMeal{}, mcpInvalidField("idempotency_key")
+	}
+	if (input.StockDebit == nil) == (input.StockDebitPendingReason == nil) {
+		return "", nutrition.CreateMeal{}, mcpInvalidField("stock_debit")
+	}
+	command := nutrition.CreateMeal{
+		Name: input.Name, Date: input.Date, Grams: input.Grams, ProductID: input.ProductID,
+		CompositionVersionID: input.CompositionVersionID, ProteinMgPer100g: input.ProteinMgPer100g,
+		ProteinEstimate: input.ProteinEstimate, StockDebitPendingReason: input.StockDebitPendingReason,
+	}
+	if input.StockDebit != nil {
+		debit, err := parseMCPStockDebit(*input.StockDebit, "stock_debit.")
+		if err != nil {
+			return "", nutrition.CreateMeal{}, err
+		}
+		command.StockDebit = &debit
+	}
+	if field := normalizeCreateMeal(&command); field != "" {
+		return "", nutrition.CreateMeal{}, mcpInvalidField(field)
+	}
+	return input.IdempotencyKey, command, nil
+}
+
+func stockMealRecording(meal nutrition.Meal, command nutrition.CreateMeal) recordedStockMeal {
+	// The receipt stores the original meal. Its stock outcome comes from the
+	// accepted command, even when a pending debit has since been completed.
+	if command.StockDebit != nil {
+		debit := nutrition.StockDebitState{Status: "completed", Debit: command.StockDebit}
+		return recordedStockMeal{Meal: meal, StockDebit: stockDebitResult(debit)}
+	}
+	return recordedStockMeal{Meal: meal, StockDebit: mcpStockDebitState{Status: "pending", Reason: *command.StockDebitPendingReason}}
 }
 
 func setMCPStockDebitSchema(fields map[string]*jsonschema.Schema) {
