@@ -476,8 +476,22 @@ class LiveDemoHabitWeekTest {
             field.performTextInput(value)
         }
 
+        fun awaitGoalFeedback(tag: String, failure: String) {
+            // Bring the editor back onscreen after the keyboard changes the lazy list's viewport.
+            goal("date")
+            try {
+                await(failure) { hasTag("habit_goal_$tag") }
+            } catch (error: AssertionError) {
+                val states = listOf("saved", "observed", "check_message", "error", "progress", "save")
+                    .map { "habit_goal_$it" }
+                    .filter(::hasTag)
+                    .joinToString { node(it).fetchSemanticsNode().config.toString() }
+                throw AssertionError("$failure. Visible goal states: $states", error)
+            }
+        }
+
         fun verifySaved(date: String) {
-            await("The saved goal did not refresh the week") { hasTag("habit_goal_saved") }
+            awaitGoalFeedback("saved", "The saved goal did not refresh the week for $date")
             goal("saved").assertTextContains(date, substring = true)
         }
 
@@ -511,9 +525,9 @@ class LiveDemoHabitWeekTest {
         repeat(4) { goal("next_day").performClick() }
         goal("date").assertTextEquals("2025-01-06")
         goal("remove").performClick()
-        await("The lost response did not offer to check the goal") { hasTag("habit_goal_check") }
+        awaitGoalFeedback("check", "The lost response did not offer to check the goal")
         goal("check").assertIsEnabled().performClick()
-        await("The next week date was not checked") { hasTag("habit_goal_observed") }
+        awaitGoalFeedback("observed", "The next week date was not checked")
         goal("observed").assertTextEquals("На 2025-01-06 дневная цель выключена.")
         node("habit_goal_saved").assertDoesNotExist()
         goal("2025-01-02").assertTextEquals("3")
@@ -522,7 +536,7 @@ class LiveDemoHabitWeekTest {
         goal("date").assertTextEquals("2025-01-07")
         typeGoal("4")
         goal("save").performClick()
-        await("The pending goal was not shown") { hasTag("habit_goal_progress") }
+        awaitGoalFeedback("progress", "The pending goal was not shown")
         signOutBeforeReply(origin, SIMPLE_ID)
         node("habit_goal_saved").assertDoesNotExist()
     }

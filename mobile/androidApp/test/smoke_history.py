@@ -322,8 +322,13 @@ def smoke_habit_goal(serial):
         relay = HabitGoalRelay(port, demo.request_for(port), credential)
         relay.seed()
         with serve_habit_relay(relay) as relay_port:
-            run_habit_test(serial, relay_port, credential, "changesHabitGoalAndChecksLostReply")
-            relay.verify()
+            try:
+                run_habit_test(serial, relay_port, credential, "changesHabitGoalAndChecksLostReply")
+                relay.verify()
+            except RuntimeError:
+                print(f"Goal writes and responses: {relay.goal_writes!r}", file=sys.stderr)
+                print(f"Habit calendar reads and responses: {relay.history_reads!r}", file=sys.stderr)
+                raise
         print("Android habit goal verified: dated changes, original marks, read-only recovery and sign-out.")
     finally:
         if not demo.close():
