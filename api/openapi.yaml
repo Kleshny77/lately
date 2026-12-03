@@ -1713,6 +1713,64 @@ paths:
           $ref: '#/components/responses/OperationKeyReused'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/meals/export.csv:
+    get:
+      operationId: exportMeals
+      summary: Скачать свои записи питания за выбранные даты
+      description: |
+        Выгружает актуальные записи владельца сессии за 1–7 сохранённых дат питания
+        включительно. Удалённые записи пропускаются. Порядок задан датой питания,
+        временем создания и ID. За пустой период возвращается файл с одной строкой заголовков.
+
+        Столбцы CSV в порядке выдачи:
+        `meal_id`, `date`, `recorded_at_utc`, `consumed_at_utc`, `name`, `portion_grams`,
+        `portion_unit`, `portion_quantity_min`, `portion_quantity_max`, `portion_source_text`,
+        `prepared_fraction_numerator`, `prepared_fraction_denominator`, `energy_kcal`, `protein_g`,
+        `protein_estimate_min_g`, `protein_estimate_max_g`, `fat_g`, `carbohydrate_g`.
+
+        Оба времени представлены в UTC. `consumed_at_utc` заполняется, если время приёма сохранено.
+        Бытовая мера и дробь от готовой партии сохраняются отдельными полями. В `portion_grams`
+        попадает измеренная масса взвешенной записи. Для готовой порции это сохранённая масса,
+        рассчитанная из измеренного выхода блюда и доли. Если выхода нет, поле остаётся пустым.
+        Белок берётся из записи. Оценочные границы белка выводятся отдельно.
+        Энергия, жиры и углеводы взвешенной порции вычисляются по точечным значениям на массу
+        из закреплённой версии состава. Результат округляется до шести знаков после точки.
+        Неизвестные значения остаются пустыми, подтверждённый ноль выводится числом.
+        Текст, который может интерпретироваться как формула, получает начальный апостроф.
+      parameters:
+        - in: query
+          name: from
+          required: true
+          description: Первая включённая дата питания.
+          schema: {type: string, format: date}
+          example: '2026-11-18'
+        - in: query
+          name: to
+          required: true
+          description: Последняя включённая дата питания.
+          schema: {type: string, format: date}
+          example: '2026-11-24'
+      responses:
+        '200':
+          description: Файл CSV в UTF-8.
+          headers:
+            Content-Disposition:
+              description: Имя скачиваемого файла с датами запроса.
+              schema: {type: string}
+              example: 'attachment; filename="lately-meals-2026-11-18-2026-11-24.csv"'
+          content:
+            text/csv:
+              schema: {type: string, format: binary}
+        '400':
+          description: Дата отсутствует, повторяется или некорректна, интервал превышает семь дат либо указан лишний параметр.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals/{id}:
     parameters:
       - $ref: '#/components/parameters/MealId'

@@ -167,6 +167,19 @@ export async function getHistory(session: Session, signal: AbortSignal): Promise
   return data.meals.map(parseMeal);
 }
 
+export async function getMealExport(
+  session: Session,
+  from: string,
+  to: string,
+  signal: AbortSignal,
+): Promise<Blob> {
+  const query = new URLSearchParams({ from, to });
+  const response = await request("/v1/meals/export.csv?" + query, 200, { headers: bearer(session), signal });
+  const mediaType = response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
+  if (mediaType !== "text/csv") throw new Error("Invalid meal export response");
+  return response.blob();
+}
+
 export async function getMeal(session: Session, id: string, signal: AbortSignal): Promise<Meal> {
   const response = await request("/v1/meals/" + encodeURIComponent(id), 200, { headers: bearer(session), signal });
   const meal = parseMeal(await response.json());
