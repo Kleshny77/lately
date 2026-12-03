@@ -16,13 +16,24 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.permission.HealthPermission
+import androidx.health.connect.client.records.SleepSessionRecord
+import androidx.health.connect.client.request.ReadRecordsRequest
+import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.YearMonth
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -69,6 +80,16 @@ class LiveDemoFoodDaySleepTest {
                 assertText("food_day_sleep_status", string(R.string.food_day_sleep_access_needed))
                 return@use
             }
+            if (phase == "probe-incomplete-history") {
+                val expectedVisibleStart = Instant.parse(checkNotNull(args.getString("sleep_probe_target")))
+                probeIncompleteHistory(date, expectedVisibleStart)
+                return@use
+            }
+            if (phase == "probe-recent") {
+                waitFor("sleep read panel") { enabled("food_day_sleep_read") }
+                selectSleep("00:45", R.string.food_day_sleep_confirm)
+                return@use
+            }
             if (phase.startsWith("probe-")) {
                 probeRead(phase == "probe-press", checkNotNull(args.getString("sleep_probe_target")))
                 return@use
@@ -110,6 +131,44 @@ class LiveDemoFoodDaySleepTest {
                 "corrected" -> assertTotals(1, 5)
             }
         }
+    }
+
+    private fun probeIncompleteHistory(date: LocalDate, expectedVisibleStart: Instant) {
+        waitFor("sleep read panel") { enabled("food_day_sleep_read") }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val accountZone = ZoneId.of("Europe/Moscow")
+        val queryStart = date.minusDays(1).atTime(LocalTime.NOON).atZone(accountZone).toInstant()
+        val queryEnd = date.atTime(LocalTime.NOON).atZone(accountZone).toInstant()
+        val visibleStarts = runBlocking {
+            withTimeout(20_000) {
+                // Read straight from the provider under the app's grant, without the food-day reader.
+                val client = HealthConnectClient.getOrCreate(instrumentation.targetContext)
+                assertEquals(setOf(HealthPermission.getReadPermission(SleepSessionRecord::class)),
+                    client.permissionController.getGrantedPermissions())
+                val response = client.readRecords(ReadRecordsRequest(
+                    recordType = SleepSessionRecord::class,
+                    timeRangeFilter = TimeRangeFilter.between(queryStart, queryEnd),
+                ))
+                assertTrue("The synthetic provider response fits on one page", response.pageToken.isNullOrEmpty())
+                response.records.map { it.startTime }
+            }
+        }
+        assertEquals(listOf(expectedVisibleStart), visibleStarts)
+
+        val savedBefore = text("food_day_sleep_saved")
+        click("food_day_sleep_read")
+        val warning = string(R.string.food_day_sleep_incomplete_history)
+        assertText("food_day_sleep_status", warning)
+        node("food_day_sleep_candidate_0").assertDoesNotExist()
+        node("food_day_sleep_confirm").assertDoesNotExist()
+        val savedAfter = text("food_day_sleep_saved")
+        assertEquals(savedBefore, savedAfter)
+        instrumentation.sendStatus(2, Bundle().apply {
+            putString("sleep_probe_raw_starts", visibleStarts.joinToString("|"))
+            putString("sleep_probe_incomplete_history", "true")
+            putString("sleep_probe_read_status", warning)
+            putString("sleep_probe_saved", savedAfter.orEmpty())
+        })
     }
 
     private fun probeRead(press: Boolean, target: String) {

@@ -165,7 +165,8 @@ def instrument(serial, port, credential, date, phase, target=None, *, retry_read
         print(f"Instrumentation process crashed before a test started ({phase}).", flush=True)
         log_instrument_startup_failure(serial, launched_at, credential)
         if retry_read_startup is not None:
-            require(phase == "probe-read", "Startup retry is restricted to the passive read.")
+            require(phase in {"probe-read", "probe-incomplete-history"},
+                    "Startup retry is restricted to a passive read.")
             retry_read_startup()
             run_adb(serial, "shell", "am", "force-stop", DEMO_PACKAGE)
             print("Boundary unchanged. Retry only the passive screen read after the startup crash.", flush=True)
@@ -287,6 +288,64 @@ def report_probe(serial, port, credential, request, token, date, target, label, 
     return passive, after_press
 
 
+def check_partial_history(serial, port, credential, request, token, cutoff, recent_date):
+    date, earlier, earlier_end, later, later_end = historical_pair(cutoff)
+    ground_truth = write_system_sleep(serial, date, "partial", earlier=earlier, earlier_end=earlier_end,
+                                      later=later, later_end=later_end)
+    expected_pair = f"OK [{utc(earlier)}, {utc(later)}]"
+    require(ground_truth == expected_pair, "Writer did not independently verify both historical records.")
+    print(f"Partial-history fixture: grant cutoff between {utc(cutoff[0])} and {utc(cutoff[1])}; "
+          f"writer independently read both records {ground_truth}; screen date {date}, "
+          f"old {earlier.strftime('%H:%M')}-{earlier_end.strftime('%H:%M')}, "
+          f"newer {later.strftime('%H:%M')}-{later_end.strftime('%H:%M')} Moscow.", flush=True)
+
+    route = f"/v1/nutrition/food-day-boundaries/{date}"
+    empty = request("GET", route, 200, token=token)
+    require(empty["revision"] == 0 and empty["starts_at"] is None, "Expected a new boundary.")
+
+    def verify_blocked_import(label, before, expected_display):
+        def verify_safe_to_retry():
+            require(request("GET", route, 200, token=token) == before,
+                    "Incomplete history probe failed to start and the boundary changed; no retry.")
+
+        result = instrument(serial, port, credential, date, "probe-incomplete-history", utc(later),
+                            retry_read_startup=verify_safe_to_retry)
+        after = request("GET", route, 200, token=token)
+        require(result.get("raw_starts") == utc(later), f"{label}: raw Health Connect clipping was not verified.")
+        require(result.get("incomplete_history") == "true" and bool(result.get("read_status")),
+                f"{label}: warning or unavailable confirmation was not verified on Android.")
+        saved = result.get("saved")
+        require(saved is not None and (expected_display in saved if expected_display else saved == ""),
+                f"{label}: the saved value displayed on Android differs from the baseline.")
+        require(after == before, f"{label}: incomplete history changed the boundary ({before} → {after}).")
+        print(f"{label}: raw READ_SLEEP result={result['raw_starts']}; warning={result['read_status']!r}; "
+              f"no candidate or confirm button; saved={saved!r}; REST={after}", flush=True)
+
+    verify_blocked_import("partial-history/no-boundary", empty, None)
+    proven_onset = datetime.combine(date, time(2, 19), ZONE)
+    if proven_onset == later:
+        proven_onset += timedelta(minutes=1)
+    existing = request("PUT", route, 200, {
+        "revision": empty["revision"], "starts_at": utc(proven_onset), "time_zone": ZONE.key,
+    }, token)
+    require(existing["revision"] == 1 and existing["starts_at"] == utc(proven_onset),
+            "Expected a synthetic confirmed boundary.")
+    verify_blocked_import("partial-history/existing-boundary", existing, proven_onset.strftime("%H:%M"))
+
+    recent_route = f"/v1/nutrition/food-day-boundaries/{recent_date}"
+    recent_before = request("GET", recent_route, 200, token=token)
+    require(recent_before["revision"] == 0 and recent_before["starts_at"] is None,
+            "Expected a new boundary for the recent night.")
+    write_system_sleep(serial, recent_date, "confirm")
+    instrument(serial, port, credential, recent_date, "probe-recent")
+    recent_after = request("GET", recent_route, 200, token=token)
+    recent_onset = datetime.combine(recent_date, time(0, 45), ZONE)
+    require(recent_after == recent_before | {
+        "revision": 1, "starts_at": utc(recent_onset), "time_zone": ZONE.key,
+    }, f"Recent main sleep confirmation did not update the expected boundary ({recent_after}).")
+    print(f"partial-history/recent-night: confirmed 00:45 on Android; REST={recent_after}", flush=True)
+
+
 def check_negative_scenarios(serial, demo, cases):
     port, _, credential, _ = demo.start_backend(wal_segment_size_mb=1)
     request = demo.request_for(port)
@@ -305,57 +364,40 @@ def check_negative_scenarios(serial, demo, cases):
     failures = []
     for case in cases:
         try:
-            if case == "nap":
-                date = cutoff[1].date() + timedelta(days=29)
-                ground_truth = write_system_sleep(serial, date, "nap")
-                target = "15:00"
-                print(f"Nap fixture: verified provider insert ({ground_truth}), "
-                      f"20 minutes at {date - timedelta(days=1)} {target} Moscow, within the app query.", flush=True)
-            else:
-                date, earlier, earlier_end, later, later_end = historical_pair(cutoff)
-                ground_truth = write_system_sleep(serial, date, "partial", earlier=earlier, earlier_end=earlier_end,
-                                                  later=later, later_end=later_end)
-                require(ground_truth.startswith("OK ["), "Writer did not independently verify both historical records.")
-                target = later.strftime("%H:%M")
-                print(f"Partial-history fixture: grant cutoff between {utc(cutoff[0])} and {utc(cutoff[1])}; "
-                      f"writer independently read both records {ground_truth}; screen date {date}, "
-                      f"old {earlier.strftime('%H:%M')}-{earlier_end.strftime('%H:%M')}, "
-                      f"newer {target}-{later_end.strftime('%H:%M')} Moscow.", flush=True)
+            if case == "partial-history":
+                check_partial_history(serial, port, credential, request, token, cutoff, warmup_date)
+                continue
 
+            date = cutoff[1].date() + timedelta(days=29)
+            ground_truth = write_system_sleep(serial, date, "nap")
+            target = "15:00"
+            print(f"Nap fixture: verified provider insert ({ground_truth}), "
+                  f"20 minutes at {date - timedelta(days=1)} {target} Moscow, within the app query.", flush=True)
             route = f"/v1/nutrition/food-day-boundaries/{date}"
             empty = request("GET", route, 200, token=token)
             require(empty["revision"] == 0 and empty["starts_at"] is None, "Expected a new boundary.")
             try:
-                passive, stored = report_probe(serial, port, credential, request, token, date, target,
-                                               f"{case}/no-boundary", failures, retry_read_startup=case == "nap")
+                _, stored = report_probe(serial, port, credential, request, token, date, target,
+                                         "nap/no-boundary", failures, retry_read_startup=True)
             except RuntimeError as error:
-                if case != "nap":
-                    raise
                 message = f"nap/no-boundary: probe incomplete: {str(error).replace(credential, '[temporary demo key]')}"
                 failures.append(message)
                 print(message + "; continuing with the independent known-boundary case.", flush=True)
                 stored = request("GET", route, 200, token=token)
-            if case == "partial-history" and earlier.strftime("%H:%M") in passive.get("candidates", ""):
-                failures.append("partial-history: screen exposed the older record, so historical clipping was not established")
-            if case == "partial-history" and target not in passive.get("candidates", ""):
-                message = "partial-history: screen did not show the retained record, so clipping is inconclusive"
-                failures.append(message)
-                print(message + "; consult the emitted UI status.", flush=True)
             proven_onset = datetime.combine(date, time(2, 19), ZONE)
-            if proven_onset.strftime("%H:%M") == target:
-                proven_onset += timedelta(minutes=1)
             request("PUT", route, 200, {
                 "revision": stored["revision"], "starts_at": utc(proven_onset), "time_zone": ZONE.key,
             }, token)
             report_probe(serial, port, credential, request, token, date, target,
-                         f"{case}/existing-boundary", failures, retry_read_startup=case == "nap")
+                         "nap/existing-boundary", failures, retry_read_startup=True)
         except Exception as error:
             report = str(error).replace(credential, "[temporary demo key]")
             failures.append(f"{case}: probe incomplete: {report}")
             print(f"{case}: probe incomplete: {report}", flush=True)
     if failures:
         raise RuntimeError("Android sleep acceptance: " + "; ".join(failures))
-    print(f"{', '.join(cases)} preserved exact boundaries after passive and attempted explicit saves.", flush=True)
+    print(f"{', '.join(cases)} preserved exact boundaries after reading and checking the confirmation action.", flush=True)
+
 
 def smoke(serial, negative_cases=()):
     require_emulator(serial)
