@@ -59,6 +59,35 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 	})
 }
 
+type explainCurrentStockInput struct {
+	Name         string `json:"name" jsonschema:"Exact stored stock name. Resolve the product or physical count first when its stock name is uncertain."`
+	QuantityUnit string `json:"quantity_unit" jsonschema:"Physical stock unit: g, ml, or piece."`
+}
+
+func registerExplainCurrentStockTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "explain_current_stock",
+		Description: "Explain the current physical stock for one exact stored name and unit. " +
+			"Start with the latest physical count when present and add signed min/max movement totals. Without a count, use the tracked lot balances. " +
+			"New lots bought and received after the count contribute their net remaining quantity. Their debits are already included. " +
+			"Possible meal debits and ambiguous late lot registrations may affect the two bounds differently. When the lower bound is clamped, use zero; when totals are absent, the amount is unknown. " +
+			"Pending timing refers to separately tracked expenses with an identified lot in this group; it is not deducted. Recipe availability applies its own expiry rules. " +
+			"Amounts are decimal strings in thousandths of the stated unit.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input explainCurrentStockInput) (*mcp.CallToolResult, nutrition.StockBalanceExplanation, error) {
+		account := authorizedAccount(ctx)
+		if account == "" {
+			return nil, nutrition.StockBalanceExplanation{}, mcpToolError(apiError{Code: "storage_error"})
+		}
+		result, err := store.ExplainCurrentStock(ctx, account, input.Name, input.QuantityUnit)
+		if err != nil {
+			_, response := apiErrorResponse(err)
+			return nil, nutrition.StockBalanceExplanation{}, mcpToolError(response)
+		}
+		return nil, result, nil
+	})
+}
+
 func registerManualPurchaseTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
 	schema, err := jsonschema.For[recordManualPurchaseInput](nil)
 	if err != nil {

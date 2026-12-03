@@ -177,6 +177,13 @@ func TestCurrentInventoryBoundsAndEmptyState(t *testing.T) {
 		f.receive(inventoryOwner, f.receipt(inventoryOwner, "Overflow", "piece", math.MaxInt64, past), time.Time{})
 	}
 	f.expectInventory("Overflow", "piece", "unknown", 0, 0, nil)
+	overflow, err := f.store.ExplainCurrentStock(t.Context(), inventoryOwner, "Overflow", "piece")
+	if err != nil || overflow.Status != "unknown" || overflow.MinQuantityMilli != nil || overflow.MaxQuantityMilli != nil ||
+		!reflect.DeepEqual(overflow.Movements, []StockBalanceMovement{
+			{Kind: "tracked_lot_balances", MinDeltaMilli: "18446744073709551614", MaxDeltaMilli: "18446744073709551614"},
+		}) {
+		t.Fatalf("overflow explanation = %+v: %v", overflow, err)
+	}
 
 	count := f.count("Large uncertain expenses", 3000, at)
 	for _, operation := range []string{"large-first", "large-second"} {
@@ -184,6 +191,13 @@ func TestCurrentInventoryBoundsAndEmptyState(t *testing.T) {
 		f.spend(late, operation, math.MaxInt64)
 	}
 	f.expectInventory(count.Name, "piece", "calculated", 0, 3000, &count)
+	clamped, err := f.store.ExplainCurrentStock(t.Context(), inventoryOwner, count.Name, "piece")
+	if err != nil || !clamped.LowerClampedAtZero || clamped.MinQuantityMilli == nil || *clamped.MinQuantityMilli != "0" ||
+		!reflect.DeepEqual(clamped.Movements, []StockBalanceMovement{
+			{Kind: "ambiguous_late_lot", MinDeltaMilli: "-18446744073709551614", MaxDeltaMilli: "0"},
+		}) {
+		t.Fatalf("clamped explanation = %+v: %v", clamped, err)
+	}
 
 	negative := f.count("Negative", 1000, at)
 	old := f.receive(inventoryOwner, f.receipt(inventoryOwner, negative.Name, "piece", 2000, past), at)
