@@ -65,6 +65,44 @@ internal class CorrectionRejected(val reason: PortionCorrectionRejection) : Exce
 internal class CorrectionRevisionConflict(val current: MealEntry) : Exception()
 
 internal class HistoryApi(private val http: HttpClient) {
+    suspend fun readWeightSync(session: StoredSession): WeightSyncResult {
+        val response = http.get("${session.origin}/v1/health/weight") {
+            bearerAuth(session.token)
+            parameter("limit", 1)
+        }
+        return response.weightSyncResult {
+            historyJson.decodeFromString<WeightSyncEnvelope>(it).sync
+        }
+    }
+
+    suspend fun setWeightSync(session: StoredSession, request: WeightSyncSettingsRequest): WeightSyncResult {
+        val response = http.put("${session.origin}/v1/health/weight-sync") {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(request))
+        }
+        return response.weightSyncResult {
+            historyJson.decodeFromString<AccountWeightSyncState>(it).also { state ->
+                check(state.revision == request.baseRevision + 1 && state.enabled == request.enabled)
+                check(!request.enabled || state.sourceID == request.sourceID)
+            }
+        }
+    }
+
+    suspend fun applyWeightSync(session: StoredSession, request: WeightSyncBatchRequest): WeightSyncResult {
+        val response = http.put("${session.origin}/v1/health/weight") {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(request))
+        }
+        return response.weightSyncResult {
+            historyJson.decodeFromString<AccountWeightSyncState>(it).also { state ->
+                check(state.revision == request.baseRevision + 1 && state.enabled &&
+                    state.sourceID == request.sourceID && state.lastSyncedAt != null)
+            }
+        }
+    }
+
     suspend fun signIn(origin: String, credential: String): IssuedSession {
         val response = http.post("$origin/v1/auth/sessions") {
             contentType(ContentType.Application.Json)
@@ -481,6 +519,23 @@ internal class HistoryApi(private val http: HttpClient) {
 }
 
 private val goalTotalFormat = Regex("0|[1-9][0-9]*")
+
+private suspend fun HttpResponse.weightSyncResult(
+    decode: (String) -> AccountWeightSyncState,
+): WeightSyncResult = when (status) {
+    HttpStatusCode.OK -> {
+        val state = decode(bodyAsText())
+        check(state.isValid())
+        WeightSyncResult(WeightSyncStatus.READY, state)
+    }
+    HttpStatusCode.Unauthorized -> WeightSyncResult(WeightSyncStatus.AUTH_REQUIRED)
+    HttpStatusCode.Conflict -> WeightSyncResult(WeightSyncStatus.CONFLICT)
+    HttpStatusCode.NotFound -> WeightSyncResult(WeightSyncStatus.UNAVAILABLE)
+    HttpStatusCode.BadRequest -> WeightSyncResult(WeightSyncStatus.INVALID_REQUEST)
+    HttpStatusCode.BadGateway, HttpStatusCode.ServiceUnavailable, HttpStatusCode.GatewayTimeout ->
+        WeightSyncResult(WeightSyncStatus.OFFLINE)
+    else -> WeightSyncResult(WeightSyncStatus.ERROR)
+}
 
 private suspend fun HttpResponse.errorCode(): String =
     historyJson.decodeFromString<HistoryApiError>(bodyAsText()).code

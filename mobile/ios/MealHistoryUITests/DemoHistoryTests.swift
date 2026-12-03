@@ -97,6 +97,112 @@ final class DemoHistoryTests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testWeightImportResumesAfterLostResponseAndHandlesDeletion() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_WEIGHT_SYNC_ACCEPTANCE"] == "1" else {
+            throw XCTSkip("Нужен изолированный стенд импорта веса")
+        }
+        continueAfterFailure = false
+        let endpoint = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": endpoint.address,
+            "LATELY_IOS_DEMO_NAMESPACE": UUID().uuidString,
+            "LATELY_IOS_WEIGHT_SYNC_FIXTURE": "sample"
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: endpoint)
+        openWeight(in: app)
+        let initial = try await weightSyncRelay(endpoint)
+        XCTAssertFalse(initial.enabled)
+        XCTAssertEqual(initial.uploads, 0)
+
+        app.buttons["weight.sync.enable"].tap()
+        let confirm = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ OR label == %@",
+            "weight.sync.confirm", "Включить синхронизацию"
+        )).firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.tap()
+        let interrupted = try await waitForWeightSync(endpoint) { $0.droppedResponses > 0 }
+        XCTAssertEqual(interrupted.measurements, 1)
+        XCTAssertEqual(interrupted.latestKilograms, 71.25)
+        XCTAssertNotNil(interrupted.latestMeasuredAt)
+        XCTAssertFalse(app.staticTexts["weight.sync.last"].exists)
+
+        app.terminate()
+        _ = try await fixtureRequest(endpoint, path: "/__weight_smoke/open", method: "POST", status: 204)
+        app.launch()
+        openWeight(in: app)
+        let recovered = try await waitForWeightSync(endpoint) { $0.replayed }
+        XCTAssertEqual(recovered.measurements, 1)
+        XCTAssertEqual(recovered.latestKilograms, interrupted.latestKilograms)
+        XCTAssertEqual(recovered.latestMeasuredAt, interrupted.latestMeasuredAt)
+        XCTAssertEqual(recovered.lastSyncedAt, interrupted.lastSyncedAt)
+        XCTAssertTrue(app.staticTexts["weight.sync.last"].waitForExistence(timeout: 10))
+
+        app.terminate()
+        app.launchEnvironment["LATELY_IOS_WEIGHT_SYNC_FIXTURE"] = "deleted"
+        app.launch()
+        openWeight(in: app)
+        let deleted = try await waitForWeightSync(endpoint) { $0.deletions > 0 }
+        XCTAssertEqual(deleted.measurements, 0)
+        app.buttons["weight.sync.disable"].tap()
+        let disabled = try await waitForWeightSync(endpoint) { !$0.enabled }
+        XCTAssertEqual(disabled.measurements, 0)
+    }
+
+    @MainActor
+    private func openWeight(in app: XCUIApplication) {
+        let actions = app.buttons["history.actions"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 15))
+        tapDiaryElement(actions, in: app)
+        let open = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ OR label == %@", "weight.open", "Вес"
+        )).firstMatch
+        if !open.waitForExistence(timeout: 3) {
+            dismissSavePasswordPrompt(in: app, installMonitor: false)
+            if !open.exists { tapDiaryElement(actions, in: app) }
+        }
+        guard open.waitForExistence(timeout: 5) else {
+            saveDiaryScreenshot(app, name: "Открытие меню веса")
+            XCTFail("Пункт «Вес» не появился")
+            return
+        }
+        tapDiaryElement(open, in: app)
+        XCTAssertTrue(app.buttons["weight.close"].waitForExistence(timeout: 5))
+    }
+
+    private struct WeightSyncRelay: Decodable {
+        let enabled: Bool
+        let measurements: Int
+        let uploads: Int
+        let droppedResponses: Int
+        let replayed: Bool
+        let deletions: Int
+        let lastSyncedAt: String?
+        let latestKilograms: Double?
+        let latestMeasuredAt: String?
+    }
+
+    private func weightSyncRelay(_ endpoint: DiaryEndpoint) async throws -> WeightSyncRelay {
+        let data = try await fixtureRequest(endpoint, path: "/__weight_smoke/status", method: "GET", status: 200)
+        return try JSONDecoder().decode(WeightSyncRelay.self, from: data)
+    }
+
+    private func waitForWeightSync(
+        _ endpoint: DiaryEndpoint, matching condition: (WeightSyncRelay) -> Bool
+    ) async throws -> WeightSyncRelay {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+        while ContinuousClock.now < deadline {
+            let result = try await weightSyncRelay(endpoint)
+            if condition(result) { return result }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw EntryRelayError("Стенд не получил ожидаемое изменение веса")
+    }
+
+    @MainActor
     func testOpensDiaryPagesAndClearsOnAccountSwitch() throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
