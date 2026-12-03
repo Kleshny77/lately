@@ -157,6 +157,15 @@ data class WellbeingDayPage(
     @SerialName("next_after") val nextAfter: String?,
 )
 
+data class AccountWeightMeasurement(val kilograms: Double, val measuredAtEpochMilliseconds: Long)
+
+sealed class AccountWeightResult {
+    data class Loaded(val latest: AccountWeightMeasurement?) : AccountWeightResult()
+    data object AuthRequired : AccountWeightResult()
+    data object Offline : AccountWeightResult()
+    data object Error : AccountWeightResult()
+}
+
 sealed class WellbeingDayResult {
     data class Loaded(val page: WellbeingDayPage) : WellbeingDayResult()
     data object AuthRequired : WellbeingDayResult()

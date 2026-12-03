@@ -97,6 +97,53 @@ final class DemoHistoryTests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testReadsLatestAccountWeightAndClearsOnAccountSwitch() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard env["LATELY_IOS_WEIGHT_EMPTY_URL"] != nil || env["LATELY_IOS_WEIGHT_EMPTY_KEY"] != nil else {
+            throw XCTSkip("Задайте два локальных аккаунта для проверки веса")
+        }
+        let populated = try diaryEndpoint(env, url: "LATELY_IOS_DEMO_URL", key: "LATELY_IOS_DEMO_KEY")
+        let empty = try diaryEndpoint(env, url: "LATELY_IOS_WEIGHT_EMPTY_URL", key: "LATELY_IOS_WEIGHT_EMPTY_KEY")
+        XCTAssertNotEqual(populated.credential, empty.credential)
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "LATELY_IOS_DEMO_URL": populated.address,
+            "LATELY_IOS_DEMO_NAMESPACE": try DemoConfiguration.readNamespace(in: env) ?? UUID().uuidString
+        ]
+        app.launch()
+        signInToDemo(in: app, endpoint: populated)
+
+        func openAccountWeight() {
+            app.buttons["history.actions"].tap()
+            let open = app.buttons["accountWeight.open"]
+            XCTAssertTrue(open.waitForExistence(timeout: 5))
+            open.tap()
+        }
+
+        openAccountWeight()
+        let latest = app.staticTexts["accountWeight.latest"]
+        XCTAssertTrue(latest.waitForExistence(timeout: 15))
+        let kilograms = 73.47.formatted(.number.precision(.fractionLength(0...3)))
+        XCTAssertEqual(latest.label, "\(kilograms) кг")
+        let measuredAt = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-02-13T21:26:00Z"))
+        let date = app.staticTexts["accountWeight.date"]
+        XCTAssertEqual(date.label, measuredAt.formatted(.dateTime.day().month(.wide).year().hour().minute()))
+
+        app.buttons["accountWeight.signOut"].tap()
+        XCTAssertTrue(app.secureTextFields["login.credential"].waitForExistence(timeout: 15))
+        XCTAssertFalse(latest.exists)
+        XCTAssertFalse(date.exists)
+
+        signInToDemo(in: app, endpoint: empty)
+        openAccountWeight()
+        let emptyMessage = app.descendants(matching: .any).matching(identifier: "accountWeight.empty").firstMatch
+        XCTAssertTrue(emptyMessage.waitForExistence(timeout: 15))
+        XCTAssertFalse(latest.exists)
+        XCTAssertFalse(date.exists)
+    }
+
+    @MainActor
     func testOpensDiaryPagesAndClearsOnAccountSwitch() throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
