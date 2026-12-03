@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"lately/internal/diary"
+	"lately/internal/habits"
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
 )
@@ -43,7 +44,18 @@ func NewOAuthMCPHandlerWithDiary(store *nutrition.Store, diaryStore *diary.Store
 
 // NewOAuthMCPHandlerWithWebOrigin optionally builds meal deep links from a configured web origin.
 func NewOAuthMCPHandlerWithWebOrigin(store *nutrition.Store, diaryStore *diary.Store, resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver, rawWebOrigin string) (http.Handler, error) {
-	webOrigin, err := mcpauth.ParseWebOrigin(rawWebOrigin)
+	return NewOAuthMCPHandlerWithOptions(store, resource, issuer, verifier, grants, OAuthMCPOptions{DiaryStore: diaryStore, WebOrigin: rawWebOrigin})
+}
+
+type OAuthMCPOptions struct {
+	DiaryStore *diary.Store
+	HabitStore *habits.Store
+	WebOrigin  string
+}
+
+// NewOAuthMCPHandlerWithOptions exposes optional tools through current owner grants.
+func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver, options OAuthMCPOptions) (http.Handler, error) {
+	webOrigin, err := mcpauth.ParseWebOrigin(options.WebOrigin)
 	if err != nil {
 		return nil, err
 	}
@@ -62,9 +74,14 @@ func NewOAuthMCPHandlerWithWebOrigin(store *nutrition.Store, diaryStore *diary.S
 		AuthorizationServers: []string{issuer},
 		ScopesSupported:      []string{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite},
 	}
-	diaryEnabled := diaryStore != nil && grants != nil
+	diaryEnabled := options.DiaryStore != nil && grants != nil
+	habitsEnabled := options.HabitStore != nil && grants != nil
 	if diaryEnabled {
 		metadata.ScopesSupported = append(metadata.ScopesSupported, mcpauth.ScopeDiaryRead, mcpauth.ScopeDiaryTranscriptRead)
+	}
+
+	if habitsEnabled {
+		metadata.ScopesSupported = append(metadata.ScopesSupported, mcpauth.ScopeHabitsRead)
 	}
 
 	authorizedAccount := func(ctx context.Context) string {
@@ -76,16 +93,25 @@ func NewOAuthMCPHandlerWithWebOrigin(store *nutrition.Store, diaryStore *diary.S
 		withDiaryEvents
 		withDiaryTranscript
 	)
-	var transports [8][withDiaryTranscript + 1]http.Handler
+	const habitScopeMask = 1 << 3
+	var transports [2 * habitScopeMask][withDiaryTranscript + 1]http.Handler
 	for mask := range transports {
-		transports[mask][withoutDiary] = newMealMCPTransport(store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0, webOrigin)
-		if diaryEnabled {
-			for _, disclosure := range []int{withDiaryEvents, withDiaryTranscript} {
-				server := newMealMCPServer()
-				registerMealMCPTools(server, store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0, webOrigin)
-				registerDiaryDayTool(server, diaryStore, authorizedAccount, disclosure == withDiaryTranscript)
-				transports[mask][disclosure] = streamableMealMCP(server)
+		if !habitsEnabled && mask&habitScopeMask != 0 {
+			continue
+		}
+		for disclosure := range transports[mask] {
+			if !diaryEnabled && disclosure != withoutDiary {
+				continue
 			}
+			server := newMealMCPServer()
+			registerMealMCPTools(server, store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0, webOrigin)
+			if disclosure != withoutDiary {
+				registerDiaryDayTool(server, options.DiaryStore, authorizedAccount, disclosure == withDiaryTranscript)
+			}
+			if mask&habitScopeMask != 0 {
+				registerRemainingHabitsTool(server, options.HabitStore, authorizedAccount)
+			}
+			transports[mask][disclosure] = streamableMealMCP(server)
 		}
 	}
 	mux := http.NewServeMux()
@@ -123,6 +149,9 @@ func NewOAuthMCPHandlerWithWebOrigin(store *nutrition.Store, diaryStore *diary.S
 				if hasScope(scope) {
 					mask |= 1 << bit
 				}
+			}
+			if habitsEnabled && hasScope(mcpauth.ScopeHabitsRead) {
+				mask |= habitScopeMask
 			}
 			disclosure := withoutDiary
 			if diaryEnabled && hasScope(mcpauth.ScopeDiaryRead) {

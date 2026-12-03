@@ -6,6 +6,7 @@ import {
   validCorrectionRevision, validPortionGrams,
 } from "./api";
 import type { DiaryAccess, Meal, PortionCorrection, Session } from "./api";
+import { HabitConnectionSettings } from "./HabitConnectionSettings";
 import "./styles.css";
 
 type Screen =
@@ -306,13 +307,16 @@ function App() {
       )}
 
       {screen.kind === "connections" && (
-        <DiaryConnectionSettings
-          settings={screen.settings}
-          onClose={() => void openPage(screen.session, null)}
-          onReload={(afterSave) => void loadConnections(screen.session, afterSave)}
-          onChange={(settings, selected) => setScreen({ ...screen, settings: { ...settings, selected, notice: undefined } })}
-          onSave={(event, settings) => void saveDiaryAccess(event, { ...screen, settings })}
-        />
+        <>
+          <DiaryConnectionSettings
+            settings={screen.settings}
+            onClose={() => void openPage(screen.session, null)}
+            onReload={(afterSave) => void loadConnections(screen.session, afterSave)}
+            onChange={(settings, selected) => setScreen({ ...screen, settings: { ...settings, selected, notice: undefined } })}
+            onSave={(event, settings) => void saveDiaryAccess(event, { ...screen, settings })}
+          />
+          <HabitConnectionSettings session={screen.session} onSessionExpired={endExpiredSession} />
+        </>
       )}
 
       {screen.kind !== "signed-out" && screen.kind !== "history" && screen.kind !== "connections" &&
@@ -360,7 +364,7 @@ function DiaryConnectionSettings({ settings, onClose, onReload, onChange, onSave
     <section aria-labelledby="page-title">
       <button type="button" onClick={onClose}>К истории</button>
       {settings.kind === "loading" && <p role="status">{settings.afterSave ? "Перечитываем уровень…" : "Загрузка доступа…"}</p>}
-      {settings.kind === "unavailable" && <p>Доступного подключения нет.</p>}
+      {settings.kind === "unavailable" && <p>Настройка доступа к дневнику недоступна.</p>}
       {settings.kind === "error" && (
         <>
           <p role="alert">Не удалось загрузить текущий уровень доступа.</p>

@@ -13,6 +13,7 @@ const (
 	ScopeRead                = "meals:read"
 	ScopeWrite               = "meals:write"
 	ScopeInventoryWrite      = "inventory:write"
+	ScopeHabitsRead          = "habits:read"
 	ScopeDiaryRead           = "diary:read"
 	ScopeDiaryTranscriptRead = "diary:transcript:read"
 )
@@ -153,18 +154,18 @@ func (s *GrantStore) Revoke(ctx context.Context, ownerAccountID string, binding 
 // Resolve reads the current grant for a verified principal and intersects the scopes.
 func (s *GrantStore) Resolve(ctx context.Context, resource string, principal Principal) (Grant, error) {
 	var accountID string
-	var read, write, inventoryWrite, revoked bool
+	var read, write, inventoryWrite, habitsRead, revoked bool
 	var diaryAccess DiaryAccess
 	err := s.db.QueryRow(ctx, `
 		SELECT owner_grant.account_id, owner_grant.can_read, owner_grant.can_write, owner_grant.can_inventory_write,
-		       owner_grant.revoked_at IS NOT NULL, owner_grant.diary_access
+		       owner_grant.revoked_at IS NOT NULL, owner_grant.diary_access, owner_grant.can_read_habits
 		FROM mcp_grants AS owner_grant
 		JOIN account_identities AS identity ON identity.issuer = owner_grant.issuer
 		  AND identity.subject = owner_grant.subject AND identity.account_id = owner_grant.account_id
 		WHERE owner_grant.issuer = $1 AND owner_grant.subject = $2
 		  AND owner_grant.client_id = $3 AND owner_grant.resource = $4`,
 		principal.Issuer, principal.Subject, principal.ClientID, resource,
-	).Scan(&accountID, &read, &write, &inventoryWrite, &revoked, &diaryAccess)
+	).Scan(&accountID, &read, &write, &inventoryWrite, &revoked, &diaryAccess, &habitsRead)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Grant{}, ErrGrantDenied
 	}
@@ -186,6 +187,9 @@ func (s *GrantStore) Resolve(ctx context.Context, resource string, principal Pri
 		if diaryAccess == DiaryAccessTranscript && slices.Contains(principal.Scopes, ScopeDiaryTranscriptRead) {
 			grant.Scopes = append(grant.Scopes, ScopeDiaryTranscriptRead)
 		}
+	}
+	if habitsRead && slices.Contains(principal.Scopes, ScopeHabitsRead) {
+		grant.Scopes = append(grant.Scopes, ScopeHabitsRead)
 	}
 	if len(grant.Scopes) == 0 {
 		return Grant{}, ErrInsufficientGrantScope
