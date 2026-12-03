@@ -20,7 +20,8 @@ main {
 .page-actions,
 .login-fields,
 .connection-fields,
-.portion-fields {
+.portion-fields,
+.export-fields {
   display: flex;
   flex-wrap: wrap;
   gap: 0.75rem;
@@ -29,6 +30,10 @@ main {
 
 .page-header {
   justify-content: space-between;
+  margin-bottom: 1.5rem;
+}
+
+.meal-export {
   margin-bottom: 1.5rem;
 }
 

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  correctPortion, getDiaryAccess, getHabitAccess, getHistory, getMeal, mealIdFromFragment, revokeSession, SessionRequired,
-  setDiaryAccess, setHabitAccess, signIn, validCorrectionRevision, validPortionGrams,
+  correctPortion, getDiaryAccess, getHabitAccess, getHistory, getMeal, getMealExport, mealIdFromFragment, revokeSession,
+  SessionRequired, setDiaryAccess, setHabitAccess, signIn, validCorrectionRevision, validPortionGrams,
 } from "../src/api.ts";
 
 const id = "0e4694f6-7d0a-40f1-95d5-998c720d631d";
@@ -70,6 +70,31 @@ test("handles empty history, a prepared portion without weight, and an expired s
   assert.deepEqual(await getHistory(session, signal), []);
   assert.deepEqual(await getMeal(session, id, signal), { ...oldMeal, grams: null, prepared: true });
   await assert.rejects(getHistory(session, signal), SessionRequired);
+});
+
+test("downloads only CSV through the authenticated history route", async (t) => {
+  const csv = "date,name\n2026-11-24,Тестовый йогурт\n";
+  const responses = [
+    new Response(csv, { headers: { "Content-Type": "text/csv; charset=utf-8" } }),
+    new Response("<html>Unexpected success</html>", { headers: { "Content-Type": "text/html" } }),
+    new Response(null, { status: 401 }),
+  ];
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push([path, init]);
+    return responses.shift();
+  });
+
+  const { signal } = new AbortController();
+  const session = { accessToken: token };
+  const download = () => getMealExport(session, "2026-11-24", "2026-11-30", signal);
+  assert.equal(await (await download()).text(), csv);
+  await assert.rejects(download(), /Invalid meal export response/);
+  await assert.rejects(download(), SessionRequired);
+  assert.deepEqual(calls, Array.from({ length: 3 }, () => [
+    "/v1/meals/export.csv?from=2026-11-24&to=2026-11-30",
+    { cache: "no-store", credentials: "omit", redirect: "error", headers: { Authorization: "Bearer " + token }, signal },
+  ]));
 });
 
 test("reads and explicitly saves only the diary level with the application session", async (t) => {
