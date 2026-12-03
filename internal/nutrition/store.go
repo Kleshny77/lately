@@ -305,41 +305,73 @@ func (s *Store) CreateStockMeal(ctx context.Context, account, operation string, 
 	return s.createMeal(ctx, account, operation, input, true)
 }
 
-func (s *Store) createMeal(ctx context.Context, account, operation string, input CreateMeal, checkLotProduct bool) (Meal, error) {
+const createMealOperation = "create_meal"
+
+func (s *Store) StockMealRecording(ctx context.Context, account, operation string, input CreateMeal) (*Meal, error) {
+	if input.StockDebit == nil && input.StockDebitPendingReason == nil {
+		return nil, InvalidStockInput{Field: "stock_debit"}
+	}
+	input, _, err := normalizeMealCreation(input)
+	if err != nil {
+		return nil, err
+	}
+	fingerprint, err := mealOperationFingerprint(createMealOperation, input)
+	if err != nil {
+		return nil, err
+	}
+	meal, err := readMealOperation[Meal](ctx, s.db, account, operation, fingerprint)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &meal, nil
+}
+
+func normalizeMealCreation(input CreateMeal) (CreateMeal, pgtype.UUID, error) {
 	if err := validateVoiceTranscript(input.VoiceTranscript); err != nil {
-		return Meal{}, err
+		return input, pgtype.UUID{}, err
 	}
 	if input.ConsumedAt != nil {
 		consumedAt := input.ConsumedAt.UTC().Truncate(time.Microsecond)
 		if consumedAt.IsZero() || consumedAt.Year() < 1 || consumedAt.Year() > 9999 {
-			return Meal{}, ErrInvalidMealConsumedAt
+			return input, pgtype.UUID{}, ErrInvalidMealConsumedAt
 		}
 		input.ConsumedAt = &consumedAt
 	}
 	if input.StockDebitPendingReason != nil &&
 		(input.StockDebit != nil || !validPendingStockReason(*input.StockDebitPendingReason)) {
-		return Meal{}, InvalidStockInput{Field: "stock_debit_pending_reason"}
+		return input, pgtype.UUID{}, InvalidStockInput{Field: "stock_debit_pending_reason"}
 	}
 	if input.StockDebit != nil {
 		if err := input.StockDebit.validate("stock_debit."); err != nil {
-			return Meal{}, err
+			return input, pgtype.UUID{}, err
 		}
 	}
 	productID, err := normalizeMealProduct(input.ProductID, input.ProteinEstimate, input.ProteinMgPer100g, input.CompositionVersionID)
 	if err != nil {
-		return Meal{}, err
+		return input, pgtype.UUID{}, err
 	}
 	input.ProductID = productID
 	var version pgtype.UUID
 	if input.CompositionVersionID != nil {
 		if input.ProteinMgPer100g != nil {
-			return Meal{}, ErrMealProteinConflict
+			return input, pgtype.UUID{}, ErrMealProteinConflict
 		}
 		if err := version.Scan(*input.CompositionVersionID); err != nil {
-			return Meal{}, ErrProductCompositionNotFound
+			return input, pgtype.UUID{}, ErrProductCompositionNotFound
 		}
 	}
-	return s.apply(ctx, account, operation, "create_meal", input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+	return input, version, nil
+}
+
+func (s *Store) createMeal(ctx context.Context, account, operation string, input CreateMeal, checkLotProduct bool) (Meal, error) {
+	input, version, err := normalizeMealCreation(input)
+	if err != nil {
+		return Meal{}, err
+	}
+	return s.apply(ctx, account, operation, createMealOperation, input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
 		meal, err := insertWeightMeal(ctx, tx, account, input, version)
 		if err != nil {
 			return Meal{}, err
@@ -464,35 +496,54 @@ func (s *Store) applyWithRevisionTranscript(ctx context.Context, account, operat
 	return applyMealOperation(ctx, s, account, operation, command, input, changeKind, transcript, mutate, func(meal Meal) Meal { return meal })
 }
 
-func applyMealOperation[T any](ctx context.Context, s *Store, account, operation, command string, input any, changeKind string,
-	transcript *string, mutate func(pgx.Tx) (T, error), mealForChange func(T) Meal) (T, error) {
-	var result T
+func mealOperationFingerprint(command string, input any) ([sha256.Size]byte, error) {
 	encoded, err := json.Marshal(input)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(append([]byte(command+"\n"), encoded...)), nil
+}
+
+type mealOperationQueryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func readMealOperation[T any](ctx context.Context, db mealOperationQueryer, account, operation string, fingerprint [sha256.Size]byte) (T, error) {
+	var result T
+	var previousFingerprint, snapshot []byte
+	err := db.QueryRow(ctx, `SELECT fingerprint, response FROM meal_operations WHERE account_id=$1 AND operation_id=$2`,
+		account, operation).Scan(&previousFingerprint, &snapshot)
 	if err != nil {
 		return result, err
 	}
-	fingerprint := sha256.Sum256(append([]byte(command+"\n"), encoded...))
+	if !bytes.Equal(previousFingerprint, fingerprint[:]) {
+		return result, ErrOperationReuse
+	}
+	err = json.Unmarshal(snapshot, &result)
+	return result, err
+}
+
+func applyMealOperation[T any](ctx context.Context, s *Store, account, operation, command string, input any, changeKind string,
+	transcript *string, mutate func(pgx.Tx) (T, error), mealForChange func(T) Meal) (T, error) {
+	var result T
+	fingerprint, err := mealOperationFingerprint(command, input)
+	if err != nil {
+		return result, err
+	}
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if err := lockAccountWrites(ctx, tx, account); err != nil {
 			return err
 		}
-		var previousFingerprint, snapshot []byte
-		err := tx.QueryRow(ctx, `SELECT fingerprint, response FROM meal_operations WHERE account_id=$1 AND operation_id=$2`,
-			account, operation).Scan(&previousFingerprint, &snapshot)
-		if err == nil {
-			if !bytes.Equal(previousFingerprint, fingerprint[:]) {
-				return ErrOperationReuse
-			}
-			return json.Unmarshal(snapshot, &result)
-		}
+		previous, err := readMealOperation[T](ctx, tx, account, operation, fingerprint)
 		if !errors.Is(err, pgx.ErrNoRows) {
+			result = previous
 			return err
 		}
 		result, err = mutate(tx)
 		if err != nil {
 			return err
 		}
-		snapshot, err = json.Marshal(result)
+		snapshot, err := json.Marshal(result)
 		if err != nil {
 			return err
 		}

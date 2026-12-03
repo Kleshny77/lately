@@ -25,7 +25,7 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 	const resource = "https://mcp.example.test/mcp"
 	const issuer = "https://auth.example.test/realms/pilot"
 	const day = "2025-02-02"
-	const recordTool, completeTool = "record_stock_meal", "complete_meal_stock_debit"
+	const recordTool, checkTool, completeTool = "record_stock_meal", "check_stock_meal_recording", "complete_meal_stock_debit"
 	binding := mcpauth.GrantBinding{Issuer: issuer, Subject: owner, ClientID: "stock-meal-client", Resource: resource}
 	if _, err := pool.Exec(ctx, `INSERT INTO account_identities (issuer, subject, account_id) VALUES ($1,$2,$3)`,
 		issuer, binding.Subject, owner); err != nil {
@@ -38,10 +38,19 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 	}
 	verifier := oauthReadTestVerifier{}
 	for token, scopes := range map[string][]string{
-		"both": all, "meals": {mcpauth.ScopeWrite}, "stock": {mcpauth.ScopeInventoryWrite},
+		"both": all, "renewed": all, "meals": {mcpauth.ScopeWrite}, "stock": {mcpauth.ScopeInventoryWrite},
 	} {
 		verifier[token] = mcpauth.Principal{Issuer: issuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: scopes}
 	}
+	foreignBinding := mcpauth.GrantBinding{Issuer: issuer, Subject: "other-account", ClientID: "other-stock-meal-client", Resource: resource}
+	if _, err := pool.Exec(ctx, `INSERT INTO account_identities (issuer, subject, account_id) VALUES ($1,$2,$2)`,
+		issuer, foreignBinding.Subject); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.Set(ctx, "other-account", foreignBinding, all); err != nil {
+		t.Fatal(err)
+	}
+	verifier["foreign"] = mcpauth.Principal{Issuer: issuer, Subject: foreignBinding.Subject, ClientID: foreignBinding.ClientID, Scopes: all}
 	mcpHandler, err := NewOAuthMCPHandler(store, resource, issuer, verifier, grants)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +73,7 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{recordTool, completeTool} {
+		for _, name := range []string{recordTool, checkTool, completeTool} {
 			found := slices.ContainsFunc(list.Tools, func(tool *mcp.Tool) bool { return tool.Name == name })
 			if found != allowed {
 				t.Fatalf("unexpected discovery for %s: %v", name, list.Tools)
@@ -169,6 +178,20 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = unreliable.Close() })
+	loss.beforeDelivery.Store(true)
+	if reply, err := unreliable.CallTool(ctx, &mcp.CallToolParams{Name: recordTool, Arguments: args}); !errors.Is(err, errStockMealRequestLost) || reply != nil {
+		t.Fatalf("caller should lose the request before delivery: reply=%+v, error=%v", reply, err)
+	}
+	resumed := connect("renewed")
+	unconfirmed := checkedStockMealRecording{Status: "unconfirmed"}
+	if result := decodeStockMealTool[checkedStockMealRecording](t, callMCPTool(t, resumed, checkTool, args)); result != unconfirmed {
+		t.Fatalf("a request that never reached the server should be unconfirmed: %+v", result)
+	}
+	if afterCheck := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK); !reflect.DeepEqual(afterCheck, before) {
+		t.Fatalf("checking the lost request changed food history: %+v", afterCheck)
+	}
+	expectStockBalance(t, rest, northLot.ID, 1000)
+
 	loss.armed.Store(true)
 	if reply, err := unreliable.CallTool(ctx, &mcp.CallToolParams{Name: recordTool, Arguments: args}); !errors.Is(err, errStockMealReplyLost) || reply != nil {
 		t.Fatalf("caller should lose the first completed response: reply=%+v, error=%v", reply, err)
@@ -183,7 +206,28 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		}})
 	expectStockBalance(t, rest, northLot.ID, 0)
 
-	recorded := decodeStockMealTool[recordedStockMeal](t, callMCPTool(t, both, recordTool, args))
+	reconnected := connect("renewed")
+	result := decodeStockMealTool[checkedStockMealRecording](t, callMCPTool(t, reconnected, checkTool, args))
+	if result.Status != "confirmed" || result.Recording == nil {
+		t.Fatalf("reconnected client did not receive the original receipt: %+v", result)
+	}
+	otherResult := decodeStockMealTool[checkedStockMealRecording](t, callMCPTool(t, connect("foreign"), checkTool, args))
+	if otherResult != unconfirmed {
+		t.Fatalf("different account received an unexpected receipt: %+v", otherResult)
+	}
+	otherREST := NewHandler(store, testSessions{account: "other-account"})
+	if otherSnapshot := decode[nutrition.SyncSnapshot](t, request(otherREST, http.MethodGet, snapshotPath, "", ""), http.StatusOK); otherSnapshot.Cursor != 0 || len(otherSnapshot.Meals) != 0 {
+		t.Fatalf("check in another account changed food history: %+v", otherSnapshot)
+	}
+	expectStockBalance(t, otherREST, foreignLot.ID, 1000)
+	if afterCheck := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK); !reflect.DeepEqual(afterCheck, committed) {
+		t.Fatalf("checking the committed request changed food history: %+v", afterCheck)
+	}
+	expectStockBalance(t, rest, northLot.ID, 0)
+	recorded := decodeStockMealTool[recordedStockMeal](t, callMCPTool(t, reconnected, recordTool, args))
+	if !reflect.DeepEqual(recorded, *result.Recording) {
+		t.Fatalf("the exact retry and lookup returned different original results: %+v, %+v", recorded, result)
+	}
 	if !reflect.DeepEqual(recorded.Meal, committed.Meals[0]) || recorded.Meal.Date != day || recorded.Meal.RecordedAt.IsZero() ||
 		recorded.Meal.Grams != 180 || recorded.Meal.Revision != 1 || recorded.Meal.ProductID == nil || *recorded.Meal.ProductID != north.ID ||
 		recorded.Meal.ProteinMg == nil || *recorded.Meal.ProteinMg != 21600 ||
@@ -202,6 +246,10 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 	bad = copyMCPArguments(args)
 	bad["grams"] = 181
 	expectError(recordTool, bad, "operation_id_reused", "")
+	expectError(checkTool, bad, "operation_id_reused", "")
+	bad["grams"] = json.Number("180.0000000000000001")
+	expectError(checkTool, bad, "invalid_request", "grams")
+	bad["grams"] = 181
 	bad["idempotency_key"] = "try-depleted-lot"
 	expectError(recordTool, bad, "insufficient_stock", "")
 
@@ -257,6 +305,10 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 	if !reflect.DeepEqual(pendingReplay, pending) {
 		t.Fatalf("create replay must report its initial pending receipt: %+v", pendingReplay)
 	}
+	checkedPending := decodeStockMealTool[checkedStockMealRecording](t, callMCPTool(t, reconnected, checkTool, pendingArgs))
+	if checkedPending.Status != "confirmed" || !reflect.DeepEqual(checkedPending.Recording, &pending) {
+		t.Fatalf("lookup must report the original pending receipt: %+v", checkedPending)
+	}
 	expectStockBalance(t, rest, laterLot.ID, 0)
 	after := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
 	summary := decode[nutrition.Summary](t, request(rest, http.MethodGet, "/v1/nutrition/days/"+day, "", ""), http.StatusOK)
@@ -266,6 +318,16 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("stock confirmations should preserve the two original meals and day totals: %+v, %+v", after, summary)
 	}
 
+	const correctionOperation = "correct-existing-portion"
+	if _, err := store.Correct(ctx, owner, correctionOperation, recorded.Meal.ID, nutrition.CorrectPortion{
+		Grams: 175, Revision: recorded.Meal.Revision,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	otherCommand := copyMCPArguments(args)
+	otherCommand["idempotency_key"] = correctionOperation
+	expectError(checkTool, otherCommand, "operation_id_reused", "")
+
 	if _, err := grants.Set(ctx, owner, binding, []string{mcpauth.ScopeWrite}); err != nil {
 		t.Fatal(err)
 	}
@@ -273,20 +335,26 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 	if err := grants.Revoke(ctx, owner, binding); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{recordTool, completeTool} {
+	for _, name := range []string{recordTool, checkTool, completeTool} {
 		rpc := fmt.Sprintf(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name)
 		expectStatus(t, requestWithToken(mcpHandler, "both", http.MethodPost, resource, "", rpc), http.StatusUnauthorized)
 	}
 }
 
+var errStockMealRequestLost = errors.New("injected loss of stock meal request before delivery")
 var errStockMealReplyLost = errors.New("injected loss of completed stock meal response")
 
 type stockMealReplyLoss struct {
 	mcpCredentialTransport
-	armed atomic.Bool
+	beforeDelivery atomic.Bool
+	armed          atomic.Bool
 }
 
 func (loss *stockMealReplyLoss) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && loss.beforeDelivery.CompareAndSwap(true, false) {
+		_ = req.Body.Close()
+		return nil, errStockMealRequestLost
+	}
 	response, err := loss.mcpCredentialTransport.RoundTrip(req)
 	if err != nil || req.Method != http.MethodPost || response.StatusCode != http.StatusOK ||
 		!loss.armed.CompareAndSwap(true, false) {
