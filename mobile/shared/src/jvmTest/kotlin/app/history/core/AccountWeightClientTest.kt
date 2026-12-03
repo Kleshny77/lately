@@ -20,13 +20,13 @@ import kotlin.test.assertTrue
 class AccountWeightClientTest {
     @Test
     fun readsLatestWithTheActiveSessionAndDoesNotReuseAnotherAccountsWeight() = runTest {
-        val requests = mutableListOf<String?>()
+        val requests = mutableListOf<String>()
         val engine = MockEngine { request ->
             assertEquals(HttpMethod.Get, request.method)
             assertEquals("/v1/health/weight", request.url.encodedPath)
             assertEquals(setOf("limit"), request.url.parameters.names())
             assertEquals("1", request.url.parameters["limit"])
-            val authorization = request.headers[HttpHeaders.Authorization]
+            val authorization = checkNotNull(request.headers[HttpHeaders.Authorization])
             requests += authorization
             when (authorization) {
                 "Bearer $firstToken" -> respond(
