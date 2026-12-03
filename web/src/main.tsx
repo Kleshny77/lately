@@ -8,6 +8,7 @@ import {
 import type { DiaryAccess, Meal, PortionCorrection, Session, WeightMeasurement } from "./api";
 import { ConnectionReadSettings } from "./ConnectionReadSettings";
 import { MealExport } from "./MealExport";
+import { NutritionWeekPage } from "./NutritionWeekPage";
 import "./styles.css";
 
 type Screen =
@@ -16,6 +17,7 @@ type Screen =
   | { kind: "load-error"; session: Session; mealId: string | null }
   | { kind: "history"; session: Session; meals: Meal[] }
   | { kind: "weight"; session: Session; reading: WeightReading }
+  | { kind: "nutrition-week"; session: Session }
   | ConnectionsScreen
   | DetailScreen;
 
@@ -51,6 +53,7 @@ const weightTimeoutMs = 20_000;
 const pageTitles: Partial<Record<Screen["kind"], string>> = {
   connections: "Подключения",
   weight: "Вес",
+  "nutrition-week": "Питание за неделю",
 };
 const weightNumberFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
 const weightTimeFormat = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" });
@@ -303,6 +306,7 @@ function App() {
           <div className="page-actions">
             {(screen.kind === "history" || (screen.kind === "load-error" && screen.mealId === null)) && (
               <>
+                <button type="button" onClick={() => setScreen({ kind: "nutrition-week", session: screen.session })}>Неделя</button>
                 <button type="button" onClick={() => void loadWeight(screen.session)}>Вес</button>
                 <button type="button" onClick={() => void loadConnections(screen.session)}>Подключения</button>
               </>
@@ -340,6 +344,11 @@ function App() {
             </ul>
           )}
         </>
+      )}
+
+      {screen.kind === "nutrition-week" && (
+        <NutritionWeekPage session={screen.session} startRequest={startRequest} onSessionExpired={endExpiredSession}
+          onClose={() => void openPage(screen.session, null)} />
       )}
 
       {screen.kind === "connections" && (

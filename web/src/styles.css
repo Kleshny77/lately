@@ -33,8 +33,23 @@ main {
   margin-bottom: 1.5rem;
 }
 
-.meal-export {
+.meal-export,
+.nutrition-period {
   margin-bottom: 1.5rem;
+}
+
+.nutrition-table {
+  border-collapse: collapse;
+  text-align: left;
+  width: 100%;
+}
+
+.nutrition-table th,
+.nutrition-table td {
+  border-bottom: 1px solid #9ca5af;
+  overflow-wrap: anywhere;
+  padding: 0.45rem;
+  vertical-align: top;
 }
 
 h1 {
