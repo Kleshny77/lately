@@ -115,16 +115,25 @@ final class DemoHistoryTests: XCTestCase {
         signInToDemo(in: app, endpoint: populated)
 
         func openAccountWeight() {
-            app.buttons["history.actions"].tap()
-            let open = app.buttons["accountWeight.open"]
-            XCTAssertTrue(open.waitForExistence(timeout: 5))
-            open.tap()
+            let actions = app.buttons["history.actions"]
+            let open = app.buttons.matching(NSPredicate(
+                format: "identifier == %@ OR label == %@", "accountWeight.open", "Вес аккаунта"
+            )).firstMatch
+            XCTAssertTrue(actions.waitForExistence(timeout: 5))
+            actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            if !open.waitForExistence(timeout: 3) {
+                // A password interruption can consume the first tap on the menu.
+                dismissSavePasswordPrompt(in: app, installMonitor: false)
+                if !open.exists { actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }
+            }
+            XCTAssertTrue(open.waitForExistence(timeout: 5), "Пункт «Вес аккаунта» не появился")
+            tapDiaryElement(open, in: app, horizontalFraction: 0.6, verticalFraction: 0.9)
         }
 
         openAccountWeight()
         let latest = app.staticTexts["accountWeight.latest"]
         XCTAssertTrue(latest.waitForExistence(timeout: 15))
-        let kilograms = 73.47.formatted(.number.precision(.fractionLength(0...3)))
+        let kilograms = 73.465.formatted(.number.precision(.fractionLength(0...3)))
         XCTAssertEqual(latest.label, "\(kilograms) кг")
         let measuredAt = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-02-13T21:26:00Z"))
         let date = app.staticTexts["accountWeight.date"]

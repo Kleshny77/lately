@@ -135,7 +135,9 @@ struct AccountWeightDemoScreen: View {
 
     private func measurement(_ latest: AccountWeightMeasurement) -> some View {
         let date = Date(timeIntervalSince1970: Double(latest.measuredAtEpochMilliseconds) / 1_000)
-        let kilograms = latest.kilograms.formatted(.number.precision(.fractionLength(0...3)))
+        let kilograms = latest.kilograms.formatted(
+            .number.precision(.fractionLength(0...3)).rounded(rule: .toNearestOrAwayFromZero)
+        )
         return List {
             Section("Последний замер") {
                 VStack(alignment: .leading, spacing: 4) {
