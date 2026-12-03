@@ -20,6 +20,21 @@ enum PlatformStorage {
         guard testNamespace != nil else { return nil }
         return ProcessInfo.processInfo.environment["LATELY_IOS_WELLBEING_DATE"]
     }
+    static var weightSyncFixture: String? {
+        guard weightSyncFixtureOrigin != nil else { return nil }
+        return ProcessInfo.processInfo.environment["LATELY_IOS_WEIGHT_SYNC_FIXTURE"]
+    }
+
+    static var weightSyncFixtureOrigin: String? {
+        guard testNamespace != nil,
+              ProcessInfo.processInfo.environment["LATELY_IOS_WEIGHT_SYNC_FIXTURE"] != nil,
+              let override = ProcessInfo.processInfo.environment["LATELY_IOS_DEMO_URL"],
+              let url = URLComponents(string: override),
+              let host = url.host, let port = url.port,
+              ["127.0.0.1", "localhost"].contains(host),
+              override == "http://\(host):\(port)" else { return nil }
+        return override
+    }
     private static let allowLocalHttp = true
     #elseif DEBUG
     static var defaultEndpoint: String { deviceDemo?.origin ?? "" }
@@ -60,10 +75,23 @@ enum PlatformStorage {
         }
     }
 
-    static func makeClient() throws -> HistoryClient {
-        #if DEBUG && !targetEnvironment(simulator)
-        guard !isDeviceDemo || deviceDemo != nil else { throw DeviceDemo.ConfigurationError.invalid }
-        #endif
+    @MainActor private static var client: HistoryClient?
+
+    @MainActor
+    static func historyClient() -> HistoryClient? {
+        if client == nil { client = try? makeClient() }
+        return client
+    }
+
+    #if DEBUG
+    static func weightSyncDirectory() throws -> URL {
+        let directory = try dataDirectory().appendingPathComponent("WeightSync", isDirectory: true)
+        try preparePrivateDirectory(directory, protection: .complete)
+        return directory
+    }
+    #endif
+
+    private static func dataDirectory() throws -> URL {
         let namespace = testNamespace
         let files = FileManager.default
         var directory = try files.url(
@@ -75,18 +103,29 @@ enum PlatformStorage {
         if let namespace {
             directory = directory.appendingPathComponent(namespace, isDirectory: true)
         }
+        try preparePrivateDirectory(directory, protection: .completeUntilFirstUserAuthentication)
+        return directory
+    }
 
-        try files.createDirectory(
-            at: directory,
+    private static func preparePrivateDirectory(_ path: URL, protection: FileProtectionType) throws {
+        try FileManager.default.createDirectory(
+            at: path,
             withIntermediateDirectories: true,
-            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            attributes: [.protectionKey: protection]
         )
         var resources = URLResourceValues()
         resources.isExcludedFromBackup = true
+        var directory = path
         try directory.setResourceValues(resources)
+    }
 
+    private static func makeClient() throws -> HistoryClient {
+        #if DEBUG && !targetEnvironment(simulator)
+        guard !isDeviceDemo || deviceDemo != nil else { throw DeviceDemo.ConfigurationError.invalid }
+        #endif
+        let directory = try dataDirectory()
         let databasePath = directory.appendingPathComponent("history.sqlite").path
-        let vault = KeychainSessionVault(account: namespace ?? "current")
+        let vault = KeychainSessionVault(account: testNamespace ?? "current")
         #if DEBUG && !targetEnvironment(simulator)
         if let deviceDemo {
             guard let client = PlatformHistory().createDeviceDemo(

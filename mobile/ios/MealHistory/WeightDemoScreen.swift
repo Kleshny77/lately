@@ -81,7 +81,12 @@ final class WeightDemo {
         case failed
     }
 
-    private let reader = HKHealthStore.isHealthDataAvailable() ? HealthKitWeightReader() : nil
+    private let reader: HealthKitWeightReader? = {
+        #if targetEnvironment(simulator)
+        if PlatformStorage.weightSyncFixture != nil { return nil }
+        #endif
+        return HKHealthStore.isHealthDataAvailable() ? HealthKitWeightReader() : nil
+    }()
     @ObservationIgnored private var readTask: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var requestingAccess = false
@@ -153,8 +158,10 @@ final class WeightDemo {
 struct WeightDemoScreen: View {
     let presenter: HistoryPresenter
     @Environment(\.scenePhase) private var scenePhase
+    @State private var confirmsWeightSync = false
 
     private var demo: WeightDemo { presenter.weight }
+    private var sync: WeightBackgroundSync { .shared }
 
     var body: some View {
         NavigationStack {
@@ -165,6 +172,9 @@ struct WeightDemoScreen: View {
             }
             .navigationTitle("Вес")
             .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) {
+                if demo.isPresented { syncControls }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Готово") { demo.close() }
@@ -180,6 +190,42 @@ struct WeightDemoScreen: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { demo.refresh() }
         }
+        .confirmationDialog("Синхронизировать вес?", isPresented: $confirmsWeightSync, titleVisibility: .visible) {
+            Button("Включить синхронизацию") { Task { await sync.enable() } }
+                .accessibilityIdentifier("weight.sync.confirm")
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Lately отправит в ваш аккаунт замеры веса за последние две недели и последующие изменения с этого iPhone.")
+        }
+    }
+
+    private var syncControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Синхронизация с аккаунтом")
+                .font(.subheadline.weight(.semibold))
+            if let date = sync.lastSyncedAt {
+                Text("Последняя отправка \(formattedDate(date))")
+                    .accessibilityIdentifier("weight.sync.last")
+            }
+            if let message = sync.message {
+                Text(message)
+                    .accessibilityIdentifier("weight.sync.status")
+            }
+            if sync.canDisable {
+                Button("Выключить синхронизацию") { Task { await sync.disable() } }
+                    .accessibilityIdentifier("weight.sync.disable")
+                    .disabled(sync.isBusy)
+            }
+            if !sync.isEnabled {
+                Button("Синхронизировать вес") { confirmsWeightSync = true }
+                    .accessibilityIdentifier("weight.sync.enable")
+                    .disabled(!sync.canEnable || sync.isBusy)
+            }
+        }
+        .font(.footnote)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -217,7 +263,7 @@ struct WeightDemoScreen: View {
                     Text(formattedWeight(latest))
                         .font(.title2)
                         .accessibilityIdentifier("weight.latest")
-                    Text(formattedDate(latest))
+                    Text(formattedDate(latest.date))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("weight.latest.date")
@@ -232,7 +278,7 @@ struct WeightDemoScreen: View {
                 ForEach(history) { measurement in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(formattedWeight(measurement))
-                        Text(formattedDate(measurement))
+                        Text(formattedDate(measurement.date))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -250,8 +296,8 @@ struct WeightDemoScreen: View {
         "\(measurement.kilograms.formatted(.number.precision(.fractionLength(0...3)))) кг"
     }
 
-    private func formattedDate(_ measurement: WeightMeasurement) -> String {
-        measurement.date.formatted(.dateTime.day().month(.wide).year().hour().minute())
+    private func formattedDate(_ date: Date) -> String {
+        date.formatted(.dateTime.day().month(.wide).year().hour().minute())
     }
 }
 #endif
