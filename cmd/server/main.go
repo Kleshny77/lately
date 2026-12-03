@@ -203,8 +203,11 @@ func run() error {
 			resolver = ownerGrantResolver{subject: mcpSubject, store: grants}
 			mux.Handle(httpapi.MCPGrantPath, httpapi.NewMCPGrantManagementHandler(sessions, binding, grants))
 			mux.Handle(httpapi.MCPDiaryGrantPath, httpapi.NewMCPDiaryGrantManagementHandler(sessions, binding, grants))
+			mux.Handle(httpapi.MCPHabitsGrantPath, httpapi.NewMCPHabitsGrantManagementHandler(sessions, binding, grants))
 		}
-		oauthMCP, err := httpapi.NewOAuthMCPHandlerWithWebOrigin(store, diaryStore, mcpResource, issuer, mcpVerifier, resolver, webOrigin)
+		oauthMCP, err := httpapi.NewOAuthMCPHandlerWithOptions(store, mcpResource, issuer, mcpVerifier, resolver, httpapi.OAuthMCPOptions{
+			DiaryStore: diaryStore, HabitStore: habitStore, WebOrigin: webOrigin,
+		})
 		if err != nil {
 			return err
 		}

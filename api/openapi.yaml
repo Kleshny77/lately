@@ -331,6 +331,65 @@ paths:
           description: Маршрут выключен.
         '503':
           $ref: '#/components/responses/MCPGrantUnavailable'
+  /v1/mcp/grant/habits:
+    description: Доступен, когда для OAuth-профиля MCP настроен владелец.
+    get:
+      operationId: getMCPHabitsGrant
+      summary: Прочитать настройку доступа MCP к привычкам
+      responses:
+        '200':
+          description: Текущее разрешение владельца на чтение привычек.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPHabitsGrantAccess'
+        '400':
+          description: Запрос содержит параметры или тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
+    put:
+      operationId: setMCPHabitsGrant
+      summary: Изменить разрешение MCP на чтение привычек
+      description: |
+        Владелец меняет настройку действующего подключения сессией приложения.
+        Для чтения также требуется право OAuth `habits:read`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPHabitsGrantAccess'
+      responses:
+        '200':
+          description: Сохранённое разрешение.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPHabitsGrantAccess'
+        '400':
+          description: Некорректный запрос или недопустимое значение настройки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
   /v1/sync/snapshot:
     get:
       operationId: getMealSnapshot
@@ -3581,6 +3640,14 @@ components:
           type: string
           enum: ['off', events, transcript]
           example: events
+    MCPHabitsGrantAccess:
+      type: object
+      required: [enabled]
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+          example: false
     SyncCursor:
       type: string
       description: Неотрицательный курсор аккаунта от 0 до 9223372036854775807. Передаётся строкой без ведущих нулей.

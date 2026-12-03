@@ -118,6 +118,34 @@ export async function setDiaryAccess(
   return confirmed;
 }
 
+const habitAccessPath = "/v1/mcp/grant/habits";
+
+async function readHabitAccessResponse(response: Response): Promise<boolean | null> {
+  if (response.status === 403 || response.status === 404) return null;
+  const data: unknown = await response.json();
+  if (object(data) && Object.keys(data).length === 1 && typeof data.enabled === "boolean") {
+    return data.enabled;
+  }
+  throw new Error("Invalid habit access response");
+}
+
+export async function getHabitAccess(session: Session, signal: AbortSignal): Promise<boolean | null> {
+  const response = await request(habitAccessPath, [200, 403, 404], { headers: bearer(session), signal });
+  return readHabitAccessResponse(response);
+}
+
+export async function setHabitAccess(session: Session, enabled: boolean, signal: AbortSignal): Promise<boolean | null> {
+  const response = await request(habitAccessPath, [200, 403, 404], {
+    method: "PUT",
+    headers: { ...bearer(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+    signal,
+  });
+  const confirmed = await readHabitAccessResponse(response);
+  if (confirmed !== null && confirmed !== enabled) throw new Error("Unexpected saved habit access");
+  return confirmed;
+}
+
 export async function signIn(credential: string, signal: AbortSignal): Promise<Session> {
   const response = await request("/v1/auth/sessions", 201, {
     method: "POST",
