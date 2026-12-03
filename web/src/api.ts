@@ -16,6 +16,34 @@ export type WeightMeasurement = Readonly<{
   measuredAt: string;
 }>;
 
+type ProteinRange = Readonly<{ min: number; max: number }>;
+
+export type NutritionWeekDay = Readonly<{
+  date: string;
+  mealCount: number;
+  energyKcal: string | null;
+  mealsWithEnergy: number;
+  proteinMg: ProteinRange | null;
+  proteinEstimated: boolean;
+  mealsWithProtein: number;
+}>;
+
+export type NutritionWeek = Readonly<{
+  from: string;
+  to: string;
+  days: NutritionWeekDay[];
+}>;
+
+type NutritionDayMeal = Readonly<{
+  id: string;
+  name: string;
+  energyKcal: string | null;
+  proteinMg: number | null;
+  estimatedProteinMg: ProteinRange | null;
+}>;
+
+export type NutritionDayMeals = Readonly<{ date: string; meals: NutritionDayMeal[] }>;
+
 export type PortionCorrection = Readonly<{
   mealId: string;
   grams: number;
@@ -33,6 +61,9 @@ export type PortionCorrectionOutcome =
 const mealIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const mealFragmentPrefix = "#meal=";
 const weightTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const calendarDatePattern = /^(?!0000)\d{4}-\d{2}-\d{2}$/;
+const energyKcalPattern = /^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$/;
+const nutritionWeekDays = 7;
 
 export function mealIdFromFragment(fragment: string): string | null {
   if (!fragment.startsWith(mealFragmentPrefix)) return null;
@@ -52,6 +83,72 @@ export class SessionRequired extends Error {}
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonnegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isEnergyKcal(value: unknown): value is string | null {
+  return value === null || (typeof value === "string" && energyKcalPattern.test(value));
+}
+
+function calendarDateOffset(input: string, offset: number): string | null {
+  if (!calendarDatePattern.test(input)) return null;
+  const date = new Date(input + "T00:00:00Z");
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== input) return null;
+  date.setUTCDate(date.getUTCDate() + offset);
+  const result = date.toISOString().split("T", 1)[0];
+  return calendarDatePattern.test(result) ? result : null;
+}
+
+export function nutritionWeekStart(endDate: string): string | null {
+  return calendarDateOffset(endDate, 1 - nutritionWeekDays);
+}
+
+function parseProteinRange(value: unknown): ProteinRange | null {
+  if (value === null) return null;
+  if (!object(value) || !nonnegativeInteger(value.min) || !nonnegativeInteger(value.max) || value.min > value.max) {
+    throw new Error("Invalid protein range");
+  }
+  return { min: value.min, max: value.max };
+}
+
+function parseNutritionWeekDay(value: unknown, date: string | null): NutritionWeekDay {
+  if (!object(value) || date === null || value.date !== date) throw new Error("Invalid nutrition week date");
+  const {
+    meal_count: mealCount,
+    known_energy_kcal: energyKcal,
+    meals_with_energy: mealsWithEnergy,
+    meals_with_protein: exactProtein,
+    meals_with_estimated_protein: estimatedProtein,
+    total_protein_mg,
+  } = value;
+  if (
+    !nonnegativeInteger(mealCount) || !nonnegativeInteger(mealsWithEnergy) ||
+    !nonnegativeInteger(exactProtein) || !nonnegativeInteger(estimatedProtein) ||
+    !isEnergyKcal(energyKcal) || mealsWithEnergy > mealCount || (energyKcal === null) !== (mealsWithEnergy === 0)
+  ) {
+    throw new Error("Invalid nutrition coverage");
+  }
+  const mealsWithProtein = exactProtein + estimatedProtein;
+  const proteinMg = parseProteinRange(total_protein_mg ?? null);
+  if (mealsWithProtein > mealCount || (proteinMg === null) !== (mealsWithProtein === 0)) {
+    throw new Error("Invalid protein coverage");
+  }
+  return { date, mealCount, energyKcal, mealsWithEnergy, proteinMg, proteinEstimated: estimatedProtein > 0, mealsWithProtein };
+}
+
+function parseNutritionDayMeal(value: unknown): NutritionDayMeal {
+  if (!object(value)) throw new Error("Invalid nutrition day meal");
+  const { id, name, energy_kcal: energyKcal, protein_mg: proteinMg, estimated_protein_mg } = value;
+  if (
+    typeof id !== "string" || !mealIdPattern.test(id) || typeof name !== "string" ||
+    !isEnergyKcal(energyKcal) || (proteinMg !== null && !nonnegativeInteger(proteinMg))
+  ) {
+    throw new Error("Invalid nutrition day meal");
+  }
+  return { id, name, energyKcal, proteinMg, estimatedProteinMg: parseProteinRange(estimated_protein_mg) };
 }
 
 function parseMeal(value: unknown): Meal {
@@ -192,6 +289,32 @@ export async function getHistory(session: Session, signal: AbortSignal): Promise
   const data: unknown = await response.json();
   if (!object(data) || !Array.isArray(data.meals)) throw new Error("Invalid history response");
   return data.meals.map(parseMeal);
+}
+
+export async function getNutritionWeek(session: Session, endDate: string, signal: AbortSignal): Promise<NutritionWeek> {
+  const from = nutritionWeekStart(endDate);
+  if (from === null) throw new Error("Invalid nutrition week end date");
+  const response = await request("/v1/nutrition/weeks/" + endDate, 200, { headers: bearer(session), signal });
+  const data: unknown = await response.json();
+  if (!object(data) || data.from !== from || data.to !== endDate ||
+      !Array.isArray(data.days) || data.days.length !== nutritionWeekDays) {
+    throw new Error("Invalid nutrition week response");
+  }
+  return {
+    from,
+    to: endDate,
+    days: data.days.map((day, offset) => parseNutritionWeekDay(day, calendarDateOffset(from, offset))),
+  };
+}
+
+export async function getNutritionDayMeals(session: Session, date: string, signal: AbortSignal): Promise<NutritionDayMeals> {
+  if (calendarDateOffset(date, 0) === null) throw new Error("Invalid nutrition day date");
+  const response = await request("/v1/nutrition/days/" + date + "/meals", 200, { headers: bearer(session), signal });
+  const data: unknown = await response.json();
+  if (!object(data) || data.date !== date || !Array.isArray(data.meals)) {
+    throw new Error("Invalid nutrition day response");
+  }
+  return { date, meals: data.meals.map(parseNutritionDayMeal) };
 }
 
 export async function getLatestWeight(session: Session, signal: AbortSignal): Promise<WeightMeasurement | null> {

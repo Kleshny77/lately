@@ -6,6 +6,7 @@ if (!/^[1-9][0-9]{0,4}$/.test(apiPort) || Number(apiPort) > 65535) {
 }
 
 const mealId = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
+const calendarDate = "[0-9]{4}-[0-9]{2}-[0-9]{2}";
 const historyApiRoutes = "^/v1/(?:auth/sessions?|sync/snapshot|mcp/grant/(?:diary|habits|weight)|meals/" + mealId +
   "(?:/portion)?|meals/export\\.csv(?:\\?.*)?)$";
 
@@ -20,6 +21,10 @@ export default defineConfig({
         target: "http://127.0.0.1:" + apiPort,
       },
       "^/v1/health/weight\\?limit=1$": {
+        target: "http://127.0.0.1:" + apiPort,
+        bypass: (request) => request.method === "GET" ? undefined : false,
+      },
+      ["^/v1/nutrition/(?:weeks/" + calendarDate + "|days/" + calendarDate + "/meals)$"]: {
         target: "http://127.0.0.1:" + apiPort,
         bypass: (request) => request.method === "GET" ? undefined : false,
       },
