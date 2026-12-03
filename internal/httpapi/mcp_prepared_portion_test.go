@@ -40,7 +40,7 @@ func findPreparedCorrectionTool(t *testing.T, client *mcp.ClientSession) *mcp.To
 }
 
 func TestCorrectPreparedMealPortionMCPSchema(t *testing.T) {
-	handler := newMealMCPTransport(nil, func(context.Context) string { return owner }, false, true, true)
+	handler := newMealMCPTransport(nil, func(context.Context) string { return owner }, false, true, true, "")
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	client, err := mealMCPClient(t.Context(), server.URL, "synthetic")

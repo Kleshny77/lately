@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  correctPortion, getDiaryAccess, getHistory, getMeal, revokeSession, SessionRequired, setDiaryAccess, signIn,
+  correctPortion, getDiaryAccess, getHistory, getMeal, mealIdFromFragment, revokeSession, SessionRequired, setDiaryAccess, signIn,
   validCorrectionRevision, validPortionGrams,
 } from "../src/api.ts";
 
 const id = "0e4694f6-7d0a-40f1-95d5-998c720d631d";
 const token = "x".repeat(43);
 const oldMeal = { id, name: "Тестовый йогурт", date: "2026-11-24", grams: 56, revision: 1 };
+
+test("accepts only a full meal UUID in a meal fragment", () => {
+  assert.equal(mealIdFromFragment("#meal=" + id), id);
+  assert.equal(mealIdFromFragment("#meal=" + id.toUpperCase()), id);
+  for (const fragment of ["", "#" + id, "#meal=", "#meal=../../", "#meal=" + id + "&token=x"]) {
+    assert.equal(mealIdFromFragment(fragment), null);
+  }
+});
 
 test("logs in and fetches the current revision independently of the history snapshot", async (t) => {
   const currentMeal = { ...oldMeal, grams: 28, revision: 2 };

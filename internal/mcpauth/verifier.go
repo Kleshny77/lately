@@ -54,6 +54,18 @@ func parseResourceURL(raw, path, profile string) (*url.URL, error) {
 	return endpoint, nil
 }
 
+// ParseWebOrigin validates the configured HTTPS origin for browser deep links.
+func ParseWebOrigin(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	endpoint, err := parseHTTPSEndpoint(raw)
+	if err != nil || (endpoint.EscapedPath() != "" && endpoint.EscapedPath() != "/") {
+		return "", errors.New("web origin must be an HTTPS URL without a path, query, fragment or user information")
+	}
+	return endpoint.Scheme + "://" + endpoint.Host, nil
+}
+
 func ValidOAuthClientID(clientID string) bool { return validIdentifier(clientID) }
 
 // NewVerifier discovers the configured issuer's HTTPS keys. A supplied HTTP client

@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  correctPortion, getDiaryAccess, getHistory, getMeal, revokeSession, SessionRequired, setDiaryAccess, signIn,
+  correctPortion, getDiaryAccess, getHistory, getMeal, mealIdFromFragment, revokeSession, SessionRequired, setDiaryAccess, signIn,
   validCorrectionRevision, validPortionGrams,
 } from "./api";
 import type { DiaryAccess, Meal, PortionCorrection, Session } from "./api";
@@ -53,10 +53,23 @@ const correctionErrors = {
   "prepared-portion": "Для этой записи можно изменить только долю готового блюда.",
 };
 
+function updateMealFragment(mealId: string | null) {
+  const url = new URL(window.location.href);
+  if (mealId === null && !url.hash.startsWith("#meal=")) return;
+  url.hash = mealId === null ? "" : `meal=${mealId.toLowerCase()}`;
+  if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
+}
+
 function App() {
   const [screen, setScreen] = useState<Screen>({ kind: "signed-out", busy: false });
   const activeRequest = useRef<AbortController | null>(null);
   const activeCorrection = useRef<AbortSignal | null>(null);
+  const openLinkedPage = useEffectEvent(() => {
+    if (screen.kind === "signed-out") return;
+    const fragment = window.location.hash;
+    const mealId = mealIdFromFragment(fragment);
+    if (mealId !== null || fragment === "") void openPage(screen.session, mealId);
+  });
 
   useEffect(() => {
     function resetRestoredPage(event: PageTransitionEvent) {
@@ -66,8 +79,11 @@ function App() {
     }
 
     window.addEventListener("pageshow", resetRestoredPage);
+    const followMealLink = () => openLinkedPage();
+    window.addEventListener("hashchange", followMealLink);
     return () => {
       window.removeEventListener("pageshow", resetRestoredPage);
+      window.removeEventListener("hashchange", followMealLink);
       activeRequest.current?.abort();
     };
   }, []);
@@ -84,6 +100,7 @@ function App() {
   }
 
   async function openPage(session: Session, mealId: string | null) {
+    updateMealFragment(mealId);
     const signal = startRequest();
     setScreen({ kind: "loading", session, mealId });
     try {
@@ -223,7 +240,7 @@ function App() {
     setScreen({ kind: "signed-out", busy: true });
     try {
       const session = await signIn(credential, signal);
-      if (!signal.aborted) void openPage(session, null);
+      if (!signal.aborted) void openPage(session, mealIdFromFragment(window.location.hash));
     } catch (error) {
       if (signal.aborted) return;
       setScreen({
@@ -238,6 +255,7 @@ function App() {
 
   function signOut(session: Session) {
     activeRequest.current?.abort();
+    updateMealFragment(null);
     setScreen({ kind: "signed-out", busy: false });
     void revokeSession(session, AbortSignal.timeout(5_000)).catch(() => {
       // Local sign-out is complete. An unreachable server session expires normally.

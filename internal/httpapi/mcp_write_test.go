@@ -30,17 +30,18 @@ func TestMealMCPCredentialScope(t *testing.T) {
 			server := httptest.NewServer(NewMealMCPHandler(nil, owner, config.readHash, config.writeHash))
 			t.Cleanup(server.Close)
 			for _, credential := range []struct {
-				key, tool string
-				allowed   bool
+				key     string
+				tools   []string
+				allowed bool
 			}{
-				{readKey, "get_meal", config.readHash != nil},
-				{writeKey, "correct_meal_portion", config.writeHash != nil},
+				{readKey, []string{dailyProteinChangeTool, "get_meal"}, config.readHash != nil},
+				{writeKey, []string{"correct_meal_portion"}, config.writeHash != nil},
 			} {
 				client, err := mealMCPClient(t.Context(), server.URL, credential.key)
 				if !credential.allowed {
 					if err == nil {
 						_ = client.Close()
-						t.Fatalf("credential for %s was accepted without its digest", credential.tool)
+						t.Fatalf("credential for %v was accepted without its digest", credential.tools)
 					}
 					continue
 				}
@@ -52,8 +53,12 @@ func TestMealMCPCredentialScope(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(tools.Tools) != 1 || tools.Tools[0].Name != credential.tool {
-					t.Fatalf("expected only %s, got %+v", credential.tool, tools.Tools)
+				names := make([]string, 0, len(tools.Tools))
+				for _, tool := range tools.Tools {
+					names = append(names, tool.Name)
+				}
+				if !reflect.DeepEqual(names, credential.tools) {
+					t.Fatalf("expected tools %v, got %v", credential.tools, names)
 				}
 			}
 		})

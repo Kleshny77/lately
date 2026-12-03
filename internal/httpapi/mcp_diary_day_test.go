@@ -163,7 +163,7 @@ func TestOAuthMCPDiaryDay(t *testing.T) {
 	args := map[string]any{"date": day}
 	checkUnavailable := func(token string) {
 		t.Helper()
-		checkTools(token, "get_meal")
+		checkTools(token, "get_meal", dailyProteinChangeTool)
 		reply := call(token, diaryDayToolName, args)
 		if reply.Error == nil || reply.Error.Code != -32602 || reply.Result != nil {
 			t.Fatalf("token %s can call an unavailable diary tool", token)
@@ -177,7 +177,7 @@ func TestOAuthMCPDiaryDay(t *testing.T) {
 	}
 	checkUnavailable("both")
 	setLevel(mcpauth.DiaryAccessEvents)
-	checkTools("both", diaryDayToolName, "get_meal")
+	checkTools("both", diaryDayToolName, "get_meal", dailyProteinChangeTool)
 	checkTools("diary-only", diaryDayToolName)
 	checkUnavailable("meal")
 	checkUnavailable("transcript-only")

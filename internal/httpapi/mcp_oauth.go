@@ -38,6 +38,15 @@ func NewOAuthMCPHandler(store *nutrition.Store, resource, issuer string, verifie
 
 // NewOAuthMCPHandlerWithDiary adds diary reading if the store and grant resolver are configured.
 func NewOAuthMCPHandlerWithDiary(store *nutrition.Store, diaryStore *diary.Store, resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver) (http.Handler, error) {
+	return NewOAuthMCPHandlerWithWebOrigin(store, diaryStore, resource, issuer, verifier, grants, "")
+}
+
+// NewOAuthMCPHandlerWithWebOrigin optionally builds meal deep links from a configured web origin.
+func NewOAuthMCPHandlerWithWebOrigin(store *nutrition.Store, diaryStore *diary.Store, resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver, rawWebOrigin string) (http.Handler, error) {
+	webOrigin, err := mcpauth.ParseWebOrigin(rawWebOrigin)
+	if err != nil {
+		return nil, err
+	}
 	endpoint, err := mcpauth.ParseResourceURL(resource)
 	if err != nil {
 		return nil, err
@@ -69,11 +78,11 @@ func NewOAuthMCPHandlerWithDiary(store *nutrition.Store, diaryStore *diary.Store
 	)
 	var transports [8][withDiaryTranscript + 1]http.Handler
 	for mask := range transports {
-		transports[mask][withoutDiary] = newMealMCPTransport(store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0)
+		transports[mask][withoutDiary] = newMealMCPTransport(store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0, webOrigin)
 		if diaryEnabled {
 			for _, disclosure := range []int{withDiaryEvents, withDiaryTranscript} {
 				server := newMealMCPServer()
-				registerMealMCPTools(server, store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0)
+				registerMealMCPTools(server, store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0, webOrigin)
 				registerDiaryDayTool(server, diaryStore, authorizedAccount, disclosure == withDiaryTranscript)
 				transports[mask][disclosure] = streamableMealMCP(server)
 			}
