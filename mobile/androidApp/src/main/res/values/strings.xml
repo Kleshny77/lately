@@ -38,6 +38,7 @@
     <string name="food_day_sleep_access_needed">Чтобы увидеть записи сна, разрешите их чтение в Health Connect.</string>
     <string name="food_day_sleep_grant">Разрешить чтение сна</string>
     <string name="food_day_sleep_empty">За эту ночь нет доступных записей о начале сна.</string>
+    <string name="food_day_sleep_incomplete_history">История этой ночи в Health Connect может быть неполной. Подтверждение и изменение начала сна недоступны.</string>
     <string name="food_day_sleep_unavailable">На этом устройстве Health Connect недоступен.</string>
     <string name="food_day_sleep_provider_required">Установите или обновите Health Connect.</string>
     <string name="food_day_sleep_error">Не удалось прочитать записи сна из Health Connect.</string>

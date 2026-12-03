@@ -175,6 +175,7 @@ private fun FoodDaySleepChoice(
         SleepReadResult.Unavailable -> SleepMessage(R.string.food_day_sleep_unavailable)
         SleepReadResult.ProviderRequired -> SleepMessage(R.string.food_day_sleep_provider_required)
         SleepReadResult.Failed -> SleepMessage(R.string.food_day_sleep_error)
+        SleepReadResult.IncompleteHistory -> SleepMessage(R.string.food_day_sleep_incomplete_history)
         SleepReadResult.AccessNeeded -> {
             SleepMessage(R.string.food_day_sleep_access_needed)
             TextButton(
