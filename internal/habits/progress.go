@@ -22,6 +22,18 @@ type DatedProgress struct {
 	Progress
 }
 
+const completedCountForDay = `CASE
+	WHEN habit.compound_from IS NULL THEN (
+		SELECT count(*) FROM habit_completions
+		WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = calendar.day
+	)
+	WHEN habit.compound_from <= calendar.day THEN (
+		SELECT count(*) FROM habit_part_completions
+		WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = calendar.day
+	)
+	ELSE 0
+END`
+
 // DailyProgress reads the count and goal for the same calendar day in one statement.
 func (s *Store) DailyProgress(ctx context.Context, account, habitID, day string) (Progress, error) {
 	days, err := s.ProgressRange(ctx, account, habitID, day, day)
@@ -46,17 +58,7 @@ func (s *Store) ProgressRange(ctx context.Context, account, habitID, firstDay, l
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT calendar.day, CASE
-			WHEN habit.compound_from IS NULL THEN (
-				SELECT count(*) FROM habit_completions
-				WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = calendar.day
-			)
-			WHEN habit.compound_from <= calendar.day THEN (
-				SELECT count(*) FROM habit_part_completions
-				WHERE account_id = habit.account_id AND habit_id = habit.id AND completed_on = calendar.day
-			)
-			ELSE 0
-		END, `+goalForDay+`
+		SELECT calendar.day, `+completedCountForDay+`, `+goalForDay+`
 		FROM habits AS habit
 		CROSS JOIN (
 			SELECT $3::date + day_offset AS day
