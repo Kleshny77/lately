@@ -5,6 +5,8 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpResponseValidator
 import io.ktor.http.encodedPath
+import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
 import okhttp3.RequestBody
 import okio.BufferedSink
 
@@ -31,7 +33,9 @@ class PlatformHistory {
                         val request = chain.request()
                         val body = request.body
                         if (body != null && isHabitGoalWrite(request.method, request.url.encodedPath)) {
-                            chain.proceed(request.newBuilder().put(OneShotHabitGoalBody(body)).build())
+                            val singleAttempt = request.newBuilder().put(OneShotHabitGoalBody(body)).build()
+                            // A one-shot write must start without a pooled socket that may have closed while idle.
+                            chain.withConnectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).proceed(singleAttempt)
                         } else {
                             chain.proceed(request)
                         }
