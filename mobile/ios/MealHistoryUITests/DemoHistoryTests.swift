@@ -1141,9 +1141,14 @@ final class DemoHistoryTests: XCTestCase {
 
         let name = "Цель \(UUID().uuidString.prefix(6))"
         let create = app.buttons["habit.create.open"]
-        XCTAssertTrue(create.waitForExistence(timeout: 8))
-        create.tap()
         let nameField = app.textFields["habit.create.name"]
+        XCTAssertTrue(create.waitForExistence(timeout: 8))
+        if !create.isHittable { dismissSavePasswordPrompt(in: app, installMonitor: false) }
+        create.tap()
+        if !nameField.waitForExistence(timeout: 3) {
+            dismissSavePasswordPrompt(in: app, installMonitor: false)
+            if create.isHittable { create.tap() }
+        }
         XCTAssertTrue(nameField.waitForExistence(timeout: 5))
         nameField.tap()
         nameField.typeText(name)
