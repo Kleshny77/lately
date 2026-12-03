@@ -119,15 +119,23 @@ final class DemoHistoryTests: XCTestCase {
             let open = app.buttons.matching(NSPredicate(
                 format: "identifier == %@ OR label == %@", "accountWeight.open", "Вес аккаунта"
             )).firstMatch
+            let close = app.buttons["accountWeight.close"]
             XCTAssertTrue(actions.waitForExistence(timeout: 5))
-            actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            let menuButton = actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            menuButton.tap()
             if !open.waitForExistence(timeout: 3) {
                 // A password interruption can consume the first tap on the menu.
                 dismissSavePasswordPrompt(in: app, installMonitor: false)
-                if !open.exists { actions.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }
+                if !open.exists { menuButton.tap() }
             }
             XCTAssertTrue(open.waitForExistence(timeout: 5), "Пункт «Вес аккаунта» не появился")
-            tapDiaryElement(open, in: app, horizontalFraction: 0.6, verticalFraction: 0.9)
+            open.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            if !close.waitForExistence(timeout: 3) {
+                if !open.exists { menuButton.tap() }
+                XCTAssertTrue(open.waitForExistence(timeout: 5), "Пункт «Вес аккаунта» не появился повторно")
+                open.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5)).tap()
+            }
+            XCTAssertTrue(close.waitForExistence(timeout: 5), "Экран «Вес аккаунта» не открылся")
         }
 
         openAccountWeight()
