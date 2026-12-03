@@ -13,9 +13,10 @@ import (
 
 type mcpRefinedStockDebit struct {
 	mcpStockDebit
-	ConsumedAt *time.Time `json:"consumed_at,omitempty" jsonschema:"Physical time of eating in RFC 3339, only when confirmed by the owner. Do not copy the time the meal was entered."`
-	CountID    *string    `json:"count_id,omitempty" jsonschema:"ID of the manual count that the owner is referring to. Use with position instead of consumed_at."`
-	Position   string     `json:"position,omitempty" jsonschema:"Confirmed before or after the named manual count. Omit if the owner does not know."`
+	ConsumedAt      *time.Time `json:"consumed_at,omitempty" jsonschema:"Physical time of eating in RFC 3339, only when confirmed by the owner. Do not copy the time the meal was entered."`
+	CountID         *string    `json:"count_id,omitempty" jsonschema:"ID of the manual count that the owner is referring to. Use with position instead of consumed_at."`
+	Position        string     `json:"position,omitempty" jsonschema:"Confirmed before or after the named manual count. Omit if the owner does not know."`
+	ReplaceExisting bool       `json:"replace_existing,omitempty" jsonschema:"True only when the owner confirms this lot should replace the meal's already completed debit."`
 }
 
 type refineStockMealInput struct {
@@ -53,6 +54,8 @@ func registerRefineStockMealTool(server *mcp.Server, store *nutrition.Store, aut
 		InputSchema: schema,
 		Description: "Correct the product or eaten grams of an already saved meal. Reuse its ID; keep its original calendar date and entry time. " +
 			"Record a stock debit only for an explicitly verified lot and physical quantity. Ordinary debits do not need a manual count. " +
+			"Use stock_debit.replace_existing only when the owner confirms replacing a completed debit with a different lot. " +
+			"A replacement that returns stock_timing_confirmation_required has not changed either lot or the meal. Ask about the returned time_count before retrying. " +
 			"If pending with timing_unknown, use time_count to clarify whether the meal was eaten before or after that manual count. " +
 			"When requires_exact_time is true, the count cannot be assigned to this lot by label and unit. Only use a known physical timestamp to confirm the debit in that case. " +
 			"Use a confirmed physical timestamp or the confirmed relation to the specific count, never an invented time or the meal's entry time. " +
@@ -117,6 +120,7 @@ func refineStockMealCommand(input refineStockMealInput) (nutrition.RefineStockMe
 		return nutrition.RefineStockMeal{}, err
 	}
 	command.StockDebit = &debit
+	command.ReplaceExisting = input.StockDebit.ReplaceExisting
 	command.ConsumedAt = input.StockDebit.ConsumedAt
 	command.CountPosition = input.StockDebit.Position
 	if input.StockDebit.CountID != nil {
