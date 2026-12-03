@@ -17,6 +17,7 @@ import app.history.core.DiaryDayTitleWriteResult
 import app.history.core.DiaryEntryCommand
 import app.history.core.DiaryEntryPreparationResult
 import app.history.core.DiaryEntryWriteResult
+import app.history.core.FoodDaySummaryResult
 import app.history.core.HabitCalendar
 import app.history.core.HabitCalendarScale
 import app.history.core.HabitCalendarWindow
@@ -54,7 +55,10 @@ internal data class HistoryScreenState(
     val habits: HabitDemoState? = null,
     val wellbeing: WellbeingDemoState? = null,
     val weightOpen: Boolean = false,
+    val foodDay: FoodDayDemoState? = null,
 )
+
+internal data class FoodDayDemoState(val date: LocalDate, val result: FoodDaySummaryResult? = null)
 
 internal data class HabitDemoState(
     val items: List<HabitListEntry> = emptyList(),
@@ -304,6 +308,7 @@ internal class HistoryViewModel(
     private var demoGeneration = 0L
     private var habitDetailJob: Job? = null
     private var wellbeingJob: Job? = null
+    private var foodDayJob: Job? = null
     private var wellbeingOnReopen: WellbeingDemoState? = null
     val state = mutableState.asStateFlow()
 
@@ -357,11 +362,50 @@ internal class HistoryViewModel(
         mutableState.value = mutableState.value.copy(weightOpen = false)
     }
 
+    fun openFoodDay() {
+        if (canOpenDemo()) loadFoodDay(LocalDate.now())
+    }
+
+    fun backFromFoodDay() {
+        cancelFoodDayJob()
+        mutableState.value = mutableState.value.copy(foodDay = null)
+    }
+
+    fun selectFoodDay(date: LocalDate) {
+        val current = mutableState.value.foodDay ?: return
+        if (current.date != date && date.year >= 1 && !date.isAfter(LocalDate.now())) loadFoodDay(date)
+    }
+
+    fun reloadFoodDay() {
+        val day = mutableState.value.foodDay ?: return
+        if (day.result != null) loadFoodDay(day.date)
+    }
+
+    private fun loadFoodDay(date: LocalDate) {
+        cancelFoodDayJob()
+        val request = FoodDayDemoState(date)
+        mutableState.value = mutableState.value.copy(foodDay = request)
+        foodDayJob = viewModelScope.launch {
+            val result = client.foodDaySummary(date.toString())
+            currentCoroutineContext().ensureActive()
+            if (result == FoodDaySummaryResult.AuthRequired) {
+                demoAuthRequired()
+            } else {
+                mutableState.value = mutableState.value.copy(foodDay = request.copy(result = result))
+            }
+        }
+    }
+
+    private fun cancelFoodDayJob() {
+        foodDayJob?.cancel()
+        foodDayJob = null
+    }
+
     private fun canOpenDemo(): Boolean {
         val screen = mutableState.value
         val history = screen.history ?: return false
         return BuildConfig.DEBUG && !screen.busy && screen.diary == null && screen.habits == null &&
-            screen.wellbeing == null && !screen.weightOpen && history.signedIn &&
+            screen.wellbeing == null && !screen.weightOpen && screen.foodDay == null && history.signedIn &&
             history.status != HistoryStatus.AUTH_REQUIRED
     }
 
@@ -1532,6 +1576,7 @@ internal class HistoryViewModel(
         ++demoGeneration
         cancelHabitDetailJob()
         cancelWellbeingJob()
+        cancelFoodDayJob()
         wellbeingOnReopen = null
         val screen = mutableState.value
         mutableState.value = screen.copy(
@@ -1540,6 +1585,7 @@ internal class HistoryViewModel(
             habits = null,
             wellbeing = null,
             weightOpen = false,
+            foodDay = null,
         )
     }
 
@@ -1550,6 +1596,7 @@ internal class HistoryViewModel(
         ++demoGeneration
         cancelHabitDetailJob()
         cancelWellbeingJob()
+        cancelFoodDayJob()
         if (resetWellbeing) wellbeingOnReopen = null
         mutableState.value = previous.copy(
             busy = true,
@@ -1557,6 +1604,7 @@ internal class HistoryViewModel(
             habits = null,
             wellbeing = null,
             weightOpen = false,
+            foodDay = null,
         )
         viewModelScope.launch {
             val history = operation()

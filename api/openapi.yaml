@@ -2850,6 +2850,119 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/nutrition/food-days/{date}:
+    parameters:
+      - $ref: '#/components/parameters/FoodDayDate'
+    get:
+      operationId: getFoodDaySummary
+      summary: Получить итог питания за пищевой день
+      responses:
+        '200':
+          description: Итог по фактическому времени еды. Пустой день возвращает 200. Приёмы без времени входят в отчёт по календарной дате.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NutritionDay'
+        '400':
+          $ref: '#/components/responses/InvalidFoodDay'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Сначала нужен часовой пояс или для даты нельзя построить хронологический интервал.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayConflict'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/nutrition/food-day-settings:
+    get:
+      operationId: getFoodDaySettings
+      summary: Получить настройки пищевого дня
+      responses:
+        '200':
+          $ref: '#/components/responses/FoodDaySettings'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Настройки аккаунта ещё не созданы.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: food_day_settings_not_found}
+        '500':
+          $ref: '#/components/responses/StorageError'
+    put:
+      operationId: saveFoodDaySettings
+      summary: Сохранить настройки пищевого дня
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FoodDaySettings'
+      responses:
+        '200':
+          $ref: '#/components/responses/FoodDaySettings'
+        '400':
+          $ref: '#/components/responses/InvalidFoodDay'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Настройки нарушат порядок границ рядом с подтверждённой ночью.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayConflict'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/nutrition/food-day-boundaries/{date}:
+    parameters:
+      - $ref: '#/components/parameters/FoodDayDate'
+    get:
+      operationId: getFoodDayBoundary
+      summary: Получить подтверждённую границу пищевого дня
+      responses:
+        '200':
+          $ref: '#/components/responses/FoodDayBoundary'
+        '400':
+          $ref: '#/components/responses/InvalidFoodDay'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+    put:
+      operationId: saveFoodDayBoundary
+      summary: Подтвердить, исправить или отозвать начало основной ночи
+      description: |
+        Момент передаётся вместе с часовым поясом. Его местная календарная дата должна совпадать с меткой пищевого дня или предшествовать ей на один день.
+        Для отзыва передайте `null` в оба поля. Первый явный отзыв создаёт версию 1 даже без сохранённого начала ночи или настроек. Он блокирует позднее подтверждение со старой версией 0.
+        Повтор принятого изменения возвращает ту же версию, пока состояние не менялось.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveFoodDayBoundary'
+      responses:
+        '200':
+          $ref: '#/components/responses/FoodDayBoundary'
+        '400':
+          $ref: '#/components/responses/InvalidFoodDay'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Сначала нужен часовой пояс, версия устарела или изменение нарушит порядок границ.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayConflict'
+        '500':
+          $ref: '#/components/responses/StorageError'
 components:
   headers:
     StockLotLocation:
@@ -2868,6 +2981,13 @@ components:
       bearerFormat: JWT
       description: OAuth access token для отдельного клиента Алисы и точного audience webhook со scope `alice:invoke`. Для отметки привычки требуется также `alice:habits:write`.
   parameters:
+    FoodDayDate:
+      name: date
+      in: path
+      required: true
+      description: Дата, которой назван пищевой день.
+      schema:
+        $ref: '#/components/schemas/CalendarDate'
     MealId:
       name: id
       in: path
@@ -3059,6 +3179,24 @@ components:
           schema:
             $ref: '#/components/schemas/OperationKeyReusedError'
           example: {code: operation_id_reused}
+    FoodDaySettings:
+      description: Часовой пояс и обычное местное время отхода ко сну.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FoodDaySettings'
+    FoodDayBoundary:
+      description: Граница на указанную дату. Версия 0 означает, что подтверждения для даты раньше не сохраняли.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FoodDayBoundary'
+    InvalidFoodDay:
+      description: Некорректная дата, настройка или значение границы.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InvalidRequestError'
     StorageError:
       description: Внутренняя ошибка при чтении или записи.
       content:
@@ -4518,6 +4656,66 @@ components:
           $ref: '#/components/schemas/PreparedPortion'
         household_portion:
           $ref: '#/components/schemas/HouseholdPortion'
+    FoodDaySettings:
+      type: object
+      required: [time_zone, bedtime]
+      additionalProperties: false
+      properties:
+        time_zone:
+          type: string
+          maxLength: 128
+          description: Часовой пояс IANA.
+          example: Europe/Moscow
+        bedtime:
+          type: [string, 'null']
+          pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+          description: Обычное время засыпания в часовом поясе аккаунта. При null используется 03:00.
+    SaveFoodDayBoundary:
+      type: object
+      required: [revision, starts_at, time_zone]
+      additionalProperties: false
+      properties:
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+          description: Последняя прочитанная версия или 0 при первом сохранении.
+        starts_at:
+          type: [string, 'null']
+          format: date-time
+          description: Подтверждённое начало основной ночи. При субмикросекундной точности округляется вверх, сохраняя попадание всех записей еды в тот же день.
+        time_zone:
+          type: [string, 'null']
+          maxLength: 128
+          description: Часовой пояс IANA подтверждённого начала ночи.
+    FoodDayBoundary:
+      type: object
+      required: [date, revision, starts_at, time_zone]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        starts_at:
+          type: [string, 'null']
+          format: date-time
+          description: Подтверждённое время сна в UTC. Для отозванной или отсутствующей границы возвращается null.
+        time_zone:
+          type: [string, 'null']
+          maxLength: 128
+    FoodDayConflict:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          enum: [food_day_time_zone_required, food_day_boundary_conflict, food_day_boundary_order]
     NutritionDay:
       type: object
       required: [date, meal_count, meals_with_protein, known_protein_mg]
@@ -4556,6 +4754,9 @@ components:
           enum:
             - Idempotency-Key
             - body
+            - bedtime
+            - starts_at
+            - time_zone
             - query
             - after
             - limit

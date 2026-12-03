@@ -98,6 +98,11 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}", api.withSession(api.getPreparedBatch))
 	mux.HandleFunc("POST "+preparedBatchesPath+"/{id}/portions", api.withSession(api.createPreparedPortion))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
+	mux.HandleFunc("GET /v1/nutrition/food-days/{date}", api.withSession(api.getFoodDaySummary))
+	mux.HandleFunc("GET /v1/nutrition/food-day-settings", api.withSession(api.getFoodDaySettings))
+	mux.HandleFunc("PUT /v1/nutrition/food-day-settings", api.withSession(api.saveFoodDaySettings))
+	mux.HandleFunc("GET /v1/nutrition/food-day-boundaries/{date}", api.withSession(api.getFoodDayBoundary))
+	mux.HandleFunc("PUT /v1/nutrition/food-day-boundaries/{date}", api.withSession(api.saveFoodDayBoundary))
 	if habitStore != nil {
 		mux.HandleFunc("GET /v1/habits", api.withSession(api.listHabits))
 		mux.HandleFunc("PUT /v1/habits/{id}", api.withSession(api.createSimpleHabit))
@@ -153,6 +158,7 @@ func apiErrorResponse(err error) (int, apiError) {
 	var invalidReceipt nutrition.InvalidReceipt
 	var invalidStock nutrition.InvalidStockInput
 	var invalidReading nutrition.InvalidPackageReading
+	var invalidFoodDay nutrition.InvalidFoodDayInput
 	switch {
 	case errors.Is(err, accounts.ErrUnauthorized):
 		return http.StatusUnauthorized, apiError{Code: "unauthorized"}
@@ -240,6 +246,16 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "voice_transcript"}
 	case errors.Is(err, nutrition.ErrInvalidMealConsumedAt):
 		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: "consumed_at"}
+	case errors.As(err, &invalidFoodDay):
+		return http.StatusBadRequest, apiError{Code: "invalid_request", Field: invalidFoodDay.Field}
+	case errors.Is(err, nutrition.ErrFoodDaySettingsNotFound):
+		return http.StatusNotFound, apiError{Code: "food_day_settings_not_found"}
+	case errors.Is(err, nutrition.ErrFoodDayTimeZoneRequired):
+		return http.StatusConflict, apiError{Code: "food_day_time_zone_required"}
+	case errors.Is(err, nutrition.ErrFoodDayBoundaryConflict):
+		return http.StatusConflict, apiError{Code: "food_day_boundary_conflict"}
+	case errors.Is(err, nutrition.ErrFoodDayBoundaryOrder):
+		return http.StatusConflict, apiError{Code: "food_day_boundary_order"}
 	case errors.Is(err, nutrition.ErrSnapshotRequired):
 		return http.StatusGone, apiError{Code: "snapshot_required"}
 	default:
