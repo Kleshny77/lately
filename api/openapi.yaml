@@ -390,6 +390,65 @@ paths:
           description: Маршрут выключен.
         '503':
           $ref: '#/components/responses/MCPGrantUnavailable'
+  /v1/mcp/grant/weight:
+    description: Доступен, когда для OAuth-профиля MCP настроен владелец. По умолчанию чтение веса выключено.
+    get:
+      operationId: getMCPWeightGrant
+      summary: Прочитать настройку доступа MCP к весу
+      responses:
+        '200':
+          description: Текущее разрешение владельца на чтение веса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPWeightGrantAccess'
+        '400':
+          description: Запрос содержит параметры или тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
+    put:
+      operationId: setMCPWeightGrant
+      summary: Изменить разрешение MCP на чтение веса
+      description: |
+        Владелец меняет настройку действующего подключения сессией приложения.
+        Для чтения также требуется право OAuth `health:weight:read`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPWeightGrantAccess'
+      responses:
+        '200':
+          description: Сохранённое разрешение.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPWeightGrantAccess'
+        '400':
+          description: Некорректный запрос или недопустимое значение настройки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
   /v1/sync/snapshot:
     get:
       operationId: getMealSnapshot
@@ -3766,6 +3825,14 @@ components:
           enum: ['off', events, transcript]
           example: events
     MCPHabitsGrantAccess:
+      type: object
+      required: [enabled]
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+          example: false
+    MCPWeightGrantAccess:
       type: object
       required: [enabled]
       additionalProperties: false

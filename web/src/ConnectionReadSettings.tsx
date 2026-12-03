@@ -1,5 +1,5 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { getHabitAccess, SessionRequired, setHabitAccess } from "./api";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { getHabitAccess, getWeightAccess, SessionRequired, setHabitAccess, setWeightAccess } from "./api";
 import type { Session } from "./api";
 
 type Settings =
@@ -9,18 +9,41 @@ type Settings =
 
 const requestTimeoutMs = 20_000;
 
-export function HabitConnectionSettings({ session, onSessionExpired }: {
+const readSettings = {
+  habit: {
+    title: "Чтение привычек",
+    label: "Разрешить чату читать привычки",
+    unavailable: "Настройка чтения привычек недоступна.",
+    loadError: "Не удалось загрузить доступ к привычкам.",
+    getAccess: getHabitAccess,
+    setAccess: setHabitAccess,
+  },
+  weight: {
+    title: "Чтение веса",
+    label: "Разрешить чату читать последний замер веса",
+    unavailable: "Настройка чтения веса недоступна.",
+    loadError: "Не удалось загрузить доступ к весу.",
+    getAccess: getWeightAccess,
+    setAccess: setWeightAccess,
+  },
+} as const;
+
+export function ConnectionReadSettings({ access, session, onSessionExpired }: {
+  access: keyof typeof readSettings;
   session: Session;
   onSessionExpired: () => void;
 }) {
+  const entry = readSettings[access];
+  const titleID = `${access}-connection-title`;
   const [settings, setSettings] = useState<Settings>({ kind: "loading" });
   const activeRequest = useRef<AbortController | null>(null);
   const loadForSession = useEffectEvent(() => { void loadSettings(); });
 
+  // Tear down the old session's requests before a stale 401 can reach the new screen.
+  useLayoutEffect(() => () => activeRequest.current?.abort(), [session, access]);
   useEffect(() => {
     loadForSession();
-    return () => activeRequest.current?.abort();
-  }, [session]);
+  }, [session, access]);
 
   function startRequest() {
     activeRequest.current?.abort();
@@ -34,7 +57,7 @@ export function HabitConnectionSettings({ session, onSessionExpired }: {
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
     setSettings({ kind: "loading", savingTo });
     try {
-      const enabled = await getHabitAccess(session, requestSignal);
+      const enabled = await entry.getAccess(session, requestSignal);
       requestSignal.throwIfAborted();
       if (enabled === null) {
         setSettings({ kind: "unavailable" });
@@ -58,7 +81,7 @@ export function HabitConnectionSettings({ session, onSessionExpired }: {
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
     setSettings({ kind: "ready", enabled: settings.enabled, savingTo: enabled });
     try {
-      const confirmed = await setHabitAccess(session, enabled, requestSignal);
+      const confirmed = await entry.setAccess(session, enabled, requestSignal);
       requestSignal.throwIfAborted();
       if (confirmed !== null) {
         setSettings({ kind: "ready", enabled: confirmed, notice: "saved" });
@@ -76,15 +99,15 @@ export function HabitConnectionSettings({ session, onSessionExpired }: {
   }
 
   return (
-    <section aria-labelledby="habit-connection-title">
-      <h2 id="habit-connection-title">Чтение привычек</h2>
+    <section aria-labelledby={titleID}>
+      <h2 id={titleID}>{entry.title}</h2>
       {settings.kind === "loading" && (
         <p role="status">{settings.savingTo === undefined ? "Загрузка доступа…" : "Проверка сохранения…"}</p>
       )}
-      {settings.kind === "unavailable" && <p>Настройка чтения привычек недоступна.</p>}
+      {settings.kind === "unavailable" && <p>{entry.unavailable}</p>}
       {settings.kind === "error" && (
         <>
-          <p role="alert">Не удалось загрузить доступ к привычкам.</p>
+          <p role="alert">{entry.loadError}</p>
           <button type="button" onClick={() => void loadSettings(settings.savingTo)}>Повторить</button>
         </>
       )}
@@ -93,10 +116,10 @@ export function HabitConnectionSettings({ session, onSessionExpired }: {
           <label>
             <input type="checkbox" checked={settings.savingTo ?? settings.enabled} disabled={settings.savingTo !== undefined}
               onChange={(event) => void saveAccess(event.currentTarget.checked)} />
-            Разрешить чату читать привычки
+            {entry.label}
           </label>
           {settings.savingTo !== undefined && <p role="status">Сохранение доступа…</p>}
-          {settings.notice === "saved" && <p role="status">Чтение привычек {settings.enabled ? "включено" : "выключено"}.</p>}
+          {settings.notice === "saved" && <p role="status">{entry.title} {settings.enabled ? "включено" : "выключено"}.</p>}
           {settings.notice === "reloaded" && <p role="alert">Сохранение не подтверждено. Показано значение с сервера.</p>}
         </>
       )}

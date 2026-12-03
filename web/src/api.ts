@@ -124,32 +124,53 @@ export async function setDiaryAccess(
   return confirmed;
 }
 
-const habitAccessPath = "/v1/mcp/grant/habits";
+const grantSwitchPaths = {
+  habit: "/v1/mcp/grant/habits",
+  weight: "/v1/mcp/grant/weight",
+} as const;
 
-async function readHabitAccessResponse(response: Response): Promise<boolean | null> {
+type GrantSwitch = keyof typeof grantSwitchPaths;
+
+async function readGrantSwitchResponse(response: Response, grant: GrantSwitch): Promise<boolean | null> {
   if (response.status === 403 || response.status === 404) return null;
   const data: unknown = await response.json();
   if (object(data) && Object.keys(data).length === 1 && typeof data.enabled === "boolean") {
     return data.enabled;
   }
-  throw new Error("Invalid habit access response");
+  throw new Error(`Invalid ${grant} access response`);
 }
 
-export async function getHabitAccess(session: Session, signal: AbortSignal): Promise<boolean | null> {
-  const response = await request(habitAccessPath, [200, 403, 404], { headers: bearer(session), signal });
-  return readHabitAccessResponse(response);
+async function getGrantSwitch(grant: GrantSwitch, session: Session, signal: AbortSignal): Promise<boolean | null> {
+  const response = await request(grantSwitchPaths[grant], [200, 403, 404], { headers: bearer(session), signal });
+  return readGrantSwitchResponse(response, grant);
 }
 
-export async function setHabitAccess(session: Session, enabled: boolean, signal: AbortSignal): Promise<boolean | null> {
-  const response = await request(habitAccessPath, [200, 403, 404], {
+async function setGrantSwitch(grant: GrantSwitch, session: Session, enabled: boolean, signal: AbortSignal): Promise<boolean | null> {
+  const response = await request(grantSwitchPaths[grant], [200, 403, 404], {
     method: "PUT",
     headers: { ...bearer(session), "Content-Type": "application/json" },
     body: JSON.stringify({ enabled }),
     signal,
   });
-  const confirmed = await readHabitAccessResponse(response);
-  if (confirmed !== null && confirmed !== enabled) throw new Error("Unexpected saved habit access");
+  const confirmed = await readGrantSwitchResponse(response, grant);
+  if (confirmed !== null && confirmed !== enabled) throw new Error(`Unexpected saved ${grant} access`);
   return confirmed;
+}
+
+export function getHabitAccess(session: Session, signal: AbortSignal): Promise<boolean | null> {
+  return getGrantSwitch("habit", session, signal);
+}
+
+export function setHabitAccess(session: Session, enabled: boolean, signal: AbortSignal): Promise<boolean | null> {
+  return setGrantSwitch("habit", session, enabled, signal);
+}
+
+export function getWeightAccess(session: Session, signal: AbortSignal): Promise<boolean | null> {
+  return getGrantSwitch("weight", session, signal);
+}
+
+export function setWeightAccess(session: Session, enabled: boolean, signal: AbortSignal): Promise<boolean | null> {
+  return setGrantSwitch("weight", session, enabled, signal);
 }
 
 export async function signIn(credential: string, signal: AbortSignal): Promise<Session> {
