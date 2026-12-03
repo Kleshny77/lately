@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	MCPGrantPath      = "/v1/mcp/grant"
-	MCPDiaryGrantPath = "/v1/mcp/grant/diary"
+	MCPGrantPath                = "/v1/mcp/grant"
+	MCPDiaryGrantPath           = "/v1/mcp/grant/diary"
+	MCPConnectionGrantPath      = "/v1/mcp/connections/grant"
+	MCPConnectionDiaryGrantPath = "/v1/mcp/connections/diary"
 )
 
 type MCPGrantManager interface {
@@ -34,34 +36,19 @@ type mcpDiaryGrantAccess struct {
 	Access mcpauth.DiaryAccess `json:"access"`
 }
 
+type mcpConnectionGrantManager interface {
+	MCPGrantManager
+	mcpDiaryGrantManager
+}
+
 // NewMCPGrantManagementHandler serves the configured grant using first-party sessions.
 func NewMCPGrantManagementHandler(sessions sessions, binding mcpauth.GrantBinding, grants MCPGrantManager) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT "+MCPGrantPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
-		var scopes []string
-		if !readGrantField(w, r, "scopes", &scopes) {
-			return
-		}
-		grant, err := grants.Set(r.Context(), account, binding, scopes)
-		if err != nil {
-			writeMCPGrantError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, mcpGrantScopes{Scopes: grant.Scopes})
+		setMCPGrant(w, r, account, binding, grants)
 	}))
 	mux.HandleFunc("DELETE "+MCPGrantPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
-		if r.Body != nil && r.Body != http.NoBody {
-			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
-			if len(body) != 0 || err != nil {
-				invalid(w, "body")
-				return
-			}
-		}
-		if err := grants.Revoke(r.Context(), account, binding); err != nil {
-			writeMCPGrantError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
+		revokeMCPGrant(w, r, account, binding, grants)
 	}))
 	return noStoreMCPGrantManagement(mux)
 }
@@ -74,28 +61,101 @@ func NewMCPDiaryGrantManagementHandler(sessions sessions, binding mcpauth.GrantB
 			invalid(w, "query")
 			return
 		}
-		if !readEmptyBody(w, r) {
-			return
-		}
-		access, err := grants.DiaryAccess(r.Context(), account, binding)
-		if err != nil {
-			writeMCPGrantError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, mcpDiaryGrantAccess{Access: access})
+		readMCPDiaryGrant(w, r, account, binding, grants)
 	}))
 	mux.HandleFunc("PUT "+MCPDiaryGrantPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
-		var input mcpDiaryGrantAccess
-		if !readGrantField(w, r, "access", &input.Access) {
-			return
-		}
-		if err := grants.SetDiaryAccess(r.Context(), account, binding, input.Access); err != nil {
-			writeMCPGrantError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, input)
+		setMCPDiaryGrant(w, r, account, binding, grants)
 	}))
 	return noStoreMCPGrantManagement(mux)
+}
+
+// NewMCPConnectionManagementHandler serves grant operations for configured clients.
+func NewMCPConnectionManagementHandler(sessions sessions, bindings map[string]mcpauth.GrantBinding, grants mcpConnectionGrantManager) http.Handler {
+	mux := http.NewServeMux()
+	withConnection := func(next func(http.ResponseWriter, *http.Request, string, mcpauth.GrantBinding)) http.HandlerFunc {
+		return withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
+			query, ok := readQuery(w, r)
+			if !ok {
+				return
+			}
+			clients := query["client_id"]
+			if len(query) != 1 || len(clients) != 1 || clients[0] == "" {
+				invalid(w, "query")
+				return
+			}
+			binding, ok := bindings[clients[0]]
+			if !ok {
+				writeMCPGrantError(w, mcpauth.ErrGrantDenied)
+				return
+			}
+			next(w, r, account, binding)
+		})
+	}
+	mux.HandleFunc("PUT "+MCPConnectionGrantPath, withConnection(func(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding) {
+		setMCPGrant(w, r, account, binding, grants)
+	}))
+	mux.HandleFunc("DELETE "+MCPConnectionGrantPath, withConnection(func(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding) {
+		revokeMCPGrant(w, r, account, binding, grants)
+	}))
+	mux.HandleFunc("GET "+MCPConnectionDiaryGrantPath, withConnection(func(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding) {
+		readMCPDiaryGrant(w, r, account, binding, grants)
+	}))
+	mux.HandleFunc("PUT "+MCPConnectionDiaryGrantPath, withConnection(func(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding) {
+		setMCPDiaryGrant(w, r, account, binding, grants)
+	}))
+	return noStoreMCPGrantManagement(mux)
+}
+
+func setMCPGrant(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding, grants MCPGrantManager) {
+	var scopes []string
+	if !readGrantField(w, r, "scopes", &scopes) {
+		return
+	}
+	grant, err := grants.Set(r.Context(), account, binding, scopes)
+	if err != nil {
+		writeMCPGrantError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, mcpGrantScopes{Scopes: grant.Scopes})
+}
+
+func revokeMCPGrant(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding, grants MCPGrantManager) {
+	if r.Body != nil && r.Body != http.NoBody {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
+		if len(body) != 0 || err != nil {
+			invalid(w, "body")
+			return
+		}
+	}
+	if err := grants.Revoke(r.Context(), account, binding); err != nil {
+		writeMCPGrantError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func readMCPDiaryGrant(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding, grants mcpDiaryGrantManager) {
+	if !readEmptyBody(w, r) {
+		return
+	}
+	access, err := grants.DiaryAccess(r.Context(), account, binding)
+	if err != nil {
+		writeMCPGrantError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, mcpDiaryGrantAccess{Access: access})
+}
+
+func setMCPDiaryGrant(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding, grants mcpDiaryGrantManager) {
+	var input mcpDiaryGrantAccess
+	if !readGrantField(w, r, "access", &input.Access) {
+		return
+	}
+	if err := grants.SetDiaryAccess(r.Context(), account, binding, input.Access); err != nil {
+		writeMCPGrantError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, input)
 }
 
 func withMCPGrantAccount(sessions sessions, next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {

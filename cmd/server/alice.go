@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 
 	"lately/internal/alice"
 	"lately/internal/mcpauth"
@@ -13,7 +14,7 @@ const (
 	aliceSkillSetting         = "DAILY_ALICE_SKILL_ID"
 )
 
-func validateAliceSettings(authMode string, binding alice.Binding, appClientID, mcpClientID string) error {
+func validateAliceSettings(authMode string, binding alice.Binding, appClientID string, mcpClientIDs ...string) error {
 	switch {
 	case binding.Resource == "" && binding.ClientID == "" && binding.SkillID == "":
 		return nil
@@ -25,7 +26,7 @@ func validateAliceSettings(authMode string, binding alice.Binding, appClientID, 
 	if _, err := mcpauth.ParseAliceResourceURL(binding.Resource); err != nil {
 		return fmt.Errorf("%s: %w", aliceOAuthResourceSetting, err)
 	}
-	if !mcpauth.ValidOAuthClientID(binding.ClientID) || binding.ClientID == appClientID || binding.ClientID == mcpClientID {
+	if !mcpauth.ValidOAuthClientID(binding.ClientID) || binding.ClientID == appClientID || slices.Contains(mcpClientIDs, binding.ClientID) {
 		return fmt.Errorf("%s must name a valid separate OAuth client", aliceOAuthClientSetting)
 	}
 	if !alice.ValidProtocolID(binding.SkillID) {
