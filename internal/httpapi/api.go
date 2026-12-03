@@ -99,6 +99,7 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}", api.withSession(api.getPreparedBatch))
 	mux.HandleFunc("POST "+preparedBatchesPath+"/{id}/portions", api.withSession(api.createPreparedPortion))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
+	mux.HandleFunc("GET /v1/nutrition/weeks/{date}", api.withSession(api.getWeekSummary))
 	if habitStore != nil {
 		mux.HandleFunc("GET /v1/habits", api.withSession(api.listHabits))
 		mux.HandleFunc("PUT /v1/habits/{id}", api.withSession(api.createSimpleHabit))
@@ -485,6 +486,19 @@ func (a api) getSummary(w http.ResponseWriter, r *http.Request, account string) 
 		return
 	}
 	summary, err := a.store.Summary(r.Context(), account, date)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (a api) getWeekSummary(w http.ResponseWriter, r *http.Request, account string) {
+	summary, err := a.store.WeekSummary(r.Context(), account, r.PathValue("date"))
+	if errors.Is(err, nutrition.ErrInvalidWeekDate) {
+		invalid(w, "date")
+		return
+	}
 	if err != nil {
 		writeError(w, err)
 		return
