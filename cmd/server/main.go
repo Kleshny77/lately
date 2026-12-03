@@ -23,6 +23,7 @@ import (
 	"lately/internal/diary"
 	"lately/internal/fooddatacentral"
 	"lately/internal/habits"
+	"lately/internal/healthweight"
 	"lately/internal/httpapi"
 	"lately/internal/mcpauth"
 	"lately/internal/nutrition"
@@ -154,6 +155,10 @@ func run() error {
 	if err := wellbeingStore.Migrate(ctx); err != nil {
 		return errors.New("could not migrate the wellbeing database")
 	}
+	weightStore := healthweight.NewStore(pool)
+	if err := weightStore.Migrate(ctx); err != nil {
+		return errors.New("could not migrate the health weight database")
+	}
 	if devAccount != "" {
 		if err := store.EnsureAccount(ctx, devAccount); err != nil {
 			return errors.New("could not prepare the development account")
@@ -162,6 +167,9 @@ func run() error {
 	mux := http.NewServeMux()
 	sessions := accounts.NewService(pool, verifier, devAccount)
 	mux.Handle("/", httpapi.NewHandlerWithWellbeing(store, sessions, habitStore, diaryStore, wellbeingStore, externalNutrients...))
+	weightHandler := httpapi.NewWeightHandler(weightStore, sessions)
+	mux.Handle(httpapi.WeightPath, weightHandler)
+	mux.Handle(httpapi.WeightSyncPath, weightHandler)
 	if telegramVerifier != nil {
 		mux.Handle(httpapi.TelegramLinkPath, httpapi.NewTelegramLinkHandler(sessions, telegramVerifier))
 	}
