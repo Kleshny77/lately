@@ -7,6 +7,7 @@ import {
 } from "./api";
 import type { DiaryAccess, Meal, PortionCorrection, Session } from "./api";
 import { HabitConnectionSettings } from "./HabitConnectionSettings";
+import { MealExport } from "./MealExport";
 import "./styles.css";
 
 type Screen =
@@ -290,9 +291,9 @@ function App() {
       )}
 
       {screen.kind === "history" && (
-        screen.meals.length === 0
-          ? <p>В истории пока нет записей.</p>
-          : (
+        <>
+          <MealExport session={screen.session} startRequest={startRequest} onSessionExpired={endExpiredSession} />
+          {screen.meals.length === 0 ? <p>В истории пока нет записей.</p> : (
             <ul className="meal-list">
               {screen.meals.map((meal) => (
                 <li key={meal.id}>
@@ -303,7 +304,8 @@ function App() {
                 </li>
               ))}
             </ul>
-          )
+          )}
+        </>
       )}
 
       {screen.kind === "connections" && (

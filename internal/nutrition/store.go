@@ -246,14 +246,15 @@ const productMealColumns = householdMealColumns + `, product_id::text, protein_e
 const mealColumns = productMealColumns + `, consumed_at`
 const newWeightMealColumns = weightMealColumns + `, NULL::text, NULL::bigint, NULL::bigint, NULL::integer, NULL::jsonb` + absentMealProductColumns + absentMealConsumedAtColumn
 
-func readMeal(row pgx.Row) (Meal, error) {
+func readMeal(row pgx.Row, trailingColumns ...any) (Meal, error) {
 	var meal Meal
 	var grams, preparedProtein, estimatedProtein *int
 	var batchID, estimateSource *string
 	var numerator, denominator *int64
-	err := row.Scan(&meal.ID, &meal.Name, &meal.Date, &meal.RecordedAt, &grams, &meal.ProteinMgPer100g, &meal.Revision,
+	columns := []any{&meal.ID, &meal.Name, &meal.Date, &meal.RecordedAt, &grams, &meal.ProteinMgPer100g, &meal.Revision,
 		&meal.CompositionVersionID, &batchID, &numerator, &denominator, &preparedProtein, &meal.HouseholdPortion,
-		&meal.ProductID, &estimatedProtein, &estimateSource, &meal.ConsumedAt)
+		&meal.ProductID, &estimatedProtein, &estimateSource, &meal.ConsumedAt}
+	err := row.Scan(append(columns, trailingColumns...)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Meal{}, ErrNotFound
 	}
