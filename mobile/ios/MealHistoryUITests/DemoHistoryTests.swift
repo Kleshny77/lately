@@ -1167,7 +1167,12 @@ final class DemoHistoryTests: XCTestCase {
         func openGoal(daysFromToday: Int) throws {
             try scrollToDiaryRow(open, in: app)
             open.tap()
-            XCTAssertTrue(repetitions.waitForExistence(timeout: 5))
+            if !repetitions.waitForExistence(timeout: 2), open.exists {
+                try scrollToDiaryRow(open, in: app)
+                // Tap the label if the list did not deliver the synthesized center tap.
+                tapDiaryElement(open, in: app, horizontalFraction: 0.18)
+            }
+            try scrollToDiaryRow(repetitions, in: app)
             for _ in 0..<daysFromToday { nextDay.tap() }
         }
 
