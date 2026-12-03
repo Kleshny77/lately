@@ -15,17 +15,28 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.URLBuilder
 import io.ktor.http.URLProtocol
 import io.ktor.http.Url
+import io.ktor.http.content.OutgoingContent
+import io.ktor.http.content.TextContent
 import io.ktor.http.contentType
 import io.ktor.http.encodedPath
+import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.writeFully
 import kotlinx.io.IOException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 private val localHosts = setOf("127.0.0.1", "localhost", "10.0.2.2")
+private const val habitApiPath = "/v1/habits"
+private const val habitGoalSegment = "goals"
+private val habitGoalRoute = Regex("$habitApiPath/[^/]+/$habitGoalSegment/[^/]+")
+
+internal fun isHabitGoalWrite(method: String, path: String): Boolean =
+    method == HttpMethod.Put.value && habitGoalRoute.matches(path)
 
 internal fun originFor(input: String, allowLocalHttp: Boolean): String {
     val address = input.trim()
@@ -64,7 +75,7 @@ internal class MealCreationRejected(val reason: MealCreationRejection) : Excepti
 internal class CorrectionRejected(val reason: PortionCorrectionRejection) : Exception()
 internal class CorrectionRevisionConflict(val current: MealEntry) : Exception()
 
-internal class HistoryApi(private val http: HttpClient) {
+internal class HistoryApi(private val http: HttpClient, private val streamHabitGoalBody: Boolean) {
     suspend fun signIn(origin: String, credential: String): IssuedSession {
         val response = http.post("$origin/v1/auth/sessions") {
             contentType(ContentType.Application.Json)
@@ -316,6 +327,26 @@ internal class HistoryApi(private val http: HttpClient) {
         return HabitDayPartsResult.Loaded(day)
     }
 
+    suspend fun setHabitGoal(session: StoredSession, habitId: String, date: String, timesPerDay: Long?): HabitGoalUpdateResult {
+        val payload = historyJson.encodeToString(HabitGoalRequest(timesPerDay))
+        val response = http.put("${session.origin}$habitApiPath/$habitId/$habitGoalSegment/$date") {
+            bearerAuth(session.token)
+            setBody(if (streamHabitGoalBody) streamedHabitGoalBody(payload) else TextContent(payload, ContentType.Application.Json))
+        }
+        when (response.status) {
+            HttpStatusCode.BadRequest -> return HabitGoalUpdateResult.InvalidRequest
+            HttpStatusCode.NotFound -> return HabitGoalUpdateResult.Unavailable
+            HttpStatusCode.Conflict -> {
+                when (response.errorCode()) {
+                    "habit_goal_date_conflict" -> return HabitGoalUpdateResult.DateConflict
+                    "habit_uses_parts" -> return HabitGoalUpdateResult.UsesParts
+                }
+            }
+        }
+        response.requireStatus(HttpStatusCode.NoContent)
+        return HabitGoalUpdateResult.Accepted
+    }
+
     suspend fun markHabitCompletion(
         session: StoredSession,
         habitId: String,
@@ -480,6 +511,19 @@ internal class HistoryApi(private val http: HttpClient) {
     }
 }
 
+private fun streamedHabitGoalBody(payload: String): OutgoingContent.WriteChannelContent {
+    val bytes = payload.encodeToByteArray()
+    // Darwin hands URLSession a body stream without providing a replacement stream on recovery.
+    return object : OutgoingContent.WriteChannelContent() {
+        override val contentType = ContentType.Application.Json
+        override val contentLength = bytes.size.toLong()
+
+        override suspend fun writeTo(channel: ByteWriteChannel) {
+            channel.writeFully(bytes)
+        }
+    }
+}
+
 private val goalTotalFormat = Regex("0|[1-9][0-9]*")
 
 private suspend fun HttpResponse.errorCode(): String =
@@ -524,6 +568,9 @@ internal fun encodeWellbeingEntryRequest(mood: Int?, energy: Int?): String =
 
 @Serializable
 private data class WellbeingEntryRequest(val mood: Int?, val energy: Int?)
+
+@Serializable
+private data class HabitGoalRequest(@SerialName("times_per_day") val timesPerDay: Long?)
 
 @Serializable
 private data class HabitCompletionRequest(val date: String)
