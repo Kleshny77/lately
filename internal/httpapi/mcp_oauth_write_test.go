@@ -95,8 +95,8 @@ func TestCorrectMealPortionThroughOAuthMCP(t *testing.T) {
 	both := connect("synthetic-both")
 	readOnly := connect("synthetic-read")
 	writeOnly := connect("synthetic-write")
-	assertTools(both, write, read)
-	assertTools(readOnly, read)
+	assertTools(both, write, dailyProteinChangeTool, read)
+	assertTools(readOnly, dailyProteinChangeTool, read)
 	assertTools(writeOnly, write)
 
 	const operation = "oauth-correct-portion"
@@ -131,7 +131,7 @@ func TestCorrectMealPortionThroughOAuthMCP(t *testing.T) {
 	if _, err := grants.Set(ctx, pilot, binding, readScope); err != nil {
 		t.Fatal(err)
 	}
-	assertTools(both, read)
+	assertTools(both, dailyProteinChangeTool, read)
 	expectMCPToolUnavailable(t, both, write, correctionArguments(meal.ID, 42, updated.Revision, "oauth-narrowed"))
 	visible := callMCPTool(t, both, read, lookup)
 	if visible.IsError || !reflect.DeepEqual(visible.StructuredContent, want) {

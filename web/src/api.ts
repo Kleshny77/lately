@@ -25,6 +25,15 @@ export type PortionCorrectionOutcome =
   | { kind: "conflict"; current: Meal }
   | { kind: "rejected"; reason: PortionRejection };
 
+const mealIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const mealFragmentPrefix = "#meal=";
+
+export function mealIdFromFragment(fragment: string): string | null {
+  if (!fragment.startsWith(mealFragmentPrefix)) return null;
+  const mealId = fragment.slice(mealFragmentPrefix.length);
+  return mealIdPattern.test(mealId) ? mealId.toLowerCase() : null;
+}
+
 export function validPortionGrams(grams: number): boolean {
   return Number.isSafeInteger(grams) && grams >= 1 && grams <= 100_000;
 }
@@ -45,7 +54,7 @@ function parseMeal(value: unknown): Meal {
   const grams = value.grams ?? null;
   if (
     typeof id !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ||
+    !mealIdPattern.test(id) ||
     typeof name !== "string" ||
     typeof date !== "string" ||
     !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) ||

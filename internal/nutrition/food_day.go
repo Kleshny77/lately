@@ -130,7 +130,7 @@ func (s *Store) FoodDaySummary(ctx context.Context, account, date string, start,
 	if err != nil {
 		return FoodDayWindow{}, Summary{}, err
 	}
-	summary, err := s.summarizeMeals(ctx, account, date, "consumed_at >= $2 AND consumed_at < $3",
+	summary, err := summarizeMeals(ctx, s.db, account, date, "consumed_at >= $2 AND consumed_at < $3",
 		ceilMealTimestamp(window.Start), ceilMealTimestamp(window.End))
 	return window, summary, err
 }

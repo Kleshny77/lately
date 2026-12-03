@@ -504,11 +504,11 @@ func mealOperationFingerprint(command string, input any) ([sha256.Size]byte, err
 	return sha256.Sum256(append([]byte(command+"\n"), encoded...)), nil
 }
 
-type mealOperationQueryer interface {
+type mealQueryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func readMealOperation[T any](ctx context.Context, db mealOperationQueryer, account, operation string, fingerprint [sha256.Size]byte) (T, error) {
+func readMealOperation[T any](ctx context.Context, db mealQueryer, account, operation string, fingerprint [sha256.Size]byte) (T, error) {
 	var result T
 	var previousFingerprint, snapshot []byte
 	err := db.QueryRow(ctx, `SELECT fingerprint, response FROM meal_operations WHERE account_id=$1 AND operation_id=$2`,
@@ -602,14 +602,18 @@ func (s *Store) History(ctx context.Context, account, id string) ([]Meal, error)
 }
 
 func (s *Store) Summary(ctx context.Context, account, date string) (Summary, error) {
-	return s.summarizeMeals(ctx, account, date, "event_date = $2::text::date", date)
+	return summarizeCalendarMeals(ctx, s.db, account, date)
 }
 
-func (s *Store) summarizeMeals(ctx context.Context, account, date, mealPredicate string, args ...any) (Summary, error) {
+func summarizeCalendarMeals(ctx context.Context, db mealQueryer, account, date string) (Summary, error) {
+	return summarizeMeals(ctx, db, account, date, "event_date = $2::text::date", date)
+}
+
+func summarizeMeals(ctx context.Context, db mealQueryer, account, date, mealPredicate string, args ...any) (Summary, error) {
 	result := Summary{Date: date}
 	// Round each serving before summing so the total matches the visible entries.
 	var estimatedMin, estimatedMax, totalMin, totalMax *int64
-	err := s.db.QueryRow(ctx, `WITH portions AS (
+	err := db.QueryRow(ctx, `WITH portions AS (
 		SELECT COALESCE(prepared_protein_mg, (grams::bigint*protein_mg_per_100g+50)/100) AS protein_mg,
 			(grams::bigint*protein_estimate_mg_per_100g+50)/100 AS measured_estimate, household_portion
 		FROM meals WHERE account_id=$1 AND deleted_at IS NULL AND `+mealPredicate+`

@@ -340,3 +340,21 @@ func TestParseResourceURL(t *testing.T) {
 		}
 	}
 }
+
+func TestParseWebOrigin(t *testing.T) {
+	for _, raw := range []string{"", "https://app.example.test", "https://app.example.test:8443/"} {
+		origin, err := ParseWebOrigin(raw)
+		if err != nil || origin != strings.TrimSuffix(raw, "/") {
+			t.Errorf("ParseWebOrigin(%q) = %q, %v", raw, origin, err)
+		}
+	}
+	for _, raw := range []string{
+		"http://app.example.test", "//app.example.test", "https://", "https://app.example.test:",
+		"https://app.example.test:65536", "https://user@app.example.test", "https://app.example.test/?",
+		"https://app.example.test/#", "https://app.example.test/mcp", "https://app.example.test/%2F",
+	} {
+		if origin, err := ParseWebOrigin(raw); err == nil {
+			t.Errorf("ParseWebOrigin accepted %q as %q", raw, origin)
+		}
+	}
+}

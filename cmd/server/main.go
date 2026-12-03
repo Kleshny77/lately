@@ -37,6 +37,7 @@ const (
 	mcpOAuthResourceSetting       = "DAILY_MCP_OAUTH_RESOURCE_URL"
 	mcpOAuthClientSetting         = "DAILY_MCP_OAUTH_CLIENT_ID"
 	mcpOAuthSubjectSetting        = "DAILY_MCP_OAUTH_SUBJECT"
+	webOriginSetting              = "DAILY_WEB_ORIGIN"
 	openFoodFactsUserAgentSetting = "DAILY_OPEN_FOOD_FACTS_USER_AGENT"
 	foodDataCentralAPIKeySetting  = "DAILY_FOOD_DATA_CENTRAL_API_KEY"
 	telegramBotTokenSetting       = "DAILY_TELEGRAM_BOT_TOKEN"
@@ -99,6 +100,10 @@ func run() error {
 	appClientID := os.Getenv("DAILY_OIDC_CLIENT_ID")
 	if err := validateMCPOAuthSettings(authMode, mcpResource, mcpClientID, appClientID, mcpSubject); err != nil {
 		return err
+	}
+	webOrigin, err := mcpauth.ParseWebOrigin(os.Getenv(webOriginSetting))
+	if err != nil {
+		return fmt.Errorf("%s: %w", webOriginSetting, err)
 	}
 	issuer := os.Getenv("DAILY_OIDC_ISSUER")
 	aliceBinding := alice.Binding{
@@ -199,7 +204,7 @@ func run() error {
 			mux.Handle(httpapi.MCPGrantPath, httpapi.NewMCPGrantManagementHandler(sessions, binding, grants))
 			mux.Handle(httpapi.MCPDiaryGrantPath, httpapi.NewMCPDiaryGrantManagementHandler(sessions, binding, grants))
 		}
-		oauthMCP, err := httpapi.NewOAuthMCPHandlerWithDiary(store, diaryStore, mcpResource, issuer, mcpVerifier, resolver)
+		oauthMCP, err := httpapi.NewOAuthMCPHandlerWithWebOrigin(store, diaryStore, mcpResource, issuer, mcpVerifier, resolver, webOrigin)
 		if err != nil {
 			return err
 		}
