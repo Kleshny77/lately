@@ -1576,6 +1576,36 @@ paths:
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/prepared-batches:
+    get:
+      operationId: findPreparedBatchSources
+      summary: Найти прошлые замесы по точному названию блюда
+      description: До пяти совпадений по точному названию с учётом нормализации регистра и пробелов. При отсутствии замесов возвращается пустой массив.
+      parameters:
+        - in: query
+          name: name
+          required: true
+          description: Название блюда, например «Сырники».
+          schema: {type: string, minLength: 1}
+      responses:
+        '200':
+          description: Прошлые замесы аккаунта от новых к старым.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 5
+                items:
+                  $ref: '#/components/schemas/PreparedBatchSource'
+        '400':
+          description: Некорректное название или параметры запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
     post:
       operationId: createPreparedBatch
       summary: Создать приготовленную партию
@@ -1671,6 +1701,115 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PreparedBatchNotFoundError'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/prepared-batches/{id}/repeat-preview:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: ID прошлого замеса, выбранного владельцем аккаунта.
+        schema: {type: string, format: uuid}
+    get:
+      operationId: previewPreparedBatchRepeat
+      summary: Проверить запасы для повторного приготовления
+      description: Показывает количества из выбранного замеса и результат проверки текущих партий. Однозначное совпадение даёт ID текущей партии.
+      responses:
+        '200':
+          description: Результат проверки без списания запасов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedBatchRepeatPreview'
+        '400':
+          description: Некорректное тело запроса или параметры запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Выбранный замес отсутствует или недоступен аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedBatchNotFoundError'
+        '409':
+          description: Количество ингредиента из исходного замеса превышает предел точного представления.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: prepared_batch_plan_changed}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/prepared-batches/{id}/repeat:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: ID выбранного исходного замеса.
+        schema: {type: string, format: uuid}
+    post:
+      operationId: repeatPreparedBatch
+      summary: Записать приготовление по выбранному замесу
+      description: |
+        После подтверждения готовки передайте ингредиенты из актуального предпросмотра
+        и выход новой партии, если его измерили. Сервер повторно
+        проверяет запасы перед списанием. Успешная команда создаёт готовую партию
+        с остатком 1/1. Приём пищи записывается отдельным действием.
+        Повтор той же команды с исходным ключом возвращает исходный результат.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 32 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RepeatPreparedBatch'
+            example:
+              ingredients:
+                - {lot_id: 0e4694f6-7d0a-40f1-95d5-998c720d631d, quantity_milli: 250000, quantity_unit: g}
+      responses:
+        '201':
+          description: Новая партия или исходный результат той же команды.
+          headers:
+            Location:
+              description: Относительный путь для чтения новой партии.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedBatch'
+        '400':
+          description: Некорректный ключ, тело запроса, выход, ингредиенты или параметры запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Выбранный замес отсутствует или недоступен аккаунту.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedBatchNotFoundError'
+        '409':
+          description: Ключ использован для другой команды или переданный план больше не совпадает с текущими запасами.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, enum: [operation_id_reused, prepared_batch_plan_changed]}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/prepared-batches/{id}/portions:
@@ -5056,6 +5195,56 @@ components:
           description: Доля от целой партии. При приготовлении равна 1/1.
         ingredients:
           $ref: '#/components/schemas/PreparedBatchIngredients'
+    PreparedBatchSource:
+      type: object
+      required: [id, name, prepared_at]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, minLength: 1, maxLength: 160}
+        prepared_at: {type: string, format: date-time}
+    PreparedBatchRepeatPreview:
+      type: object
+      required: [source, ingredients]
+      additionalProperties: false
+      properties:
+        source:
+          $ref: '#/components/schemas/PreparedBatchSource'
+        ingredients:
+          type: array
+          items:
+            type: object
+            required: [quantity_milli, quantity_unit, status]
+            additionalProperties: false
+            properties:
+              product_id: {type: string, format: uuid}
+              name: {type: string}
+              quantity_milli: {type: integer, format: int64, minimum: 1}
+              quantity_unit: {type: string, enum: [piece, g, ml]}
+              status: {type: string, enum: [matched, ambiguous, stock_unavailable, composition_unknown, product_unknown]}
+              lot_id:
+                type: string
+                format: uuid
+                description: ID текущей партии при статусе matched.
+              expiry_status:
+                type: string
+                enum: [today, future, unknown]
+                description: Срок выбранной партии при статусе matched. Today означает, что срок приходится на сегодня.
+    RepeatPreparedBatch:
+      type: object
+      required: [ingredients]
+      additionalProperties: false
+      properties:
+        yield_grams:
+          $ref: '#/components/schemas/PortionGrams'
+          description: Измеренная масса новой готовой партии.
+        ingredients:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/StockDebit'
+          description: Каждая партия ингредиента указывается один раз.
     PreparedBatchIngredients:
       type: array
       minItems: 1
