@@ -228,6 +228,38 @@ internal class HistoryApi(private val http: HttpClient, private val streamHabitG
         return AccountWeightMeasurement(kilograms, Instant.parse(measurement.measuredAt).toEpochMilliseconds())
     }
 
+    suspend fun loadFoodDayNight(session: StoredSession, date: String): FoodDayNightSnapshot {
+        val response = http.get("${session.origin}$foodDayNightsPath/$date") {
+            bearerAuth(session.token)
+        }
+        response.requireStatus(HttpStatusCode.OK)
+        return historyJson.decodeFromString<FoodDayNightResponse>(response.bodyAsText()).snapshot(date, session.scope())
+    }
+
+    suspend fun sendFoodDayNight(session: StoredSession, command: FoodDayNightCommand): FoodDayNightWriteResult {
+        val response = http.put("${session.origin}$foodDayNightsPath/${command.date}") {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(command.body)
+        }
+        return when (response.status) {
+            HttpStatusCode.OK -> {
+                val snapshot = historyJson.decodeFromString<FoodDayNightResponse>(response.bodyAsText())
+                    .snapshot(command.date, session.scope())
+                check(snapshot.revision == command.acceptedRevision && snapshot.interval == command.interval)
+                FoodDayNightWriteResult.Accepted(snapshot)
+            }
+            HttpStatusCode.Conflict -> if (response.errorCode() == "revision_conflict") {
+                FoodDayNightWriteResult.Conflict
+            } else {
+                FoodDayNightWriteResult.Unconfirmed
+            }
+            HttpStatusCode.Unauthorized -> FoodDayNightWriteResult.AuthRequired
+            HttpStatusCode.BadRequest -> FoodDayNightWriteResult.InvalidRequest
+            else -> FoodDayNightWriteResult.Unconfirmed
+        }
+    }
+
     suspend fun wellbeingDay(session: StoredSession, date: String, after: String?, limit: Int): WellbeingDayResult {
         val response = http.get("${session.origin}/v1/wellbeing/days/$date") {
             bearerAuth(session.token)

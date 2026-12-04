@@ -179,6 +179,51 @@ class HistoryClient internal constructor(
             }
         }
 
+    /** Reads the account's confirmed main night for the local calendar date of its wake. */
+    suspend fun loadFoodDayNight(date: String): FoodDayNightReadResult =
+        serialized(onFailure = { FoodDayNightReadResult.Error }) {
+            val session = readSession() ?: return@serialized FoodDayNightReadResult.AuthRequired
+            if (parseCalendarDate(date) == null) return@serialized FoodDayNightReadResult.Error
+            try {
+                FoodDayNightReadResult.Loaded(api.loadFoodDayNight(session, date))
+            } catch (_: AuthenticationRequired) {
+                FoodDayNightReadResult.AuthRequired
+            } catch (_: IOException) {
+                FoodDayNightReadResult.Offline
+            }
+        }
+
+    /** Prepares an explicitly chosen interval, or an explicit withdrawal when interval is null. */
+    suspend fun prepareFoodDayNight(
+        snapshot: FoodDayNightSnapshot,
+        interval: FoodDayNightInterval?,
+    ): FoodDayNightPreparationResult = serialized(onFailure = { FoodDayNightPreparationResult.Error }) {
+        val session = readSession() ?: return@serialized FoodDayNightPreparationResult.AuthRequired
+        if (session.scope() != snapshot.scope) return@serialized FoodDayNightPreparationResult.StaleCommand
+        val normalized = interval?.let {
+            normalizeFoodDayNightInterval(it) ?: return@serialized FoodDayNightPreparationResult.InvalidRequest
+        }
+        val body = historyJson.encodeToString(FoodDayNightRequest(
+            snapshot.revision, normalized?.startsAt, normalized?.wakesAt, normalized?.timeZone,
+        ))
+        val acceptedRevision = if (snapshot.revision > 0 && snapshot.interval == normalized) {
+            snapshot.revision
+        } else {
+            snapshot.revision + 1
+        }
+        FoodDayNightPreparationResult.Ready(FoodDayNightCommand(
+            snapshot.scope, snapshot.date, body, acceptedRevision, normalized,
+        ))
+    }
+
+    /** Sends one PUT. Retry an unconfirmed response with this command. After conflict, reread. */
+    suspend fun sendFoodDayNight(command: FoodDayNightCommand): FoodDayNightWriteResult =
+        serialized(onFailure = { FoodDayNightWriteResult.Unconfirmed }) {
+            val session = readSession() ?: return@serialized FoodDayNightWriteResult.AuthRequired
+            if (session.scope() != command.scope) return@serialized FoodDayNightWriteResult.StaleCommand
+            api.sendFoodDayNight(session, command)
+        }
+
     /** Reads a day's wellbeing entries in insertion order. Pass nextAfter to continue. */
     suspend fun wellbeingDay(date: String, after: String? = null, limit: Int = 20): WellbeingDayResult =
         serialized(onFailure = { WellbeingDayResult.Error }) {
