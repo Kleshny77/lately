@@ -3308,6 +3308,93 @@ paths:
               example: {code: habit_not_started}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/nutrition/food-day-nights/{date}:
+    parameters:
+      - name: date
+        in: path
+        required: true
+        description: Календарная дата подъёма в `time_zone`.
+        schema:
+          $ref: '#/components/schemas/CalendarDate'
+        example: '2026-11-24'
+    get:
+      operationId: getFoodDayNight
+      summary: Получить подтверждённую основную ночь
+      description: Отправьте пустое тело запроса. Для выбора записи используется только дата в пути.
+      responses:
+        '200':
+          description: |
+            Состояние даты в аккаунте. Если запись ещё не создавалась, возвращаются
+            ревизия 0 и три значения null. После отзыва сохраняется ревизия отзыва.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayNight'
+              examples:
+                confirmed:
+                  value: {date: '2026-11-24', revision: 1, starts_at: '2026-11-23T20:10:00Z', wakes_at: '2026-11-24T04:00:00Z', time_zone: Europe/Moscow}
+                missing:
+                  value: {date: '2026-11-24', revision: 0, starts_at: null, wakes_at: null, time_zone: null}
+        '400':
+          description: Некорректная дата, тело запроса или параметры запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+    put:
+      operationId: setFoodDayNight
+      summary: Подтвердить, исправить или отозвать основную ночь
+      description: |
+        Передайте текущую ревизию и все три поля ночи. Для подтверждения или
+        исправления заполните все поля, для отзыва передайте три значения null.
+        При изменении состояния ревизия увеличивается на один. Повтор той же тройки
+        с текущей или непосредственно предыдущей ревизией возвращает текущее
+        состояние с той же ревизией. Для выбора записи используется только дата в пути.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FoodDayNightInput'
+            examples:
+              confirm:
+                value: {revision: 0, starts_at: '2026-11-23T23:10:00+03:00', wakes_at: '2026-11-24T07:00:00+03:00', time_zone: Europe/Moscow}
+              revoke:
+                value: {revision: 1, starts_at: null, wakes_at: null, time_zone: null}
+      responses:
+        '200':
+          description: Текущее состояние даты после команды.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayNight'
+        '400':
+          description: Некорректная дата, параметры запроса, формат или значения полей.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: wakes_at}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Ревизия устарела для этой команды или достигла верхней границы. Прочитайте текущее состояние даты перед правкой.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: revision_conflict}
+              example: {code: revision_conflict}
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/nutrition/days/{date}:
     parameters:
       - name: date
@@ -5224,6 +5311,56 @@ components:
           $ref: '#/components/schemas/PreparedPortion'
         household_portion:
           $ref: '#/components/schemas/HouseholdPortion'
+    FoodDayNightFields:
+      type: object
+      required: [revision, starts_at, wakes_at, time_zone]
+      properties:
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        starts_at:
+          $ref: '#/components/schemas/FoodDayNightTime'
+          description: Начало сна раньше подъёма. В указанном поясе оно приходится на дату подъёма или предыдущую календарную дату.
+        wakes_at:
+          $ref: '#/components/schemas/FoodDayNightTime'
+          description: Момент подъёма, календарная дата которого в указанном поясе совпадает с датой в пути.
+        time_zone:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$'
+          not: {const: Local}
+          description: Идентификатор часового пояса IANA, например Europe/Moscow.
+      oneOf:
+        - properties:
+            starts_at: {type: string}
+            wakes_at: {type: string}
+            time_zone: {type: string}
+        - properties:
+            starts_at: {type: 'null'}
+            wakes_at: {type: 'null'}
+            time_zone: {type: 'null'}
+    FoodDayNightTime:
+      type: [string, 'null']
+      format: date-time
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$'
+      description: Момент в RFC 3339 с явным смещением или Z. Сохраняется в UTC с точностью до микросекунды.
+    FoodDayNightInput:
+      $ref: '#/components/schemas/FoodDayNightFields'
+      unevaluatedProperties: false
+    FoodDayNight:
+      allOf:
+        - $ref: '#/components/schemas/FoodDayNightFields'
+        - type: object
+          required: [date]
+          properties:
+            date:
+              $ref: '#/components/schemas/CalendarDate'
+            starts_at: {pattern: 'Z$'}
+            wakes_at: {pattern: 'Z$'}
+      unevaluatedProperties: false
     NutritionDay:
       type: object
       required: [date, meal_count, meals_with_protein, known_protein_mg]
@@ -5375,6 +5512,9 @@ components:
             - protein_mg_per_100g
             - composition_version_id
             - revision
+            - starts_at
+            - wakes_at
+            - time_zone
             - scopes
             - access
             - enabled
