@@ -36,6 +36,90 @@ import kotlin.test.assertTrue
 
 class HistoryClientTest {
     @Test
+    fun readsServerNutritionTotalAfterCreatingCorrectingAndDeletingAMeal() = runTest {
+        withDatabase { path ->
+            val control = original.copy(grams = 100, proteinMgPer100g = 10_000, proteinMg = 10_000)
+            val created = control.copy(
+                id = correctionMealId, recordedAt = "2026-11-24T12:00:00Z", grams = 50, proteinMg = 5_000,
+            )
+            val corrected = created.copy(grams = 75, proteinMg = 7_500, revision = 2)
+            val date = control.date
+            val emptyDate = "2026-11-23"
+            val estimateDate = "2026-11-25"
+            val knownZeroDate = "2026-11-26"
+            var serverCursor = "1"
+            withHttp(MockEngine { request ->
+                val route = request.url.encodedPath
+                if (route != "/v1/auth/sessions") {
+                    assertEquals(HttpMethod.Get, request.method)
+                    assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                }
+                when (route) {
+                    "/v1/auth/sessions" -> respond(sessionJSON, HttpStatusCode.Created)
+                    "/v1/sync/snapshot" -> respond(historyJson.encodeToString(Snapshot("1", listOf(control))))
+                    "/v1/sync/changes" -> {
+                        assertEquals(serverCursor, request.url.parameters["after"])
+                        val page = when (serverCursor) {
+                            "1" -> ChangePage("2", listOf(Change("2", "upsert", created.id, created)), false)
+                            "2" -> ChangePage("3", listOf(Change("3", "upsert", corrected.id, corrected)), false)
+                            "3" -> ChangePage("4", listOf(Change("4", "delete", corrected.id)), false)
+                            "4" -> ChangePage("4", emptyList(), false)
+                            else -> error("Unexpected cursor: $serverCursor")
+                        }
+                        serverCursor = page.cursor
+                        respond(historyJson.encodeToString(page))
+                    }
+                    "/v1/nutrition/days/$date" -> {
+                        val (count, protein) = when (serverCursor) {
+                            "1", "4" -> 1 to 10_000
+                            "2" -> 2 to 15_000
+                            "3" -> 2 to 17_500
+                            else -> error("Unexpected cursor: $serverCursor")
+                        }
+                        respond("""
+                            {"date":"$date","meal_count":$count,"meals_with_protein":$count,
+                             "known_protein_mg":$protein,"total_protein_mg":{"min":$protein,"max":$protein}}
+                        """.trimIndent())
+                    }
+                    "/v1/nutrition/days/$emptyDate" -> respond(
+                        """{"date":"$emptyDate","meal_count":0,"meals_with_protein":0,"known_protein_mg":null}""",
+                    )
+                    "/v1/nutrition/days/$estimateDate" -> respond("""
+                        {"date":"$estimateDate","meal_count":1,"meals_with_protein":0,"known_protein_mg":null,
+                         "estimated_protein_mg":{"min":1500,"max":2000},"total_protein_mg":{"min":1500,"max":2000}}
+                    """.trimIndent())
+                    "/v1/nutrition/days/$knownZeroDate" -> respond("""
+                        {"date":"$knownZeroDate","meal_count":1,"meals_with_protein":1,"known_protein_mg":0,
+                         "total_protein_mg":{"min":0,"max":0}}
+                    """.trimIndent())
+                    else -> error("Unexpected request: $route")
+                }
+            }) { http ->
+                val client = historyClient(http, path, TestVault(), allowLocalHttp = true)
+                val controlState = HistoryState(true, listOf(control), HistoryStatus.READY)
+                val initial = NutritionDaySummary(date, 1, 1, 10_000, totalProteinMg = AmountRange(10_000, 10_000))
+                suspend fun assertSummary(expected: NutritionDaySummary) {
+                    assertEquals(NutritionDaySummaryResult.Loaded(expected), client.nutritionDaySummary(expected.date))
+                }
+                assertEquals(controlState, client.signIn(origin, "fixture"))
+                assertSummary(initial)
+                assertEquals(HistoryState(true, listOf(created, control), HistoryStatus.READY), client.refresh())
+                assertSummary(NutritionDaySummary(date, 2, 2, 15_000, totalProteinMg = AmountRange(15_000, 15_000)))
+                assertEquals(HistoryState(true, listOf(corrected, control), HistoryStatus.READY), client.refresh())
+                assertSummary(NutritionDaySummary(date, 2, 2, 17_500, totalProteinMg = AmountRange(17_500, 17_500)))
+                assertEquals(controlState, client.refresh())
+                assertSummary(initial)
+                assertEquals(controlState, client.refresh())
+                assertSummary(initial)
+                assertSummary(NutritionDaySummary(emptyDate, 0, 0, null))
+                val estimate = AmountRange(1_500, 2_000)
+                assertSummary(NutritionDaySummary(estimateDate, 1, 0, null, estimate, estimate))
+                assertSummary(NutritionDaySummary(knownZeroDate, 1, 1, 0, totalProteinMg = AmountRange(0, 0)))
+            }
+        }
+    }
+
+    @Test
     fun replacesCachedProteinEstimateWhenCompositionIsConfirmed() = runTest {
         withDatabase { path ->
             val scope = CacheScope(origin, accountID)

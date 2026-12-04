@@ -106,6 +106,20 @@ internal class HistoryApi(private val http: HttpClient, private val streamHabitG
         return historyJson.decodeFromString(response.bodyAsText())
     }
 
+    suspend fun nutritionDaySummary(session: StoredSession, date: String): NutritionDaySummaryResult {
+        val response = http.get("${session.origin}/v1/nutrition/days/$date") {
+            bearerAuth(session.token)
+        }
+        if (response.status == HttpStatusCode.BadRequest) return NutritionDaySummaryResult.InvalidRequest
+        response.requireStatus(HttpStatusCode.OK)
+        val summary = historyJson.decodeFromString<NutritionDaySummary>(response.bodyAsText())
+        check(summary.date == date && summary.mealsWithProtein in 0..summary.mealCount)
+        val knownProteinMg = summary.knownProteinMg
+        check((knownProteinMg == null) == (summary.mealsWithProtein == 0L))
+        check(knownProteinMg == null || knownProteinMg >= 0)
+        return NutritionDaySummaryResult.Loaded(summary)
+    }
+
     suspend fun diaryDays(session: StoredSession, before: String?, limit: Int): DiaryDaysResult {
         val response = http.get("${session.origin}/v1/diary/days") {
             bearerAuth(session.token)

@@ -31,6 +31,20 @@ class HistoryClient internal constructor(
         synchronize(session)
     }
 
+    /** Reads the server's nutrition total for the requested calendar date. */
+    suspend fun nutritionDaySummary(date: String): NutritionDaySummaryResult =
+        serialized(onFailure = { NutritionDaySummaryResult.Error }) {
+            val session = readSession() ?: return@serialized NutritionDaySummaryResult.AuthRequired
+            if (parseCalendarDate(date) == null) return@serialized NutritionDaySummaryResult.InvalidRequest
+            try {
+                api.nutritionDaySummary(session, date)
+            } catch (_: AuthenticationRequired) {
+                NutritionDaySummaryResult.AuthRequired
+            } catch (_: IOException) {
+                NutritionDaySummaryResult.Offline
+            }
+        }
+
     /** Reads saved diary days newest first. Pass nextBefore to request the next page. */
     suspend fun diaryDays(before: String? = null, limit: Int = 20): DiaryDaysResult =
         serialized(onFailure = { DiaryDaysResult.Error }) {
