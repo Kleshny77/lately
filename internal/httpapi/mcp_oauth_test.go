@@ -137,6 +137,68 @@ func TestOAuthMCPBoundary(t *testing.T) {
 	}
 }
 
+func TestOAuthMCPTunnelKeepsTheUpstreamBoundary(t *testing.T) {
+	const origin = "https://mcp.example.test"
+	const issuer = "https://auth.example.test/realms/pilot"
+	const tunnelID = "tunnel_0123456789abcdef0123456789abcdef"
+	const audience = "https://api.openai.com/v1/mcp/" + tunnelID
+	resource, err := mcpauth.NewMCPResource(origin+"/mcp", tunnelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolvedResource string
+	resolver := oauthGrantResolverFunc(func(_ context.Context, resource string, _ mcpauth.Principal) (mcpauth.Grant, error) {
+		resolvedResource = resource
+		return mcpauth.Grant{}, mcpauth.ErrGrantDenied
+	})
+	verifier := &oauthMCPVerifierStub{}
+	handler, err := NewOAuthMCPHandlerForResource(nil, resource, issuer, verifier, resolver, OAuthMCPOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	metadataRequest := httptest.NewRequest(http.MethodGet, origin+MCPOAuthMetadataPath, nil)
+	metadataResponse := httptest.NewRecorder()
+	handler.ServeHTTP(metadataResponse, metadataRequest)
+	var metadata protectedResourceMetadata
+	if err := json.Unmarshal(metadataResponse.Body.Bytes(), &metadata); err != nil ||
+		metadataResponse.Code != http.StatusOK || metadata.Resource != audience ||
+		!reflect.DeepEqual(metadata.AuthorizationServers, []string{issuer}) {
+		t.Fatalf("metadata = %+v, HTTP %d, %v", metadata, metadataResponse.Code, err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, origin+"/mcp", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if got := response.Header().Get("WWW-Authenticate"); response.Code != http.StatusUnauthorized ||
+		got != `Bearer resource_metadata="`+origin+MCPOAuthMetadataPath+`", scope="meals:read"` {
+		t.Fatalf("upstream challenge = HTTP %d %q", response.Code, got)
+	}
+
+	request.Header.Set("Authorization", "Bearer synthetic-verified")
+	request.Header.Set("Origin", "https://api.openai.com")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || len(verifier.calls) != 0 {
+		t.Fatalf("audience origin reached the verifier: HTTP %d, %v", response.Code, verifier.calls)
+	}
+
+	request.Header.Set("Origin", origin)
+	request.Host = "api.openai.com"
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || len(verifier.calls) != 0 {
+		t.Fatalf("audience host reached the verifier: HTTP %d, %v", response.Code, verifier.calls)
+	}
+
+	request.Host = request.URL.Host
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || resolvedResource != audience || len(verifier.calls) != 1 {
+		t.Fatalf("grant resolution = HTTP %d, %q, %v", response.Code, resolvedResource, verifier.calls)
+	}
+}
+
 type oauthGrantResolverFunc func(context.Context, string, mcpauth.Principal) (mcpauth.Grant, error)
 
 func (resolve oauthGrantResolverFunc) Resolve(ctx context.Context, resource string, principal mcpauth.Principal) (mcpauth.Grant, error) {

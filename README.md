@@ -360,7 +360,9 @@ printf 'MCP key file: %s\n' "$key_file"
 
 В режиме `oidc` задайте `DAILY_MCP_OAUTH_RESOURCE_URL` с каноническим HTTPS-адресом и точным путём `/mcp`, а также `DAILY_MCP_OAUTH_CLIENT_ID` с ID основного OAuth-клиента. Дополнительные заранее зарегистрированные ID можно передать в `DAILY_MCP_OAUTH_ADDITIONAL_CLIENT_IDS` как JSON-массив строк, например `["other-assistant"]`. Все MCP-клиенты должны иметь разные ID и отличаться от клиентов приложения и Алисы. Сервер проверяет подпись RS256, точную аудиторию ресурса и соответствие подписанного `azp` одному из настроенных ID. Issuer берётся из `DAILY_OIDC_ISSUER`.
 
-Go слушает loopback. HTTPS-прокси передаёт запросы к `/mcp` и `/.well-known/oauth-protected-resource/mcp` с каноническим `Host` или точным адресом loopback-слушателя. При наличии `Origin` он должен совпадать с origin публичного ресурса. Сервер строит ссылки discovery и `WWW-Authenticate` из настроенного адреса.
+Для OpenAI Secure MCP Tunnel задайте `DAILY_MCP_OAUTH_TUNNEL_ID` с полным ID выделенного туннеля. Оставьте `DAILY_MCP_OAUTH_RESOURCE_URL` каноническим HTTPS-адресом самого MCP. Провайдер OAuth должен выдавать токен с единственным `aud`, равным `https://api.openai.com/v1/mcp/<tunnel_id>`. Разрешения владельца привязаны к этому же ресурсу. При переходе с прямого подключения зарегистрируйте отдельный OAuth-клиент для туннеля и выдайте ему разрешение.
+
+Go слушает loopback. HTTPS-прокси передаёт запросы к `/mcp` и `/.well-known/oauth-protected-resource/mcp` с каноническим `Host` или точным адресом loopback-слушателя. При наличии `Origin` он должен совпадать с origin из `DAILY_MCP_OAUTH_RESOURCE_URL`. Сервер строит ссылки discovery и `WWW-Authenticate` из того же адреса.
 
 Чтобы открыть доступ владельцу, задайте `DAILY_MCP_OAUTH_SUBJECT` с его подтверждённым `sub` у того же провайдера. Если переменная пуста, discovery работает, но проверенный токен получает `403 access_denied`.
 

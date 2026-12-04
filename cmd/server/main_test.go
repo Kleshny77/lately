@@ -59,6 +59,31 @@ func TestLocalMCPTokenHash(t *testing.T) {
 	}
 }
 
+func TestConfiguredMCPOAuthResource(t *testing.T) {
+	const upstream = "https://mcp.example.test/mcp"
+	const tunnelID = "tunnel_0123456789abcdef0123456789abcdef"
+	for _, tt := range []struct {
+		name, upstream, tunnelID, audience string
+		wantError                          bool
+	}{
+		{name: "disabled"},
+		{name: "direct", upstream: upstream, audience: upstream},
+		{name: "tunnel", upstream: upstream, tunnelID: tunnelID, audience: "https://api.openai.com/v1/mcp/" + tunnelID},
+		{name: "tunnel without profile", tunnelID: tunnelID, wantError: true},
+		{name: "invalid tunnel", upstream: upstream, tunnelID: "other", wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resource, err := configuredMCPOAuthResource(tt.upstream, tt.tunnelID)
+			if resource.Audience() != tt.audience || (err != nil) != tt.wantError {
+				t.Fatalf("audience %q, error %v", resource.Audience(), err)
+			}
+			if tt.wantError && !strings.Contains(err.Error(), mcpOAuthTunnelSetting) {
+				t.Fatalf("the error must name the tunnel setting: %v", err)
+			}
+		})
+	}
+}
+
 func TestConfiguredMCPOAuthClientIDs(t *testing.T) {
 	const resource = "https://mcp.example.test/mcp"
 	const appClient = "lately-app"

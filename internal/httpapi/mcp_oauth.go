@@ -57,17 +57,27 @@ type OAuthMCPOptions struct {
 
 // NewOAuthMCPHandlerWithOptions exposes optional tools through current owner grants.
 func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver, options OAuthMCPOptions) (http.Handler, error) {
+	mcpResource, err := mcpauth.NewMCPResource(resource, "")
+	if err != nil {
+		return nil, err
+	}
+	return NewOAuthMCPHandlerForResource(store, mcpResource, issuer, verifier, grants, options)
+}
+
+// NewOAuthMCPHandlerForResource uses the selected OAuth audience without changing the upstream HTTP boundary.
+func NewOAuthMCPHandlerForResource(store *nutrition.Store, mcpResource mcpauth.MCPResource, issuer string, verifier OAuthMCPTokenVerifier, grants OAuthMCPGrantResolver, options OAuthMCPOptions) (http.Handler, error) {
 	webOrigin, err := mcpauth.ParseWebOrigin(options.WebOrigin)
 	if err != nil {
 		return nil, err
 	}
-	endpoint, err := mcpauth.ParseResourceURL(resource)
-	if err != nil {
-		return nil, err
+	resource := mcpResource.Audience()
+	if resource == "" {
+		return nil, errors.New("MCP OAuth resource is required")
 	}
 	if verifier == nil {
 		return nil, errors.New("MCP OAuth token verifier is required")
 	}
+	endpoint := mcpResource.UpstreamURL()
 	publicOrigin := endpoint.Scheme + "://" + endpoint.Host
 	resourceChallenge := fmt.Sprintf("Bearer resource_metadata=%q", publicOrigin+MCPOAuthMetadataPath)
 	challenge := fmt.Sprintf("%s, scope=%q", resourceChallenge, mcpauth.ScopeRead)

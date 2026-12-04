@@ -36,6 +36,7 @@ const (
 	mcpReadHashSetting            = "DAILY_MCP_READ_TOKEN_SHA256"
 	mcpWriteHashSetting           = "DAILY_MCP_WRITE_TOKEN_SHA256"
 	mcpOAuthResourceSetting       = "DAILY_MCP_OAUTH_RESOURCE_URL"
+	mcpOAuthTunnelSetting         = "DAILY_MCP_OAUTH_TUNNEL_ID"
 	mcpOAuthClientSetting         = "DAILY_MCP_OAUTH_CLIENT_ID"
 	mcpOAuthAdditionalSetting     = "DAILY_MCP_OAUTH_ADDITIONAL_CLIENT_IDS"
 	mcpOAuthSubjectSetting        = "DAILY_MCP_OAUTH_SUBJECT"
@@ -104,6 +105,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	configuredResource, err := configuredMCPOAuthResource(mcpResource, os.Getenv(mcpOAuthTunnelSetting))
+	if err != nil {
+		return err
+	}
 	webOrigin, err := mcpauth.ParseWebOrigin(os.Getenv(webOriginSetting))
 	if err != nil {
 		return fmt.Errorf("%s: %w", webOriginSetting, err)
@@ -123,8 +128,8 @@ func run() error {
 		return err
 	}
 	var mcpVerifier *mcpauth.Verifier
-	if mcpResource != "" {
-		mcpVerifier, err = mcpauth.NewVerifierForClients(ctx, issuer, mcpResource, mcpClientIDs, nil)
+	if configuredResource.Audience() != "" {
+		mcpVerifier, err = configuredResource.NewVerifierForClients(ctx, issuer, mcpClientIDs, nil)
 		if err != nil {
 			return err
 		}
@@ -200,7 +205,7 @@ func run() error {
 				Issuer:   issuer,
 				Subject:  mcpSubject,
 				ClientID: mcpClientID,
-				Resource: mcpResource,
+				Resource: configuredResource.Audience(),
 			}
 			grants := mcpauth.NewGrantStore(pool)
 			resolver = ownerGrantResolver{subject: mcpSubject, store: grants}
@@ -219,7 +224,7 @@ func run() error {
 			mux.Handle(httpapi.MCPConnectionGrantPath, connectionManagement)
 			mux.Handle(httpapi.MCPConnectionDiaryGrantPath, connectionManagement)
 		}
-		oauthMCP, err := httpapi.NewOAuthMCPHandlerWithOptions(store, mcpResource, issuer, mcpVerifier, resolver, httpapi.OAuthMCPOptions{
+		oauthMCP, err := httpapi.NewOAuthMCPHandlerForResource(store, configuredResource, issuer, mcpVerifier, resolver, httpapi.OAuthMCPOptions{
 			DiaryStore: diaryStore, HabitStore: habitStore, WeightStore: weightStore, WebOrigin: webOrigin,
 		})
 		if err != nil {
@@ -278,6 +283,20 @@ func (r ownerGrantResolver) Resolve(ctx context.Context, resource string, princi
 		return mcpauth.Grant{}, mcpauth.ErrGrantDenied
 	}
 	return r.store.Resolve(ctx, resource, principal)
+}
+
+func configuredMCPOAuthResource(upstreamURL, tunnelID string) (mcpauth.MCPResource, error) {
+	if upstreamURL == "" {
+		if tunnelID != "" {
+			return mcpauth.MCPResource{}, fmt.Errorf("%s requires the MCP OAuth profile", mcpOAuthTunnelSetting)
+		}
+		return mcpauth.MCPResource{}, nil
+	}
+	resource, err := mcpauth.NewMCPResource(upstreamURL, tunnelID)
+	if err != nil {
+		return mcpauth.MCPResource{}, fmt.Errorf("%s and %s: %w", mcpOAuthResourceSetting, mcpOAuthTunnelSetting, err)
+	}
+	return resource, nil
 }
 
 func configuredMCPOAuthClientIDs(authMode, resource, primaryClientID, additionalClientIDs, appClientID, subject string) ([]string, error) {
