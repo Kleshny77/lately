@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 36
+const latestNutritionTestSchema = 37
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -69,7 +69,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, replaceMealStockDebitSchema,
-		mcpHabitsGrantSchema, mcpWeightGrantSchema,
+		mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -86,6 +86,64 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	return pool
+}
+
+func TestUpgradePreparedPortionNutrientsFromVersionThirtySix(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 36)
+	store := NewStore(pool)
+	const account = "historical-prepared-owner"
+	const operation = "historical-prepared-portion"
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	var batch string
+	if err := pool.QueryRow(ctx, `INSERT INTO prepared_batches
+		(account_id, operation_id, fingerprint, name, yield_grams, remaining_numerator, remaining_denominator)
+		VALUES ($1, 'historical-batch', $2, 'Historical batch', 100, 3, 4) RETURNING id::text`,
+		account, make([]byte, sha256.Size)).Scan(&batch); err != nil {
+		t.Fatal(err)
+	}
+	// Use the original write shape and serialization to prove replay compatibility.
+	legacy := struct {
+		Date     string                `json:"date"`
+		Basis    string                `json:"basis"`
+		Fraction PreparedBatchFraction `json:"fraction"`
+	}{"2026-12-04", "whole", PreparedBatchFraction{Numerator: 1, Denominator: 4}}
+	before, err := store.apply(ctx, account, operation, "create_prepared_portion/"+batch, legacy, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
+			(account_id, name, event_date, grams, prepared_batch_id, prepared_fraction_numerator,
+			 prepared_fraction_denominator, prepared_protein_mg)
+			VALUES ($1, 'Historical batch', $2::text::date, 25, $3, 1, 4, 1251) RETURNING `+newPreparedMealColumns,
+			account, legacy.Date, batch))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.PreparedPortionNutrients(ctx, account, before.ID)
+	want := PreparedPortionNutrition{MealID: before.ID, Revision: before.Revision, Nutrients: []PreparedPortionNutrient{
+		{NutrientCode: "protein", Unit: "g", Amount: "1.251"},
+	}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("migrated portion nutrition = %+v, want %+v, error=%v", got, want, err)
+	}
+	after, err := store.CreatePreparedPortion(ctx, account, operation, batch, CreatePreparedPortion{
+		Date: legacy.Date, Basis: legacy.Basis, Fraction: legacy.Fraction,
+	})
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatalf("historical portion replay = %+v, want %+v, error=%v", after, before, err)
+	}
+	var revision, rows, cursor int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
+		(SELECT count(*) FROM prepared_portion_nutrients), sync_cursor
+		FROM accounts WHERE id=$1`, account).Scan(&revision, &rows, &cursor); err != nil ||
+		revision != latestNutritionTestSchema || rows != 0 || cursor != 1 {
+		t.Fatalf("migration changed saved write: schema=%d nutrient rows=%d cursor=%d error=%v", revision, rows, cursor, err)
+	}
 }
 
 func TestUpgradeFoodDayNightsFromVersionThirtyFive(t *testing.T) {

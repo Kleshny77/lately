@@ -23,6 +23,9 @@ const mealNutrientPortionsSQL = `
 			AND n.amount_milli IS NOT NULL AND n.basis_unit = 'g'
 			AND ((n.nutrient_code = 'energy' AND n.unit IN ('kcal', 'kj'))
 				OR (n.nutrient_code IN ('fat', 'carbohydrate') AND n.unit IN ('g', 'mg', 'ug')))
+		UNION ALL
+		SELECT p.nutrient_code, p.portion FROM (` + preparedMealNutrientPortionsSQL + `) p
+		WHERE p.nutrient_code IN ('energy', 'fat', 'carbohydrate')
 `
 
 func (s *Store) MealsForExport(ctx context.Context, account, from, to string) ([]MealExportEntry, error) {
