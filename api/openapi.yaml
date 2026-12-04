@@ -331,6 +331,50 @@ paths:
           description: Маршрут выключен.
         '503':
           $ref: '#/components/responses/MCPGrantUnavailable'
+  /v1/mcp/connections:
+    get:
+      operationId: listMCPConnections
+      summary: Получить список настроенных MCP-подключений
+      description: |
+        Требует сессию приложения настроенного владельца. ID возвращаются в порядке конфигурации,
+        основной первым. Подключение включается в список независимо от наличия и состояния разрешения.
+        Отправьте запрос без тела и параметров.
+      responses:
+        '200':
+          description: ID настроенных подключений.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections]
+                additionalProperties: false
+                properties:
+                  connections:
+                    type: array
+                    minItems: 1
+                    items:
+                      type: object
+                      required: [client_id]
+                      additionalProperties: false
+                      properties:
+                        client_id: {type: string, minLength: 1}
+        '400':
+          description: Запрос содержит параметры или непустое тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
   /v1/mcp/connections/grant:
     description: Доступен, когда для OAuth-профиля MCP настроен владелец.
     parameters:
