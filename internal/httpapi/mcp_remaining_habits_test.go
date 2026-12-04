@@ -121,7 +121,7 @@ func TestRemainingHabitsThroughOAuthMCP(t *testing.T) {
 		}
 		return result.StructuredContent
 	}
-	baseTools := []string{"get_meal", dailyProteinChangeTool, listMealsForDateTool, diaryDayToolName}
+	baseTools := []string{"get_meal", dailyProteinChangeTool, listMealsForDateTool, wakeFoodDayToolName, diaryDayToolName}
 	list("both", baseTools...)
 	expectStatus(t, diaryMCPRequest(t, handler, "habits-only", "tools/call", params), http.StatusForbidden)
 
@@ -143,7 +143,7 @@ func TestRemainingHabitsThroughOAuthMCP(t *testing.T) {
 	checkAccess(http.MethodPut, `{"enabled":true}`, true)
 	checkAccess(http.MethodGet, "", true)
 	list("without-habits", baseTools...)
-	list("sibling", "get_meal", dailyProteinChangeTool, listMealsForDateTool)
+	list("sibling", "get_meal", dailyProteinChangeTool, listMealsForDateTool, wakeFoodDayToolName)
 	list("habits-only", remainingHabitsTool)
 	list("both", append(slices.Clone(baseTools), remainingHabitsTool)...)
 

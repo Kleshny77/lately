@@ -3469,6 +3469,40 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/nutrition/food-days/{date}/overview:
+    parameters:
+      - name: date
+        in: path
+        required: true
+        description: Метка пищевого дня в формате YYYY-MM-DD.
+        schema:
+          $ref: '#/components/schemas/CalendarDate'
+    get:
+      operationId: getFoodDayOverview
+      summary: Получить записи и итог пищевого дня
+      description: |
+        Действующие записи и итог читаются из одного снимка аккаунта. Подтверждённая
+        основная ночь и соседние подъёмы определяют день, когда данных достаточно.
+        Для остальных записей используется записанная дата. Ответ содержит основание
+        распределения каждой записи и исходную дату. Тело запроса должно быть пустым.
+      responses:
+        '200':
+          description: Записи и итог выбранного пищевого дня.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayOverview'
+        '400':
+          description: Некорректная дата, тело запроса или параметры запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/nutrition/weeks/{date}:
     parameters:
       - name: date
@@ -5424,6 +5458,42 @@ components:
           oneOf:
             - $ref: '#/components/schemas/HouseholdAmountRange'
             - type: 'null'
+    FoodDayOverview:
+      type: object
+      required: [summary, meals]
+      additionalProperties: false
+      properties:
+        summary:
+          $ref: '#/components/schemas/NutritionWeekDay'
+        meals:
+          type: array
+          items:
+            $ref: '#/components/schemas/FoodDayOverviewMeal'
+    FoodDayOverviewMeal:
+      type: object
+      required: [id, name, energy_kcal, protein_mg, estimated_protein_mg, recorded_date, consumed_at, basis]
+      additionalProperties: false
+      properties:
+        id:
+          $ref: '#/components/schemas/NutritionDayMeal/properties/id'
+        name:
+          $ref: '#/components/schemas/NutritionDayMeal/properties/name'
+        energy_kcal:
+          $ref: '#/components/schemas/NutritionDayMeal/properties/energy_kcal'
+        protein_mg:
+          $ref: '#/components/schemas/NutritionDayMeal/properties/protein_mg'
+        estimated_protein_mg:
+          $ref: '#/components/schemas/NutritionDayMeal/properties/estimated_protein_mg'
+        recorded_date:
+          $ref: '#/components/schemas/CalendarDate'
+        consumed_at:
+          type: [string, 'null']
+          format: date-time
+          description: Исходный фактический момент приёма в UTC, если он известен.
+        basis:
+          type: string
+          enum: [confirmed_wake, recorded_date]
+          description: Подтверждённый расчёт по сну либо записанная дата приёма.
     NutritionWeek:
       type: object
       required: [from, to, days]

@@ -20,6 +20,12 @@ final class MainSleepDemo {
         case warning(String)
     }
 
+    enum OverviewState {
+        case loading
+        case loaded(FoodDayOverview)
+        case failed(String)
+    }
+
     private let client: HistoryClient?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
@@ -30,6 +36,7 @@ final class MainSleepDemo {
     private(set) var date = Date.now
     private(set) var timeZone = TimeZone.current
     private(set) var night: NightState = .loading
+    private(set) var overview: OverviewState = .loading
     private(set) var local: LocalState = .waiting
     private(set) var selected: MainSleepEpisode?
     private(set) var notice: String?
@@ -88,7 +95,7 @@ final class MainSleepDemo {
             night = .failed("Не удалось открыть выбранную дату.")
             return
         }
-        run { request in await self.load(client: client, day: day.date, request: request) }
+        run { request in await self.loadDay(client: client, day: day.date, request: request) }
     }
 
     func pause() {
@@ -166,7 +173,7 @@ final class MainSleepDemo {
         }
     }
 
-    private func load(client: HistoryClient, day: String, request: Int) async {
+    private func loadDay(client: HistoryClient, day: String, request: Int) async {
         let result = try? await client.loadFoodDayNight(date: day)
         guard isCurrent(request) else { return }
         switch result {
@@ -178,6 +185,23 @@ final class MainSleepDemo {
             night = .failed("Основная ночь недоступна без связи с сервером.")
         default:
             night = .failed("Не удалось загрузить основную ночь.")
+        }
+        await loadOverview(client: client, day: day, request: request)
+    }
+
+    private func loadOverview(client: HistoryClient, day: String, request: Int) async {
+        guard isCurrent(request) else { return }
+        let result = try? await client.loadFoodDayOverview(date: day)
+        guard isCurrent(request) else { return }
+        switch result {
+        case let loaded as FoodDayOverviewResult.Loaded:
+            overview = .loaded(loaded.overview)
+        case is FoodDayOverviewResult.AuthRequired:
+            requireSignIn()
+        case is FoodDayOverviewResult.Offline:
+            overview = .failed("Пищевой день недоступен без связи с сервером.")
+        default:
+            overview = .failed("Не удалось загрузить пищевой день.")
         }
     }
 
@@ -202,6 +226,7 @@ final class MainSleepDemo {
 
     private func send(client: HistoryClient, command: FoodDayNightCommand, day: String, request: Int) async {
         guard isCurrent(request) else { return }
+        overview = .loading
         let result = try? await client.sendFoodDayNight(command: command)
         guard isCurrent(request) else { return }
         switch result {
@@ -209,6 +234,7 @@ final class MainSleepDemo {
             clearSelection()
             night = .loaded(accepted.snapshot)
             notice = accepted.snapshot.interval == nil ? "Подтверждение отозвано." : "Основная ночь сохранена."
+            await loadOverview(client: client, day: day, request: request)
         case is FoodDayNightWriteResult.Conflict, is FoodDayNightWriteResult.StaleCommand:
             await reloadAfterConflict(client: client, day: day, request: request)
         case is FoodDayNightWriteResult.AuthRequired:
@@ -216,9 +242,11 @@ final class MainSleepDemo {
         case is FoodDayNightWriteResult.InvalidRequest:
             retryCommand = nil
             notice = "Сервер отклонил изменение. Проверьте время и часовой пояс."
+            await loadOverview(client: client, day: day, request: request)
         default:
             retryCommand = command
             notice = "Сервер не подтвердил изменение. Можно повторить запрос или обновить данные."
+            overview = .failed("Обновите пищевой день после проверки отправки.")
         }
     }
 
@@ -226,7 +254,8 @@ final class MainSleepDemo {
         clearSelection()
         notice = "Данные на сервере изменились. Проверьте их и подтвердите снова."
         night = .loading
-        await load(client: client, day: day, request: request)
+        overview = .loading
+        await loadDay(client: client, day: day, request: request)
     }
 
     private func reportReadError(_ error: Error) {
@@ -269,6 +298,7 @@ final class MainSleepDemo {
         task = nil
         isWorking = false
         notice = nil
+        overview = .loading
         clearSelection()
     }
 }
@@ -305,6 +335,7 @@ struct MainSleepDemoScreen: View {
                                 }
                             }
                         }
+                        foodDayOverview(in: day.timeZone)
                     }
                     .environment(\.calendar, day.calendar)
                     .environment(\.timeZone, day.timeZone)
@@ -359,6 +390,46 @@ struct MainSleepDemoScreen: View {
         }
     }
 
+    private func foodDayOverview(in zone: TimeZone) -> some View {
+        Section("Пищевой день") {
+            switch demo.overview {
+            case .loading:
+                ProgressView("Загружаю список и итоги")
+            case let .failed(message):
+                Text(message).accessibilityIdentifier("foodDayOverview.error")
+            case let .loaded(overview):
+                let summary = overview.summary
+                LabeledContent("Дата", value: summary.date)
+                LabeledContent("Приёмы", value: summary.mealCount.formatted())
+                let energy = summary.knownEnergyKcal.map {
+                    foodDayCoverage("\($0) ккал", known: summary.mealsWithEnergy, total: summary.mealCount)
+                }
+                let protein = summary.totalProteinMg.map {
+                    foodDayCoverage(foodDayProtein($0.min, $0.max, estimated: summary.estimatedProteinMg != nil),
+                                    known: summary.mealsWithProtein + summary.mealsWithEstimatedProtein,
+                                    total: summary.mealCount)
+                }
+                LabeledContent("Калории", value: energy ?? "Нет данных")
+                LabeledContent("Белок", value: protein ?? "Нет данных")
+                    .accessibilityIdentifier("foodDayOverview.protein")
+                ForEach(overview.meals, id: \.id) { meal in
+                    VStack(alignment: .leading) {
+                        Text(meal.name)
+                        Text(foodDayContribution(meal))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        let time = meal.consumedAt.map { " · \(sleepLabel($0, in: zone))" } ?? ""
+                        let basis = meal.basis == .confirmedWake ? "По подъёму" : "По дате записи"
+                        Text("\(basis) · \(meal.recordedDate)\(time)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("foodDayOverview.meal.\(meal.id)")
+                }
+            }
+        }
+    }
+
     private func localSleep(in zone: TimeZone) -> some View {
         Section("Сон из «Здоровья»") {
             Button("Прочитать сон") { demo.readSleep() }
@@ -394,6 +465,31 @@ struct MainSleepDemoScreen: View {
             }
         }
     }
+}
+
+private func foodDayCoverage(_ value: String, known: Int64, total: Int64) -> String {
+    known < total ? "\(value) · \(known) из \(total)" : value
+}
+
+private func foodDayProtein(_ min: Int64, _ max: Int64, estimated: Bool = false) -> String {
+    func grams(_ amount: Int64) -> String {
+        (Double(amount) / 1000).formatted(.number.precision(.fractionLength(0...3)))
+    }
+    let value = min == max ? grams(min) : "\(grams(min))–\(grams(max))"
+    return "\(estimated ? "≈ " : "")\(value) г"
+}
+
+private func foodDayContribution(_ meal: FoodDayMeal) -> String {
+    let energy = meal.energyKcal.map { "\($0) ккал" } ?? "Калории неизвестны"
+    let protein: String
+    if let exact = meal.proteinMg?.int64Value {
+        protein = "Белок \(foodDayProtein(exact, exact))"
+    } else if let estimate = meal.estimatedProteinMg {
+        protein = "Белок \(foodDayProtein(estimate.min, estimate.max, estimated: true))"
+    } else {
+        protein = "Белок неизвестен"
+    }
+    return "\(energy) · \(protein)"
 }
 
 private func sleepTimestamp(_ date: Date) -> String {

@@ -15,6 +15,7 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.URLBuilder
@@ -234,6 +235,15 @@ internal class HistoryApi(private val http: HttpClient, private val streamHabitG
         }
         response.requireStatus(HttpStatusCode.OK)
         return historyJson.decodeFromString<FoodDayNightResponse>(response.bodyAsText()).snapshot(date, session.scope())
+    }
+
+    suspend fun loadFoodDayOverview(session: StoredSession, date: String): FoodDayOverview {
+        val response = http.get("${session.origin}/v1/nutrition/food-days/$date/overview") {
+            bearerAuth(session.token)
+            header(HttpHeaders.CacheControl, "no-cache, no-store")
+        }
+        response.requireStatus(HttpStatusCode.OK)
+        return historyJson.decodeFromString<FoodDayOverview>(response.bodyAsText()).validatedFor(date)
     }
 
     suspend fun sendFoodDayNight(session: StoredSession, command: FoodDayNightCommand): FoodDayNightWriteResult {

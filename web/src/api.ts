@@ -44,6 +44,14 @@ type NutritionDayMeal = Readonly<{
 
 export type NutritionDayMeals = Readonly<{ date: string; meals: NutritionDayMeal[] }>;
 
+type FoodDayMeal = NutritionDayMeal & Readonly<{
+  recordedDate: string;
+  consumedAt: string | null;
+  basis: "confirmed_wake" | "recorded_date";
+}>;
+
+export type FoodDayOverview = Readonly<{ summary: NutritionWeekDay; meals: FoodDayMeal[] }>;
+
 export type PortionCorrection = Readonly<{
   mealId: string;
   grams: number;
@@ -60,7 +68,7 @@ export type PortionCorrectionOutcome =
 
 const mealIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const mealFragmentPrefix = "#meal=";
-const weightTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const offsetTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const calendarDatePattern = /^(?!0000)\d{4}-\d{2}-\d{2}$/;
 const energyKcalPattern = /^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$/;
 const nutritionWeekDays = 7;
@@ -149,6 +157,22 @@ function parseNutritionDayMeal(value: unknown): NutritionDayMeal {
     throw new Error("Invalid nutrition day meal");
   }
   return { id, name, energyKcal, proteinMg, estimatedProteinMg: parseProteinRange(estimated_protein_mg) };
+}
+
+function parseFoodDayMeal(value: unknown, date: string): FoodDayMeal {
+  if (!object(value)) throw new Error("Invalid food day meal");
+  const { recorded_date: recordedDate, consumed_at: consumedAt, basis } = value;
+  if (
+    typeof recordedDate !== "string" || calendarDateOffset(recordedDate, 0) === null ||
+    (consumedAt !== null &&
+      (typeof consumedAt !== "string" || !offsetTimestampPattern.test(consumedAt) || !Number.isFinite(Date.parse(consumedAt)))) ||
+    (basis !== "confirmed_wake" && basis !== "recorded_date") ||
+    (basis === "confirmed_wake" && consumedAt === null) ||
+    (basis === "recorded_date" && recordedDate !== date)
+  ) {
+    throw new Error("Invalid food day meal basis");
+  }
+  return { ...parseNutritionDayMeal(value), recordedDate, consumedAt, basis };
 }
 
 function parseMeal(value: unknown): Meal {
@@ -339,6 +363,24 @@ export async function getNutritionDayMeals(session: Session, date: string, signa
   return { date, meals: data.meals.map(parseNutritionDayMeal) };
 }
 
+export async function getFoodDayOverview(session: Session, date: string, signal: AbortSignal): Promise<FoodDayOverview> {
+  if (calendarDateOffset(date, 0) === null) throw new Error("Invalid food day date");
+  const response = await request("/v1/nutrition/food-days/" + date + "/overview", 200, { headers: bearer(session), signal });
+  const data: unknown = await response.json();
+  if (!object(data) || !Array.isArray(data.meals)) throw new Error("Invalid food day response");
+  const summary = parseNutritionWeekDay(data.summary, date);
+  const meals = data.meals.map((value) => parseFoodDayMeal(value, date));
+  if (
+    summary.mealCount !== meals.length ||
+    new Set(meals.map(({ id }) => id.toLowerCase())).size !== meals.length ||
+    summary.mealsWithEnergy !== meals.filter(({ energyKcal }) => energyKcal !== null).length ||
+    summary.mealsWithProtein !== meals.filter(({ proteinMg, estimatedProteinMg }) => proteinMg !== null || estimatedProteinMg !== null).length
+  ) {
+    throw new Error("Invalid food day coverage");
+  }
+  return { summary, meals };
+}
+
 export async function getLatestWeight(session: Session, signal: AbortSignal): Promise<WeightMeasurement | null> {
   const response = await request("/v1/health/weight?limit=1", 200, { headers: bearer(session), signal });
   const data: unknown = await response.json();
@@ -349,7 +391,7 @@ export async function getLatestWeight(session: Session, signal: AbortSignal): Pr
   const { kilograms, measured_at: measuredAt } = data.latest;
   if (
     typeof kilograms !== "number" || !Number.isFinite(kilograms) || kilograms <= 0 ||
-    typeof measuredAt !== "string" || !weightTimestampPattern.test(measuredAt) ||
+    typeof measuredAt !== "string" || !offsetTimestampPattern.test(measuredAt) ||
     !Number.isFinite(Date.parse(measuredAt))
   ) {
     throw new Error("Invalid latest weight");

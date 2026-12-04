@@ -29,13 +29,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.health.connect.client.PermissionController
+import app.history.core.FoodDayMealBasis
 import app.history.core.FoodDayNightCommand
 import app.history.core.FoodDayNightInterval
 import app.history.core.FoodDayNightPreparationResult
 import app.history.core.FoodDayNightReadResult
 import app.history.core.FoodDayNightSnapshot
 import app.history.core.FoodDayNightWriteResult
+import app.history.core.FoodDayOverviewResult
 import app.history.core.HistoryClient
+import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -59,6 +62,7 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
     var date by remember { mutableStateOf(LocalDate.now(zone)) }
     var dateInput by remember { mutableStateOf(date.toString()) }
     var snapshot by remember { mutableStateOf<FoodDayNightSnapshot?>(null) }
+    var overview by remember { mutableStateOf<FoodDayOverviewResult?>(null) }
     var local by remember { mutableStateOf<MainSleepReadResult?>(null) }
     var action by remember { mutableStateOf<MainSleepAction?>(null) }
     var pending by remember { mutableStateOf<FoodDayNightCommand?>(null) }
@@ -78,11 +82,21 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
         }
     }
 
+    suspend fun loadOverview(day: String) {
+        val result = client.loadFoodDayOverview(day)
+        currentCoroutineContext().ensureActive()
+        if (date.toString() != day) return
+        if (result == FoodDayOverviewResult.AuthRequired) onAuthRequired() else overview = result
+    }
+
     suspend fun refreshServer(message: Int? = null) {
+        val day = date.toString()
         snapshot = null
+        overview = null
         local = null
         action = null
-        val result = client.loadFoodDayNight(date.toString())
+        pending = null
+        val result = client.loadFoodDayNight(day)
         currentCoroutineContext().ensureActive()
         feedback = when (result) {
             is FoodDayNightReadResult.Loaded -> {
@@ -96,6 +110,7 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
             FoodDayNightReadResult.Offline -> R.string.main_sleep_server_offline
             FoodDayNightReadResult.Error -> R.string.main_sleep_server_failed
         }
+        if (result != FoodDayNightReadResult.AuthRequired) loadOverview(day)
     }
 
     fun readLocal() = runOperation {
@@ -116,6 +131,8 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
     }
 
     suspend fun send(command: FoodDayNightCommand) {
+        val day = date.toString()
+        overview = null
         val result = client.sendFoodDayNight(command)
         currentCoroutineContext().ensureActive()
         if (result != FoodDayNightWriteResult.Unconfirmed) pending = null
@@ -124,11 +141,15 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
                 snapshot = result.snapshot
                 local = null
                 feedback = if (result.snapshot.interval == null) R.string.main_sleep_revoked else R.string.main_sleep_saved
+                loadOverview(day)
             }
             FoodDayNightWriteResult.Conflict,
             FoodDayNightWriteResult.StaleCommand -> refreshServer(R.string.main_sleep_refresh_after_conflict)
             FoodDayNightWriteResult.AuthRequired -> onAuthRequired()
-            FoodDayNightWriteResult.InvalidRequest -> feedback = R.string.main_sleep_invalid
+            FoodDayNightWriteResult.InvalidRequest -> {
+                feedback = R.string.main_sleep_invalid
+                loadOverview(day)
+            }
             FoodDayNightWriteResult.Unconfirmed -> feedback = R.string.main_sleep_unconfirmed
         }
     }
@@ -194,6 +215,7 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
                 if (requestedDate != null) {
                     working = true
                     snapshot = null
+                    overview = null
                     local = null
                     feedback = null
                     date = requestedDate
@@ -214,7 +236,7 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
             }
         }
         feedback?.let { Text(stringResource(it), Modifier.testTag("main_sleep_status")) }
-        TextButton(onClick = { runOperation { refreshServer() } }, enabled = editable) {
+        TextButton(onClick = { runOperation { refreshServer() } }, enabled = !working) {
             Text(stringResource(R.string.main_sleep_refresh_server))
         }
         pending?.let { command ->
@@ -272,6 +294,9 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
             ) { Text(stringResource(R.string.main_sleep_revoke)) }
         }
 
+        HorizontalDivider()
+        FoodDayOverviewSection(date, overview, pending != null && !working, zone)
+
         val selected = action
         if (selected != null && current != null) {
             val confirming = selected is MainSleepAction.Confirm
@@ -300,6 +325,69 @@ internal fun MainSleepDemoScreen(modifier: Modifier, client: HistoryClient, onAu
             )
         }
     }
+}
+
+@Composable
+private fun FoodDayOverviewSection(
+    date: LocalDate,
+    result: FoodDayOverviewResult?,
+    awaitingWriteCheck: Boolean,
+    zone: ZoneId,
+) {
+    Text(stringResource(R.string.food_day_overview_title, date.toString()), style = MaterialTheme.typography.titleMedium)
+    when (result) {
+        is FoodDayOverviewResult.Loaded -> {
+            val overview = result.overview
+            val summary = overview.summary
+            val unknown = stringResource(R.string.food_day_overview_unknown)
+            val energy = summary.knownEnergyKcal?.let {
+                foodDayCoverage(stringResource(R.string.food_day_overview_energy, it), summary.mealsWithEnergy, summary.mealCount)
+            } ?: unknown
+            val protein = summary.totalProteinMg?.let {
+                foodDayCoverage(foodDayProtein(it.min, it.max, estimated = summary.estimatedProteinMg != null),
+                    summary.mealsWithProtein + summary.mealsWithEstimatedProtein, summary.mealCount)
+            } ?: unknown
+            Text(stringResource(R.string.food_day_overview_totals, summary.mealCount, energy, protein),
+                modifier = Modifier.testTag("food_day_overview_totals"))
+            val timeFormat = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withZone(zone)
+            for (meal in overview.meals) {
+                Text(meal.name, Modifier.testTag("food_day_overview_meal_${meal.id}"))
+                val mealEnergy = meal.energyKcal?.let { stringResource(R.string.food_day_overview_energy, it) }
+                    ?: stringResource(R.string.food_day_overview_unknown_energy)
+                val mealProtein = meal.proteinMg?.let { foodDayProtein(it, it) }
+                    ?: meal.estimatedProteinMg?.let { foodDayProtein(it.min, it.max, estimated = true) }
+                val proteinContribution = if (mealProtein != null) {
+                    stringResource(R.string.food_day_overview_protein_contribution, mealProtein)
+                } else {
+                    stringResource(R.string.food_day_overview_unknown_protein)
+                }
+                Text("$mealEnergy · $proteinContribution", style = MaterialTheme.typography.bodySmall)
+                val basis = stringResource(if (meal.basis == FoodDayMealBasis.CONFIRMED_WAKE) {
+                    R.string.food_day_overview_confirmed
+                } else {
+                    R.string.food_day_overview_recorded
+                })
+                val time = meal.consumedAt?.let { " · ${timeFormat.format(Instant.parse(it))}" }.orEmpty()
+                Text("$basis · ${meal.recordedDate}$time", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        FoodDayOverviewResult.Offline -> Text(stringResource(R.string.main_sleep_server_offline))
+        FoodDayOverviewResult.Error -> Text(stringResource(R.string.food_day_overview_error))
+        FoodDayOverviewResult.AuthRequired -> Unit // The caller has already returned to sign-in.
+        null -> Text(stringResource(if (awaitingWriteCheck) R.string.food_day_overview_check_write else R.string.food_day_overview_loading))
+    }
+}
+
+@Composable
+private fun foodDayCoverage(value: String, known: Long, total: Long): String =
+    if (known < total) stringResource(R.string.food_day_overview_coverage, value, known, total) else value
+
+@Composable
+private fun foodDayProtein(min: Long, max: Long, estimated: Boolean = false): String {
+    fun grams(amount: Long) = BigDecimal.valueOf(amount, 3).stripTrailingZeros().toPlainString().replace('.', ',')
+    val value = if (min == max) grams(min) else "${grams(min)}–${grams(max)}"
+    val prefix = if (estimated) "≈ " else ""
+    return stringResource(R.string.food_day_overview_protein, "$prefix$value")
 }
 
 @Composable

@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import type { FormEvent } from "react";
-import { getNutritionDayMeals, getNutritionWeek, nutritionWeekStart, SessionRequired } from "./api";
-import type { NutritionDayMeals, NutritionWeek, Session } from "./api";
+import { getFoodDayOverview, getNutritionDayMeals, getNutritionWeek, nutritionWeekStart, SessionRequired } from "./api";
+import type { FoodDayOverview, NutritionDayMeals, NutritionWeek, Session } from "./api";
 
 type Reading<T> =
   | { kind: "loading" | "error" }
@@ -9,7 +9,8 @@ type Reading<T> =
 
 type View =
   | { kind: "week"; endDate: string; reading: Reading<NutritionWeek> }
-  | { kind: "day"; endDate: string; date: string; reading: Reading<NutritionDayMeals> };
+  | { kind: "day"; endDate: string; date: string; reading: Reading<NutritionDayMeals> }
+  | { kind: "food-day"; endDate: string; date: string; reading: Reading<FoodDayOverview> };
 
 const requestTimeoutMs = 20_000;
 const numberFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
@@ -78,6 +79,13 @@ export function NutritionWeekPage({ session, startRequest, onSessionExpired, onC
     );
   }
 
+  function loadFoodDay(date: string, endDate: string) {
+    return read(
+      (signal) => getFoodDayOverview(session, date, signal),
+      (reading) => setView({ kind: "food-day", endDate, date, reading }),
+    );
+  }
+
   function submitWeek(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (nutritionWeekStart(endDateInput) !== null) void loadWeek(endDateInput);
@@ -87,7 +95,10 @@ export function NutritionWeekPage({ session, startRequest, onSessionExpired, onC
     const { date, endDate, reading } = view;
     return (
       <section aria-labelledby="nutrition-day-title">
-        <button type="button" onClick={() => void loadWeek(endDate)}>К неделе</button>
+        <div className="page-actions">
+          <button type="button" onClick={() => void loadWeek(endDate)}>К неделе</button>
+          <button type="button" onClick={() => void loadFoodDay(date, endDate)}>Пищевой день</button>
+        </div>
         <h2 id="nutrition-day-title">Записи за <time dateTime={date}>{date}</time></h2>
         {reading.kind === "loading" && <p role="status">Загрузка записей…</p>}
         {reading.kind === "error" && (
@@ -97,6 +108,29 @@ export function NutritionWeekPage({ session, startRequest, onSessionExpired, onC
           </>
         )}
         {reading.kind === "ready" && <NutritionDayRecords meals={reading.data.meals} />}
+      </section>
+    );
+  }
+
+  if (view.kind === "food-day") {
+    const { date, endDate, reading } = view;
+    return (
+      <section aria-labelledby="food-day-title">
+        <div className="page-actions">
+          <button type="button" onClick={() => void loadDay(date, endDate)}>К календарным записям</button>
+          <button type="button" onClick={() => void loadFoodDay(date, endDate)} disabled={reading.kind === "loading"}>
+            Обновить
+          </button>
+        </div>
+        <h2 id="food-day-title">Пищевой день <time dateTime={date}>{date}</time></h2>
+        {reading.kind === "loading" && <p role="status">Загрузка пищевого дня…</p>}
+        {reading.kind === "error" && <p role="alert">Не удалось загрузить пищевой день.</p>}
+        {reading.kind === "ready" && (
+          <>
+            <FoodDayTotals summary={reading.data.summary} />
+            <NutritionDayRecords meals={reading.data.meals} foodDate={date} />
+          </>
+        )}
       </section>
     );
   }
@@ -163,7 +197,25 @@ function NutritionWeekTable({ summary, onOpenDay }: { summary: NutritionWeek; on
   );
 }
 
-function NutritionDayRecords({ meals }: { meals: NutritionDayMeals["meals"] }) {
+function FoodDayTotals({ summary }: { summary: FoodDayOverview["summary"] }) {
+  if (summary.mealCount === 0) return null;
+  const protein = summary.proteinMg;
+  return (
+    <dl>
+      <dt>Калории</dt>
+      <dd><CoveredAmount value={energyLabel(summary.energyKcal)} count={summary.mealsWithEnergy} total={summary.mealCount} /></dd>
+      <dt>Белок</dt>
+      <dd>
+        <CoveredAmount
+          value={protein === null ? null : proteinLabel(protein.min, protein.max, summary.proteinEstimated)}
+          count={summary.mealsWithProtein} total={summary.mealCount}
+        />
+      </dd>
+    </dl>
+  );
+}
+
+function NutritionDayRecords({ meals, foodDate }: { meals: NutritionDayMeals["meals"] | FoodDayOverview["meals"]; foodDate?: string }) {
   if (meals.length === 0) return <p>Нет записей</p>;
   return (
     <table className="nutrition-table">
@@ -180,7 +232,18 @@ function NutritionDayRecords({ meals }: { meals: NutritionDayMeals["meals"] }) {
           }
           return (
             <tr key={meal.id}>
-              <th scope="row">{meal.name}</th>
+              <th scope="row">
+                {meal.name}
+                {"basis" in meal && (
+                  <>
+                    <br />
+                    <small>
+                      {meal.basis === "confirmed_wake" ? "По подтверждённому подъёму" : "По записанной дате"}
+                      {meal.recordedDate !== foodDate && <> · Записано за <time dateTime={meal.recordedDate}>{meal.recordedDate}</time></>}
+                    </small>
+                  </>
+                )}
+              </th>
               <td>{energyLabel(meal.energyKcal) ?? "Нет данных"}</td>
               <td>{protein}</td>
             </tr>

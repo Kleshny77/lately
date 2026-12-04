@@ -73,6 +73,7 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 		registerMealReadTool(server, store, authorizedAccount)
 		registerDailyProteinChangeTool(server, store, authorizedAccount, webOrigin)
 		registerListMealsForDateTool(server, store, authorizedAccount)
+		registerWakeFoodDayTool(server, store, authorizedAccount)
 	}
 	if canWrite {
 		registerMealWriteTool(server, store, authorizedAccount)

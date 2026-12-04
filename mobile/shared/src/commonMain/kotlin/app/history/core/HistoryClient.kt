@@ -193,6 +193,20 @@ class HistoryClient internal constructor(
             }
         }
 
+    /** Reads the account's current food-day projection without using the calendar history cache. */
+    suspend fun loadFoodDayOverview(date: String): FoodDayOverviewResult =
+        serialized(onFailure = { FoodDayOverviewResult.Error }) {
+            val session = readSession() ?: return@serialized FoodDayOverviewResult.AuthRequired
+            if (parseCalendarDate(date) == null) return@serialized FoodDayOverviewResult.Error
+            try {
+                FoodDayOverviewResult.Loaded(api.loadFoodDayOverview(session, date))
+            } catch (_: AuthenticationRequired) {
+                FoodDayOverviewResult.AuthRequired
+            } catch (_: IOException) {
+                FoodDayOverviewResult.Offline
+            }
+        }
+
     /** Prepares an explicitly chosen interval, or an explicit withdrawal when interval is null. */
     suspend fun prepareFoodDayNight(
         snapshot: FoodDayNightSnapshot,

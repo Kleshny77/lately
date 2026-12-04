@@ -28,6 +28,20 @@
     <string name="main_sleep_confirm_revoke">Убрать сохранённое засыпание и подъём за эту дату?</string>
     <string name="main_sleep_confirm">Подтвердить</string>
     <string name="main_sleep_cancel">Отмена</string>
+    <string name="food_day_overview_title">Пищевой день · %1$s</string>
+    <string name="food_day_overview_totals">Приёмы %1$d · Калории %2$s · Белок %3$s</string>
+    <string name="food_day_overview_energy">%1$s ккал</string>
+    <string name="food_day_overview_protein">%1$s г</string>
+    <string name="food_day_overview_coverage">%1$s · %2$d из %3$d</string>
+    <string name="food_day_overview_protein_contribution">Белок %1$s</string>
+    <string name="food_day_overview_unknown_energy">Калории неизвестны</string>
+    <string name="food_day_overview_unknown_protein">Белок неизвестен</string>
+    <string name="food_day_overview_unknown">Нет данных</string>
+    <string name="food_day_overview_confirmed">По подъёму</string>
+    <string name="food_day_overview_recorded">По дате записи</string>
+    <string name="food_day_overview_loading">Загружаю список и итоги</string>
+    <string name="food_day_overview_error">Не удалось загрузить пищевой день.</string>
+    <string name="food_day_overview_check_write">Обновите пищевой день после проверки отправки.</string>
     <string name="health_access_title">Данные Health Connect</string>
     <string name="health_access_explanation">Lately читает измерения веса и записи сна после выданного вами разрешения.</string>
 </resources>

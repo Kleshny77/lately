@@ -21,6 +21,96 @@ import kotlin.test.assertTrue
 
 class FoodDayNightClientTest {
     @Test
+    fun rereadsBothFoodDaysAfterConfirmationCorrectionAndWithdrawal() = runTest {
+        val onset = FoodDayNightInterval("2026-12-03T23:00:00Z", "2026-12-04T04:00:00Z", "Europe/Moscow")
+        val laterWake = onset.copy(wakesAt = "2026-12-04T05:00:00Z")
+        val revisions = listOf(null, onset, laterWake, null)
+        var revision = 0
+        val readDates = mutableListOf<String>()
+        val engine = MockEngine { request ->
+            assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+            when (request.url.encodedPath) {
+                path -> {
+                    if (request.method == HttpMethod.Put) {
+                        assertEquals(writeBody(revision.toLong(), revisions[revision + 1]),
+                            historyJson.decodeFromString<FoodDayNightRequest>((request.body as TextContent).text))
+                        revision++
+                    } else {
+                        assertEquals(HttpMethod.Get, request.method)
+                    }
+                    respond(readBody(revision.toLong(), revisions[revision]))
+                }
+                "/v1/nutrition/food-days/$previousDate/overview",
+                "/v1/nutrition/food-days/$date/overview" -> {
+                    assertEquals(HttpMethod.Get, request.method)
+                    assertEquals("no-cache, no-store", request.headers[HttpHeaders.CacheControl])
+                    val requested = request.url.encodedPath.split('/')[4]
+                    readDates += requested
+                    respond(historyJson.encodeToString(overview(requested, revision)))
+                }
+                else -> error("Unexpected path")
+            }
+        }
+        withClient(engine) { client, vault ->
+            vault.signIn()
+            var snapshot = assertIs<FoodDayNightReadResult.Loaded>(client.loadFoodDayNight(date)).snapshot
+            val totals = listOf(null to 9000L, 2000L to 7000L, 5000L to 4000L, null to 9000L)
+            for ((step, expected) in totals.withIndex()) {
+                val previous = assertIs<FoodDayOverviewResult.Loaded>(client.loadFoodDayOverview(previousDate)).overview
+                val current = assertIs<FoodDayOverviewResult.Loaded>(client.loadFoodDayOverview(date)).overview
+                assertEquals(expected, previous.summary.knownProteinMg to current.summary.knownProteinMg)
+                assertEquals(expected.first?.let { AmountRange(it, it) }, previous.summary.totalProteinMg)
+                assertEquals(AmountRange(expected.second, expected.second), current.summary.totalProteinMg)
+                val ids = listOf(firstMeal.id, middleMeal.id, undatedMeal.id)
+                val moves = listOf(0, 1, 2, 0)[step]
+                assertEquals(ids.take(moves), previous.meals.map { it.id })
+                assertEquals(ids.drop(moves), current.meals.map { it.id })
+                assertTrue(previous.meals.all { it.basis == FoodDayMealBasis.CONFIRMED_WAKE && it.recordedDate == date })
+                assertTrue(current.meals.all { it.basis == FoodDayMealBasis.RECORDED_DATE && it.recordedDate == date })
+                assertNull(current.meals.last().consumedAt)
+                if (step < totals.lastIndex) {
+                    val command = assertIs<FoodDayNightPreparationResult.Ready>(
+                        client.prepareFoodDayNight(snapshot, revisions[step + 1]),
+                    ).command
+                    snapshot = assertIs<FoodDayNightWriteResult.Accepted>(client.sendFoodDayNight(command)).snapshot
+                }
+            }
+            assertEquals(listOf(previousDate, date, previousDate, date, previousDate, date, previousDate, date), readDates)
+        }
+    }
+
+    @Test
+    fun requiresACurrentSessionAndRejectsAnInvalidOverview() = runTest {
+        var reads = 0
+        var payload = overview(date, 1)
+        var status = HttpStatusCode.OK
+        val engine = MockEngine { request ->
+            assertEquals(HttpMethod.Get, request.method)
+            assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+            reads++
+            respond(historyJson.encodeToString(payload), status)
+        }
+        withClient(engine) { client, vault ->
+            assertEquals(FoodDayOverviewResult.AuthRequired, client.loadFoodDayOverview(date))
+            vault.signIn()
+            assertEquals(FoodDayOverviewResult.Error, client.loadFoodDayOverview("2026-02-31"))
+            assertEquals(0, reads)
+            val valid = payload
+            assertIs<FoodDayOverviewResult.Loaded>(client.loadFoodDayOverview(date))
+            payload = valid.copy(summary = valid.summary.copy(date = previousDate))
+            assertEquals(FoodDayOverviewResult.Error, client.loadFoodDayOverview(date))
+            payload = valid.copy(meals = listOf(valid.meals.first().copy(recordedDate = "2026-11-31"), valid.meals.last()))
+            assertEquals(FoodDayOverviewResult.Error, client.loadFoodDayOverview(date))
+            payload = valid
+            status = HttpStatusCode.ServiceUnavailable
+            assertEquals(FoodDayOverviewResult.Offline, client.loadFoodDayOverview(date))
+            status = HttpStatusCode.Unauthorized
+            assertEquals(FoodDayOverviewResult.AuthRequired, client.loadFoodDayOverview(date))
+            assertEquals(5, reads)
+        }
+    }
+
+    @Test
     fun confirmsCorrectsAndWithdrawsWithExplicitNulls() = runTest {
         var storedRevision = 0L
         var storedInterval: FoodDayNightInterval? = null
@@ -203,10 +293,33 @@ class FoodDayNightClientTest {
 
     private companion object {
         const val date = "2026-12-04"
+        const val previousDate = "2026-12-03"
         const val path = "$foodDayNightsPath/$date"
         val token = "n".repeat(43)
         val first = FoodDayNightInterval("2026-12-03T23:00:00.123456Z", "2026-12-04T04:00:00Z", "Europe/Moscow")
         val corrected = first.copy(wakesAt = "2026-12-04T05:00:00Z")
+        val firstMeal = food("00000000-0000-4000-8000-000000000001", "Суп", 2000, "2026-12-04T00:00:00Z")
+        val middleMeal = food("00000000-0000-4000-8000-000000000002", "Рис", 3000, "2026-12-04T01:30:00Z")
+        val undatedMeal = food("00000000-0000-4000-8000-000000000003", "Кефир", 4000, null)
+
+        fun food(id: String, name: String, protein: Long, time: String?) =
+            FoodDayMeal(id, name, null, protein, null, date, time, FoodDayMealBasis.RECORDED_DATE)
+
+        fun overview(requested: String, revision: Int): FoodDayOverview {
+            val all = listOf(firstMeal, middleMeal, undatedMeal)
+            val moved = listOf(0, 1, 2, 0)[revision]
+            val meals = if (requested == previousDate) {
+                all.take(moved).map { it.copy(basis = FoodDayMealBasis.CONFIRMED_WAKE) }
+            } else {
+                all.drop(moved)
+            }
+            val protein = meals.takeIf { it.isNotEmpty() }?.sumOf { checkNotNull(it.proteinMg) }
+            return FoodDayOverview(FoodDayOverviewSummary(
+                date = requested, mealCount = meals.size.toLong(), mealsWithEnergy = 0, knownEnergyKcal = null,
+                mealsWithProtein = meals.size.toLong(), mealsWithEstimatedProtein = 0, knownProteinMg = protein,
+                totalProteinMg = protein?.let { AmountRange(it, it) },
+            ), meals)
+        }
 
         fun readBody(revision: Long, interval: FoodDayNightInterval?) = historyJson.encodeToString(
             FoodDayNightResponse(date, revision, interval?.startsAt, interval?.wakesAt, interval?.timeZone),
