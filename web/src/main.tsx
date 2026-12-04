@@ -54,7 +54,7 @@ const weightTimeoutMs = 20_000;
 const pageTitles: Partial<Record<Screen["kind"], string>> = {
   connections: "Подключения",
   weight: "Вес",
-  "nutrition-week": "Питание за неделю",
+  "nutrition-week": "Аналитика питания",
 };
 const weightNumberFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
 const weightTimeFormat = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" });
