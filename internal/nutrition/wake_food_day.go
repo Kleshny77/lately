@@ -20,9 +20,10 @@ type FoodDayWake struct {
 	At   time.Time
 }
 
-// ResolveWakeMealDate assigns a meal to one of two adjacent confirmed wakes or
-// keeps its recorded date when the time is unknown or both wakes are equally near.
-// The supplied main sleep starts between the two wakes and ends at the following wake.
+// ResolveWakeMealDate assigns a meal to a day labeled by one of two adjacent wakes.
+// Inside the main sleep, meals closer to its start belong to the previous day and
+// meals closer to its end belong to the following day. Meals at the midpoint or
+// without an exact time keep their recorded date.
 func ResolveWakeMealDate(meal Meal, previous, following FoodDayWake, sleep FoodDaySleep) (string, error) {
 	if _, err := parseWakeFoodDayDate(meal.Date); err != nil {
 		return "", err
@@ -50,8 +51,8 @@ func ResolveWakeMealDate(meal Meal, previous, following FoodDayWake, sleep FoodD
 	if !before.Before(after) {
 		return "", fmt.Errorf("%w: wakes must be chronological", ErrWakeFoodDayInvalidPeriod)
 	}
-	// Sub saturates at the time.Duration bounds. A saturated duration cannot
-	// safely establish which wake is closer.
+	// A representable wake period keeps each elapsed interval inside it from
+	// saturating at the time.Duration bounds.
 	if !before.Add(after.Sub(before)).Equal(after) {
 		return "", fmt.Errorf("%w: wake separation exceeds duration precision", ErrWakeFoodDayInvalidPeriod)
 	}
@@ -80,11 +81,11 @@ func ResolveWakeMealDate(meal Meal, previous, following FoodDayWake, sleep FoodD
 		return previous.Date, nil
 	}
 
-	sincePrevious, untilFollowing := eatenAt.Sub(before), after.Sub(eatenAt)
+	sinceSleepStart, untilWake := eatenAt.Sub(mainSleepStart), after.Sub(eatenAt)
 	switch {
-	case sincePrevious < untilFollowing:
+	case sinceSleepStart < untilWake:
 		return previous.Date, nil
-	case sincePrevious > untilFollowing:
+	case sinceSleepStart > untilWake:
 		return following.Date, nil
 	default:
 		return meal.Date, nil
