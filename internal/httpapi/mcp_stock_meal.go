@@ -21,6 +21,7 @@ type recordStockMealInput struct {
 	IdempotencyKey          string                     `json:"idempotency_key" jsonschema:"Reuse this key and the same command after an interrupted response or to retry through REST."`
 	Name                    string                     `json:"name" jsonschema:"Confirmed meal name."`
 	Date                    string                     `json:"date" jsonschema:"Confirmed calendar date of the meal, written YYYY-MM-DD."`
+	ConsumedAt              *string                    `json:"consumed_at,omitempty" jsonschema:"Confirmed exact time of eating, in RFC 3339 with an explicit UTC offset or Z. Omit if unknown. Never infer it from the date or the current time."`
 	Grams                   int                        `json:"grams" jsonschema:"Confirmed eaten mass in grams, independent of the physical stock quantity."`
 	ProductID               *string                    `json:"product_id,omitempty" jsonschema:"Existing confirmed product card UUID, if known."`
 	CompositionVersionID    *string                    `json:"composition_version_id,omitempty" jsonschema:"Known explicit composition version, if used instead of product_id or manual protein."`
@@ -202,8 +203,12 @@ func mealRecordingCommand(input recordStockMealInput, requireStockDebit bool) (n
 	if (hasDebit && hasPendingDebit) || (requireStockDebit && !hasDebit && !hasPendingDebit) {
 		return nutrition.CreateMeal{}, mcpInvalidField("stock_debit")
 	}
+	consumedAt, valid := parseMealConsumedAt(input.ConsumedAt)
+	if !valid {
+		return nutrition.CreateMeal{}, mcpInvalidField("consumed_at")
+	}
 	command := nutrition.CreateMeal{
-		Name: input.Name, Date: input.Date, Grams: input.Grams, ProductID: input.ProductID,
+		Name: input.Name, Date: input.Date, ConsumedAt: consumedAt, Grams: input.Grams, ProductID: input.ProductID,
 		CompositionVersionID: input.CompositionVersionID, ProteinMgPer100g: input.ProteinMgPer100g,
 		ProteinEstimate: input.ProteinEstimate, StockDebitPendingReason: input.StockDebitPendingReason,
 	}
