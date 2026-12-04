@@ -234,6 +234,97 @@ func TestVerifyKeycloakAccessToken(t *testing.T) {
 	}
 }
 
+func TestVerifyAccessTokensForRegisteredClients(t *testing.T) {
+	const secondClientID = "second/client,+%"
+	const unknownClientID = "unregistered-client"
+	const aliceClientID = "alice-client"
+	const aliceResource = "https://voice.example.test/alice/webhook"
+	key := newSigningKey(t, "registered-clients")
+	var discoveries, keyRequests atomic.Int32
+	server := newTestIssuer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case discoveryPath:
+			discoveries.Add(1)
+			serveJSON(w, map[string]string{
+				"issuer":   "https://" + r.Host + testIssuerPath,
+				"jwks_uri": "https://" + r.Host + keysPath,
+			})
+		case keysPath:
+			keyRequests.Add(1)
+			serveJSON(w, key.jwks())
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	issuer := server.URL + testIssuerPath
+	for _, invalid := range [][]string{nil, {testClientID, ""}, {testClientID, testClientID}} {
+		if _, err := NewVerifierForClients(t.Context(), issuer, testResource, invalid, server.Client()); err == nil {
+			t.Fatalf("accepted invalid OAuth client configuration %v", invalid)
+		}
+	}
+	if count := discoveries.Load(); count != 0 {
+		t.Fatalf("expected invalid configuration to fail before discovery, got %d requests", count)
+	}
+
+	clientIDs := []string{testClientID, secondClientID}
+	verifier, err := NewVerifierForClients(t.Context(), issuer, testResource, clientIDs, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientIDs[1] = unknownClientID
+	for _, tt := range []struct {
+		clientID string
+		scopes   []string
+	}{
+		{testClientID, []string{ScopeRead, ScopeWrite}},
+		{secondClientID, []string{ScopeRead}},
+	} {
+		claims := testClaims(issuer)
+		claims["azp"] = tt.clientID
+		claims["scope"] = strings.Join(tt.scopes, " ")
+		principal, err := verifier.Verify(t.Context(), key.jwt(t, claims, "RS256"))
+		want := Principal{Issuer: issuer, Subject: "synthetic-subject", ClientID: tt.clientID, Scopes: tt.scopes}
+		if err != nil || !reflect.DeepEqual(principal, want) {
+			t.Fatalf("client %q: principal=%+v err=%v, want %+v", tt.clientID, principal, err, want)
+		}
+	}
+	if count := discoveries.Load(); count != 1 {
+		t.Fatalf("expected shared issuer discovery, got %d requests", count)
+	}
+	if count := keyRequests.Load(); count != 1 {
+		t.Fatalf("expected shared signing keys, got %d requests", count)
+	}
+
+	claims := testClaims(issuer)
+	claims["azp"] = unknownClientID
+	claims["AZP"] = secondClientID
+	requireInvalidToken(t, verifier, key.jwt(t, claims, "RS256"))
+
+	claims = testClaims(issuer)
+	claims["azp"] = secondClientID
+	claims["scope"] = "meals:read\tmeals:write"
+	requireInvalidToken(t, verifier, key.jwt(t, claims, "RS256"))
+
+	claims = testClaims(issuer)
+	claims["azp"] = secondClientID
+	claims["aud"] = aliceResource
+	requireInvalidToken(t, verifier, key.jwt(t, claims, "RS256"))
+
+	aliceVerifier, err := NewAliceVerifier(t.Context(), issuer, aliceResource, aliceClientID, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireInvalidToken(t, aliceVerifier, key.jwt(t, claims, "RS256"))
+	claims["azp"] = aliceClientID
+	claims["scope"] = "habits:write"
+	principal, err := aliceVerifier.Verify(t.Context(), key.jwt(t, claims, "RS256"))
+	if err != nil || principal.ClientID != aliceClientID {
+		t.Fatalf("Alice token: principal=%+v err=%v", principal, err)
+	}
+	claims["aud"] = testResource
+	requireInvalidToken(t, verifier, key.jwt(t, claims, "RS256"))
+}
+
 func requireInvalidToken(t *testing.T, verifier *Verifier, token string) {
 	t.Helper()
 	principal, err := verifier.Verify(t.Context(), token)

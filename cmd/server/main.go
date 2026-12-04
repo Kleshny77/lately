@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -36,6 +37,7 @@ const (
 	mcpWriteHashSetting           = "DAILY_MCP_WRITE_TOKEN_SHA256"
 	mcpOAuthResourceSetting       = "DAILY_MCP_OAUTH_RESOURCE_URL"
 	mcpOAuthClientSetting         = "DAILY_MCP_OAUTH_CLIENT_ID"
+	mcpOAuthAdditionalSetting     = "DAILY_MCP_OAUTH_ADDITIONAL_CLIENT_IDS"
 	mcpOAuthSubjectSetting        = "DAILY_MCP_OAUTH_SUBJECT"
 	webOriginSetting              = "DAILY_WEB_ORIGIN"
 	openFoodFactsUserAgentSetting = "DAILY_OPEN_FOOD_FACTS_USER_AGENT"
@@ -98,7 +100,8 @@ func run() error {
 	mcpResource, mcpClientID := os.Getenv(mcpOAuthResourceSetting), os.Getenv(mcpOAuthClientSetting)
 	mcpSubject := os.Getenv(mcpOAuthSubjectSetting)
 	appClientID := os.Getenv("DAILY_OIDC_CLIENT_ID")
-	if err := validateMCPOAuthSettings(authMode, mcpResource, mcpClientID, appClientID, mcpSubject); err != nil {
+	mcpClientIDs, err := configuredMCPOAuthClientIDs(authMode, mcpResource, mcpClientID, os.Getenv(mcpOAuthAdditionalSetting), appClientID, mcpSubject)
+	if err != nil {
 		return err
 	}
 	webOrigin, err := mcpauth.ParseWebOrigin(os.Getenv(webOriginSetting))
@@ -110,7 +113,7 @@ func run() error {
 		Issuer: issuer, Resource: os.Getenv(aliceOAuthResourceSetting),
 		ClientID: os.Getenv(aliceOAuthClientSetting), SkillID: os.Getenv(aliceSkillSetting),
 	}
-	if err := validateAliceSettings(authMode, aliceBinding, appClientID, mcpClientID); err != nil {
+	if err := validateAliceSettings(authMode, aliceBinding, appClientID, mcpClientIDs...); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -121,7 +124,7 @@ func run() error {
 	}
 	var mcpVerifier *mcpauth.Verifier
 	if mcpResource != "" {
-		mcpVerifier, err = mcpauth.NewVerifier(ctx, issuer, mcpResource, mcpClientID, nil)
+		mcpVerifier, err = mcpauth.NewVerifierForClients(ctx, issuer, mcpResource, mcpClientIDs, nil)
 		if err != nil {
 			return err
 		}
@@ -205,6 +208,15 @@ func run() error {
 			mux.Handle(httpapi.MCPDiaryGrantPath, httpapi.NewMCPDiaryGrantManagementHandler(sessions, binding, grants))
 			mux.Handle(httpapi.MCPHabitsGrantPath, httpapi.NewMCPHabitsGrantManagementHandler(sessions, binding, grants))
 			mux.Handle(httpapi.MCPWeightGrantPath, httpapi.NewMCPWeightGrantManagementHandler(sessions, binding, grants))
+			bindings := make(map[string]mcpauth.GrantBinding, len(mcpClientIDs))
+			for _, clientID := range mcpClientIDs {
+				clientBinding := binding
+				clientBinding.ClientID = clientID
+				bindings[clientID] = clientBinding
+			}
+			connectionManagement := httpapi.NewMCPConnectionManagementHandler(sessions, bindings, grants)
+			mux.Handle(httpapi.MCPConnectionGrantPath, connectionManagement)
+			mux.Handle(httpapi.MCPConnectionDiaryGrantPath, connectionManagement)
 		}
 		oauthMCP, err := httpapi.NewOAuthMCPHandlerWithOptions(store, mcpResource, issuer, mcpVerifier, resolver, httpapi.OAuthMCPOptions{
 			DiaryStore: diaryStore, HabitStore: habitStore, WeightStore: weightStore, WebOrigin: webOrigin,
@@ -267,29 +279,51 @@ func (r ownerGrantResolver) Resolve(ctx context.Context, resource string, princi
 	return r.store.Resolve(ctx, resource, principal)
 }
 
-func validateMCPOAuthSettings(authMode, resource, clientID, appClientID, subject string) error {
-	if resource == "" && clientID == "" {
-		if subject != "" {
-			return fmt.Errorf("%s requires the MCP OAuth profile", mcpOAuthSubjectSetting)
+func configuredMCPOAuthClientIDs(authMode, resource, primaryClientID, additionalClientIDs, appClientID, subject string) ([]string, error) {
+	if resource == "" && primaryClientID == "" {
+		if additionalClientIDs != "" {
+			return nil, fmt.Errorf("%s requires the MCP OAuth profile", mcpOAuthAdditionalSetting)
 		}
-		return nil
+		if subject != "" {
+			return nil, fmt.Errorf("%s requires the MCP OAuth profile", mcpOAuthSubjectSetting)
+		}
+		return nil, nil
 	}
 	if authMode != "oidc" {
-		return fmt.Errorf("%s and %s require OIDC authentication", mcpOAuthResourceSetting, mcpOAuthClientSetting)
+		return nil, fmt.Errorf("%s and %s require OIDC authentication", mcpOAuthResourceSetting, mcpOAuthClientSetting)
 	}
-	if resource == "" || clientID == "" {
-		return fmt.Errorf("set both %s and %s", mcpOAuthResourceSetting, mcpOAuthClientSetting)
+	if resource == "" || primaryClientID == "" {
+		return nil, fmt.Errorf("set both %s and %s", mcpOAuthResourceSetting, mcpOAuthClientSetting)
 	}
 	if _, err := mcpauth.ParseResourceURL(resource); err != nil {
-		return fmt.Errorf("%s: %w", mcpOAuthResourceSetting, err)
+		return nil, fmt.Errorf("%s: %w", mcpOAuthResourceSetting, err)
 	}
-	if strings.TrimSpace(clientID) != clientID || clientID == appClientID {
-		return fmt.Errorf("%s must name a separate OAuth client", mcpOAuthClientSetting)
+	if !mcpauth.ValidOAuthClientID(primaryClientID) || primaryClientID == appClientID {
+		return nil, fmt.Errorf("%s must name a valid separate OAuth client", mcpOAuthClientSetting)
 	}
 	if subject != "" && !mcpauth.ValidGrantSubject(subject) {
-		return fmt.Errorf("%s must be a valid OAuth subject", mcpOAuthSubjectSetting)
+		return nil, fmt.Errorf("%s must be a valid OAuth subject", mcpOAuthSubjectSetting)
 	}
-	return nil
+
+	clientIDs := []string{primaryClientID}
+	if additionalClientIDs == "" {
+		return clientIDs, nil
+	}
+	var additional []string
+	if err := json.Unmarshal([]byte(additionalClientIDs), &additional); err != nil || additional == nil {
+		return nil, fmt.Errorf("%s must be a JSON array of OAuth client IDs", mcpOAuthAdditionalSetting)
+	}
+	seen := map[string]struct{}{primaryClientID: {}, appClientID: {}}
+	for _, clientID := range additional {
+		if !mcpauth.ValidOAuthClientID(clientID) {
+			return nil, fmt.Errorf("%s must contain valid OAuth client IDs", mcpOAuthAdditionalSetting)
+		}
+		if _, exists := seen[clientID]; exists {
+			return nil, fmt.Errorf("%s must contain distinct OAuth client IDs separate from the primary and app clients", mcpOAuthAdditionalSetting)
+		}
+		seen[clientID] = struct{}{}
+	}
+	return append(clientIDs, additional...), nil
 }
 
 func loadInventoryLocation(name string) (*time.Location, error) {
