@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -58,7 +59,7 @@ func TestLocalMCPTokenHash(t *testing.T) {
 	}
 }
 
-func TestValidateMCPOAuthSettings(t *testing.T) {
+func TestConfiguredMCPOAuthClientIDs(t *testing.T) {
 	const resource = "https://mcp.example.test/mcp"
 	const appClient = "lately-app"
 	const oauthClient = "lately-claude"
@@ -84,11 +85,62 @@ func TestValidateMCPOAuthSettings(t *testing.T) {
 		{"whitespace disallowed", "oidc", resource, " " + oauthClient, "", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateMCPOAuthSettings(tt.mode, tt.resource, tt.clientID, appClient, tt.subject)
+			clientIDs, err := configuredMCPOAuthClientIDs(tt.mode, tt.resource, tt.clientID, "", appClient, tt.subject)
 			if (err != nil) != tt.wantError {
-				t.Fatalf("validateMCPOAuthSettings() error = %v, want error = %t", err, tt.wantError)
+				t.Fatalf("configuredMCPOAuthClientIDs() error = %v, want error = %t", err, tt.wantError)
+			}
+			if err == nil && tt.clientID != "" && !slices.Equal(clientIDs, []string{tt.clientID}) {
+				t.Fatalf("expected just the primary client ID, got %v", clientIDs)
+			}
+			if (err != nil || tt.clientID == "") && len(clientIDs) != 0 {
+				t.Fatalf("expected no registered clients, got %v", clientIDs)
 			}
 		})
+	}
+}
+
+func TestConfiguredAdditionalMCPOAuthClientIDs(t *testing.T) {
+	const resource = "https://mcp.example.test/mcp"
+	const primary = "primary-client"
+	const app = "app-client"
+	for _, tt := range []struct {
+		name, setting string
+		want          []string
+	}{
+		{name: "empty list", setting: `[]`, want: []string{primary}},
+		{name: "registered IDs", setting: `["other/client,+%", "branch-client"]`, want: []string{primary, "other/client,+%", "branch-client"}},
+		{name: "wrong list type", setting: `"client"`},
+		{name: "malformed JSON", setting: `["other"`},
+		{name: "second JSON value", setting: `["other"] []`},
+		{name: "null array", setting: `null`},
+		{name: "null item", setting: `[null]`},
+		{name: "numeric item", setting: `[1]`},
+		{name: "empty item", setting: `[""]`},
+		{name: "whitespace in item", setting: `["other client"]`},
+		{name: "unicode item", setting: `["отдельный-клиент"]`},
+		{name: "duplicate item", setting: `["other","other"]`},
+		{name: "decoded duplicate", setting: `["other","\u006fther"]`},
+		{name: "primary overlap", setting: `["primary-client"]`},
+		{name: "app overlap", setting: `["app-client"]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := configuredMCPOAuthClientIDs("oidc", resource, primary, tt.setting, app, "")
+			if tt.want == nil {
+				if got != nil || err == nil || !strings.Contains(err.Error(), mcpOAuthAdditionalSetting) {
+					t.Fatalf("expected additional client configuration error, got clients=%v error=%v", got, err)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(got, tt.want) {
+				t.Fatalf("clients=%v error=%v, want %v", got, err, tt.want)
+			}
+		})
+	}
+	for _, mode := range []string{"oidc", "development"} {
+		got, err := configuredMCPOAuthClientIDs(mode, "", "", `["other"]`, app, "")
+		if got != nil || err == nil || !strings.Contains(err.Error(), mcpOAuthAdditionalSetting) {
+			t.Fatalf("expected additional clients to require OAuth MCP in %s, got clients=%v error=%v", mode, got, err)
+		}
 	}
 }
 

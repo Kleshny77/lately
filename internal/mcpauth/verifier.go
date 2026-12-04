@@ -33,7 +33,7 @@ type Verifier struct {
 	tokenVerifier *oidc.IDTokenVerifier
 	issuer        string
 	resource      string
-	clientID      string
+	clientIDs     map[string]struct{}
 }
 
 // ParseResourceURL validates the canonical OAuth audience used by the MCP endpoint.
@@ -71,15 +71,20 @@ func ValidOAuthClientID(clientID string) bool { return validIdentifier(clientID)
 // NewVerifier discovers the configured issuer's HTTPS keys. A supplied HTTP client
 // contributes its trusted transport, while the verifier sets request bounds and redirect policy.
 func NewVerifier(ctx context.Context, issuer, resource, clientID string, client *http.Client) (*Verifier, error) {
-	return newVerifier(ctx, issuer, resource, clientID, "/mcp", "MCP", client)
+	return NewVerifierForClients(ctx, issuer, resource, []string{clientID}, client)
+}
+
+// NewVerifierForClients verifies tokens from registered clients against one issuer and resource.
+func NewVerifierForClients(ctx context.Context, issuer, resource string, clientIDs []string, client *http.Client) (*Verifier, error) {
+	return newVerifier(ctx, issuer, resource, clientIDs, "/mcp", "MCP", client)
 }
 
 // NewAliceVerifier uses a separate client and audience with the same access-token checks.
 func NewAliceVerifier(ctx context.Context, issuer, resource, clientID string, client *http.Client) (*Verifier, error) {
-	return newVerifier(ctx, issuer, resource, clientID, "/alice/webhook", "Alice", client)
+	return newVerifier(ctx, issuer, resource, []string{clientID}, "/alice/webhook", "Alice", client)
 }
 
-func newVerifier(ctx context.Context, issuer, resource, clientID, path, profile string, client *http.Client) (*Verifier, error) {
+func newVerifier(ctx context.Context, issuer, resource string, clientIDs []string, path, profile string, client *http.Client) (*Verifier, error) {
 	issuerURL, err := parseHTTPSEndpoint(issuer)
 	if err != nil {
 		return nil, errors.New(profile + " OAuth issuer must be an HTTPS URL")
@@ -87,8 +92,18 @@ func newVerifier(ctx context.Context, issuer, resource, clientID, path, profile 
 	if _, err := parseResourceURL(resource, path, profile); err != nil {
 		return nil, err
 	}
-	if !validIdentifier(clientID) {
-		return nil, errors.New("invalid " + profile + " OAuth client ID")
+	if len(clientIDs) == 0 {
+		return nil, errors.New("no " + profile + " OAuth client IDs configured")
+	}
+	registeredClients := make(map[string]struct{}, len(clientIDs))
+	for _, clientID := range clientIDs {
+		if !ValidOAuthClientID(clientID) {
+			return nil, errors.New("invalid " + profile + " OAuth client ID")
+		}
+		if _, exists := registeredClients[clientID]; exists {
+			return nil, errors.New("duplicate " + profile + " OAuth client ID")
+		}
+		registeredClients[clientID] = struct{}{}
 	}
 
 	providerClient := newProviderClient(client)
@@ -114,7 +129,7 @@ func newVerifier(ctx context.Context, issuer, resource, clientID, path, profile 
 		ClientID:             resource,
 		SupportedSigningAlgs: []string{oidc.RS256},
 	})
-	return &Verifier{tokenVerifier: verifier, issuer: issuer, resource: resource, clientID: clientID}, nil
+	return &Verifier{tokenVerifier: verifier, issuer: issuer, resource: resource, clientIDs: registeredClients}, nil
 }
 
 func (v *Verifier) Verify(ctx context.Context, token string) (Principal, error) {
@@ -149,8 +164,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Principal, error) 
 			}
 		}
 	}
-	if issuer != v.issuer || !validIdentifier(subject) ||
-		tokenType != "Bearer" || clientID != v.clientID {
+	_, clientRegistered := v.clientIDs[clientID]
+	if issuer != v.issuer || !validIdentifier(subject) || tokenType != "Bearer" || !clientRegistered {
 		return Principal{}, ErrInvalidToken
 	}
 

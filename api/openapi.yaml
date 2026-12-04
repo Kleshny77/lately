@@ -331,6 +331,130 @@ paths:
           description: Маршрут выключен.
         '503':
           $ref: '#/components/responses/MCPGrantUnavailable'
+  /v1/mcp/connections/grant:
+    description: Доступен, когда для OAuth-профиля MCP настроен владелец.
+    parameters:
+      - $ref: '#/components/parameters/MCPConnectionClientId'
+    put:
+      operationId: setMCPConnectionGrant
+      summary: Назначить или сузить базовый доступ выбранного MCP-подключения
+      description: Владелец назначает права выбранного клиента сессией приложения. Действующие права можно сохранить или сузить.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 1 КиБ.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPGrantScopes'
+      responses:
+        '200':
+          description: Назначенные права выбранного подключения.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPGrantScopes'
+        '400':
+          description: Некорректные параметры, JSON или права.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
+    delete:
+      operationId: revokeMCPConnectionGrant
+      summary: Отозвать доступ выбранного MCP-подключения
+      description: |
+        Отзыв выбранного подключения действует со следующего запроса. Повторный отзыв допустим.
+        Для повторной выдачи понадобится новый OAuth client ID. Отправьте пустое тело.
+      responses:
+        '204':
+          description: Доступ выбранного подключения отозван.
+        '400':
+          description: Некорректные параметры или непустое тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
+  /v1/mcp/connections/diary:
+    description: Доступен, когда для OAuth-профиля MCP настроен владелец.
+    parameters:
+      - $ref: '#/components/parameters/MCPConnectionClientId'
+    get:
+      operationId: getMCPConnectionDiaryGrant
+      summary: Прочитать уровень доступа выбранного MCP-подключения к дневнику
+      description: Возвращает уровень действующего разрешения по сессии владельца. Отправьте пустое тело.
+      responses:
+        '200':
+          description: Сохранённый уровень доступа к дневнику.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPDiaryGrantAccess'
+        '400':
+          description: Некорректные параметры или непустое тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
+    put:
+      operationId: setMCPConnectionDiaryGrant
+      summary: Изменить уровень доступа выбранного MCP-подключения к дневнику
+      description: |
+        Владелец меняет уровень действующего разрешения своей сессией приложения.
+        События доступны с правом OAuth `diary:read` на уровнях `events` и `transcript`.
+        Исходный текст требует уровня `transcript` и обоих прав OAuth,
+        `diary:read` и `diary:transcript:read`. Уровень `off` закрывает доступ к дневнику.
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 1 КиБ с одним полем `access`.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPDiaryGrantAccess'
+      responses:
+        '200':
+          description: Сохранённый уровень доступа к дневнику.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPDiaryGrantAccess'
+        '400':
+          description: Некорректные параметры, JSON или уровень доступа.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
   /v1/mcp/grant/habits:
     description: Доступен, когда для OAuth-профиля MCP настроен владелец.
     get:
@@ -3264,6 +3388,14 @@ components:
       bearerFormat: JWT
       description: OAuth access token для отдельного клиента Алисы и точного audience webhook со scope `alice:invoke`. Для отметки привычки требуется также `alice:habits:write`.
   parameters:
+    MCPConnectionClientId:
+      name: client_id
+      in: query
+      required: true
+      description: Укажите ID OAuth-клиента один раз. Другие параметры не допускаются. Если клиент отсутствует в конфигурации сервера, операция вернёт 403.
+      schema:
+        type: string
+        minLength: 1
     MealId:
       name: id
       in: path
