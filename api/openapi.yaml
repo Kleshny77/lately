@@ -3414,6 +3414,44 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/nutrition/report/{date}:
+    parameters:
+      - name: date
+        in: path
+        required: true
+        description: Последняя календарная дата отчёта включительно.
+        schema:
+          $ref: '#/components/schemas/CalendarDate'
+      - name: days
+        in: query
+        required: true
+        description: Единственный параметр запроса. Передайте 7 или 30.
+        schema: {type: integer, enum: [7, 30]}
+    get:
+      operationId: getNutrientReport
+      summary: Получить нутриенты по дням за 7 или 30 календарных дат
+      responses:
+        '200':
+          description: Отчёт по действующим записям аккаунта, включая календарные даты без записей.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NutrientReport'
+        '400':
+          description: Некорректный период, дата или начало периода раньше 0001-01-01.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              examples:
+                days:
+                  value: {code: invalid_request, field: days}
+                date:
+                  value: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
 components:
   headers:
     StockLotLocation:
@@ -5349,6 +5387,73 @@ components:
         total_protein_mg:
           $ref: '#/components/schemas/HouseholdAmountRange'
           description: Сумма известного белка и оценочных вкладов в миллиграммах.
+    NutrientReport:
+      type: object
+      required: [from, to, days]
+      additionalProperties: false
+      properties:
+        from:
+          $ref: '#/components/schemas/CalendarDate'
+        to:
+          $ref: '#/components/schemas/CalendarDate'
+        days:
+          type: array
+          description: Календарные даты окна в порядке возрастания.
+          oneOf:
+            - {minItems: 7, maxItems: 7}
+            - {minItems: 30, maxItems: 30}
+          items:
+            $ref: '#/components/schemas/NutrientReportDay'
+    NutrientReportDay:
+      type: object
+      required: [date, meal_count, meals_with_energy, known_energy_kcal, meals_with_protein, meals_with_estimated_protein, known_protein_mg, nutrients]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/date'
+        meal_count:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/meal_count'
+        meals_with_energy:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/meals_with_energy'
+        known_energy_kcal:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/known_energy_kcal'
+        meals_with_protein:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/meals_with_protein'
+        meals_with_estimated_protein:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/meals_with_estimated_protein'
+        known_protein_mg:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/known_protein_mg'
+        estimated_protein_mg:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/estimated_protein_mg'
+        total_protein_mg:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/total_protein_mg'
+        nutrients:
+          type: array
+          description: Дополнительные нутриенты с вычислимым вкладом, в порядке кодов. Пустой массив означает отсутствие таких значений.
+          items:
+            $ref: '#/components/schemas/NutrientReportAmount'
+    NutrientReportAmount:
+      type: object
+      required: [nutrient_code, known_amount_g, meals_with_amount]
+      additionalProperties: false
+      properties:
+        nutrient_code:
+          type: string
+          pattern: '^[a-z][a-z0-9_]{0,63}$'
+          examples: [fiber, iron]
+        known_amount_g:
+          type: string
+          pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,12})?$'
+          description: |
+            Сумма известных вкладов в граммах из закреплённых версий состава и измеренных порций.
+            Жиры и углеводы округляются до шести десятичных знаков на порцию, остальные значения до двенадцати.
+            Строка "0" означает известную нулевую сумму после округления.
+          examples: ['0', '6.5', '0.003']
+        meals_with_amount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Число записей, которые вошли в сумму, включая известный нулевой вклад.
     InvalidRequestError:
       type: object
       required: [code, field]
@@ -5367,6 +5472,7 @@ components:
             - group_by
             - name
             - date
+            - days
             - id
             - start_date
             - parts
