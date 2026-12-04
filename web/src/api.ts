@@ -198,19 +198,41 @@ async function readDiaryAccessResponse(response: Response): Promise<DiaryAccess 
   throw new Error("Invalid diary access response");
 }
 
-const diaryAccessPath = "/v1/mcp/grant/diary";
+export async function getMCPConnectionIds(session: Session, signal: AbortSignal): Promise<string[]> {
+  const response = await request("/v1/mcp/connections", [200, 403, 404], { headers: bearer(session), signal });
+  if (response.status === 403 || response.status === 404) return [];
 
-export async function getDiaryAccess(session: Session, signal: AbortSignal): Promise<DiaryAccess | null> {
-  const response = await request(diaryAccessPath, [200, 403, 404], { headers: bearer(session), signal });
+  const data: unknown = await response.json();
+  if (!object(data) || Object.keys(data).length !== 1 || !Array.isArray(data.connections)) {
+    throw new Error("Invalid MCP connections response");
+  }
+  const clientIds = new Set<string>();
+  for (const connection of data.connections) {
+    if (!object(connection) || Object.keys(connection).length !== 1 || typeof connection.client_id !== "string" ||
+        connection.client_id.length === 0 || /[^!-~]/.test(connection.client_id) || clientIds.has(connection.client_id)) {
+      throw new Error("Invalid MCP connection response");
+    }
+    clientIds.add(connection.client_id);
+  }
+  return [...clientIds];
+}
+
+function diaryAccessPath(clientId: string): string {
+  return "/v1/mcp/connections/diary?" + new URLSearchParams({ client_id: clientId });
+}
+
+export async function getDiaryAccess(session: Session, clientId: string, signal: AbortSignal): Promise<DiaryAccess | null> {
+  const response = await request(diaryAccessPath(clientId), [200, 403, 404], { headers: bearer(session), signal });
   return readDiaryAccessResponse(response);
 }
 
 export async function setDiaryAccess(
   session: Session,
+  clientId: string,
   access: DiaryAccess,
   signal: AbortSignal,
 ): Promise<DiaryAccess | null> {
-  const response = await request(diaryAccessPath, [200, 403, 404], {
+  const response = await request(diaryAccessPath(clientId), [200, 403, 404], {
     method: "PUT",
     headers: { ...bearer(session), "Content-Type": "application/json" },
     body: JSON.stringify({ access }),

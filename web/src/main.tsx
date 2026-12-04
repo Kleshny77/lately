@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  correctPortion, getDiaryAccess, getHistory, getLatestWeight, getMeal, mealIdFromFragment, revokeSession,
+  correctPortion, getDiaryAccess, getHistory, getLatestWeight, getMCPConnectionIds, getMeal, mealIdFromFragment, revokeSession,
   SessionRequired, setDiaryAccess, signIn, validCorrectionRevision, validPortionGrams,
 } from "./api";
 import type { DiaryAccess, Meal, PortionCorrection, Session, WeightMeasurement } from "./api";
@@ -43,8 +43,9 @@ type DiarySettings =
   | { kind: "unavailable" }
   | { kind: "ready"; confirmed: DiaryAccess; selected: DiaryAccess; saving: boolean; notice?: "saved" | "reloaded" };
 
-type ConnectionsScreen = { kind: "connections"; session: Session; settings: DiarySettings };
-type ReadyConnections = ConnectionsScreen & { settings: Extract<DiarySettings, { kind: "ready" }> };
+type ConnectionSelection = { clientIds: string[]; clientId: string };
+type ConnectionsScreen = { kind: "connections"; session: Session; selection: ConnectionSelection | null; settings: DiarySettings };
+type ReadyConnections = ConnectionsScreen & { selection: ConnectionSelection; settings: ReadyDiarySettings };
 
 const correctionTimeoutMs = 20_000;
 const diarySettingsTimeoutMs = 20_000;
@@ -200,16 +201,40 @@ function App() {
     }
   }
 
-  async function loadConnections(session: Session, afterSave = false) {
+  async function loadConnections(session: Session) {
     const signal = startRequest();
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(diarySettingsTimeoutMs)]);
-    setScreen({ kind: "connections", session, settings: { kind: "loading", afterSave } });
+    setScreen({ kind: "connections", session, selection: null, settings: { kind: "loading", afterSave: false } });
     try {
-      const confirmed = await getDiaryAccess(session, requestSignal);
+      const clientIds = await getMCPConnectionIds(session, requestSignal);
+      requestSignal.throwIfAborted();
+      const clientId = clientIds[0];
+      if (clientId === undefined) {
+        setScreen({ kind: "connections", session, selection: null, settings: { kind: "unavailable" } });
+      } else {
+        void loadDiarySettings(session, { clientIds, clientId });
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof SessionRequired) {
+        endExpiredSession();
+      } else {
+        setScreen({ kind: "connections", session, selection: null, settings: { kind: "error", afterSave: false } });
+      }
+    }
+  }
+
+  async function loadDiarySettings(session: Session, selection: ConnectionSelection, afterSave = false) {
+    const signal = startRequest();
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(diarySettingsTimeoutMs)]);
+    setScreen({ kind: "connections", session, selection, settings: { kind: "loading", afterSave } });
+    try {
+      const confirmed = await getDiaryAccess(session, selection.clientId, requestSignal);
       requestSignal.throwIfAborted();
       setScreen({
         kind: "connections",
         session,
+        selection,
         settings: confirmed === null
           ? { kind: "unavailable" }
           : { kind: "ready", confirmed, selected: confirmed, saving: false, notice: afterSave ? "reloaded" : undefined },
@@ -219,7 +244,7 @@ function App() {
       if (error instanceof SessionRequired) {
         endExpiredSession();
       } else {
-        setScreen({ kind: "connections", session, settings: { kind: "error", afterSave } });
+        setScreen({ kind: "connections", session, selection, settings: { kind: "error", afterSave } });
       }
     }
   }
@@ -244,13 +269,13 @@ function App() {
 
   async function saveDiaryAccess(event: FormEvent<HTMLFormElement>, connections: ReadyConnections) {
     event.preventDefault();
-    const { session, settings } = connections;
+    const { session, selection, settings } = connections;
     if (settings.saving || settings.confirmed === settings.selected) return;
     const signal = startRequest();
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(diarySettingsTimeoutMs)]);
     setScreen({ ...connections, settings: { ...settings, saving: true, notice: undefined } });
     try {
-      const confirmed = await setDiaryAccess(session, settings.selected, requestSignal);
+      const confirmed = await setDiaryAccess(session, selection.clientId, settings.selected, requestSignal);
       requestSignal.throwIfAborted();
       if (confirmed !== null) {
         setScreen({ ...connections, settings: { kind: "ready", confirmed, selected: confirmed, saving: false, notice: "saved" } });
@@ -263,7 +288,7 @@ function App() {
         return;
       }
     }
-    void loadConnections(session, true);
+    void loadDiarySettings(session, selection, true);
   }
 
   async function submitLogin(event: FormEvent<HTMLFormElement>) {
@@ -355,10 +380,20 @@ function App() {
         <>
           <DiaryConnectionSettings
             settings={screen.settings}
+            selection={screen.selection}
             onClose={() => void openPage(screen.session, null)}
-            onReload={(afterSave) => void loadConnections(screen.session, afterSave)}
+            onReload={(afterSave) => screen.selection === null
+              ? void loadConnections(screen.session)
+              : void loadDiarySettings(screen.session, screen.selection, afterSave)}
+            onSelect={(clientId) => {
+              if (screen.selection && clientId !== screen.selection.clientId) {
+                void loadDiarySettings(screen.session, { ...screen.selection, clientId });
+              }
+            }}
             onChange={(settings, selected) => setScreen({ ...screen, settings: { ...settings, selected, notice: undefined } })}
-            onSave={(event, settings) => void saveDiaryAccess(event, { ...screen, settings })}
+            onSave={(event, settings) => {
+              if (screen.selection) void saveDiaryAccess(event, { ...screen, selection: screen.selection, settings });
+            }}
           />
           <ConnectionReadSettings access="habit" session={screen.session} onSessionExpired={endExpiredSession} />
           <ConnectionReadSettings access="weight" session={screen.session} onSessionExpired={endExpiredSession} />
@@ -440,21 +475,37 @@ type ReadyDiarySettings = Extract<DiarySettings, { kind: "ready" }>;
 
 type DiaryConnectionSettingsProps = {
   settings: DiarySettings;
+  selection: ConnectionSelection | null;
   onClose: () => void;
   onReload: (afterSave: boolean) => void;
+  onSelect: (clientId: string) => void;
   onChange: (settings: ReadyDiarySettings, access: DiaryAccess) => void;
   onSave: (event: FormEvent<HTMLFormElement>, settings: ReadyDiarySettings) => void;
 };
 
-function DiaryConnectionSettings({ settings, onClose, onReload, onChange, onSave }: DiaryConnectionSettingsProps) {
+function DiaryConnectionSettings({ settings, selection, onClose, onReload, onSelect, onChange, onSave }: DiaryConnectionSettingsProps) {
+  const saving = (settings.kind === "ready" && settings.saving) || (settings.kind === "loading" && settings.afterSave);
   return (
     <section aria-labelledby="page-title">
       <button type="button" onClick={onClose}>К истории</button>
-      {settings.kind === "loading" && <p role="status">{settings.afterSave ? "Перечитываем уровень…" : "Загрузка доступа…"}</p>}
+      {selection && selection.clientIds.length > 1 && (
+        <p>
+          <label htmlFor="diary-connection">Подключение для дневника</label>
+          <select id="diary-connection" className="connection-select" value={selection.clientId} disabled={saving}
+            onChange={(event) => onSelect(event.currentTarget.value)}>
+            {selection.clientIds.map((clientId) => <option key={clientId} value={clientId}>{clientId}</option>)}
+          </select>
+        </p>
+      )}
+      {settings.kind === "loading" && (
+        <p role="status">
+          {settings.afterSave ? "Перечитываем уровень…" : selection ? "Загрузка доступа…" : "Загрузка подключений…"}
+        </p>
+      )}
       {settings.kind === "unavailable" && <p>Настройка доступа к дневнику недоступна.</p>}
       {settings.kind === "error" && (
         <>
-          <p role="alert">Не удалось загрузить текущий уровень доступа.</p>
+          <p role="alert">{selection ? "Не удалось загрузить текущий уровень доступа." : "Не удалось загрузить подключения."}</p>
           <button type="button" onClick={() => onReload(settings.afterSave)}>Повторить</button>
         </>
       )}

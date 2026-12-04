@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  correctPortion, getDiaryAccess, getHabitAccess, getHistory, getLatestWeight, getMeal, getMealExport, mealIdFromFragment,
-  getWeightAccess, revokeSession, SessionRequired, setDiaryAccess, setHabitAccess, setWeightAccess,
+  correctPortion, getDiaryAccess, getHabitAccess, getHistory, getLatestWeight, getMCPConnectionIds, getMeal, getMealExport,
+  getWeightAccess, mealIdFromFragment, revokeSession, SessionRequired, setDiaryAccess, setHabitAccess, setWeightAccess,
   signIn, validCorrectionRevision, validPortionGrams,
 } from "../src/api.ts";
 
@@ -145,7 +145,41 @@ test("downloads only CSV through the authenticated history route", async (t) => 
   ]));
 });
 
-test("reads and explicitly saves only the diary level with the application session", async (t) => {
+test("reads configured MCP connections in order with the application session", async (t) => {
+  const { signal } = new AbortController();
+  const session = { accessToken: token };
+  const mockedFetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    connections: [{ client_id: "z-primary" }, { client_id: "a-secondary/+?#&%=;" }],
+  }));
+  assert.deepEqual(await getMCPConnectionIds(session, signal), ["z-primary", "a-secondary/+?#&%=;"]);
+  assert.deepEqual(mockedFetch.mock.calls[0].arguments, ["/v1/mcp/connections", {
+    cache: "no-store", credentials: "omit", redirect: "error", headers: { Authorization: "Bearer " + token }, signal,
+  }]);
+});
+
+test("distinguishes an unavailable MCP catalog from invalid client lists and expired sessions", async (t) => {
+  const { signal } = new AbortController();
+  const session = { accessToken: token };
+  const replies = [
+    new Response(null, { status: 403 }),
+    new Response(null, { status: 404 }),
+    new Response(null, { status: 401 }),
+    Response.json({ connections: {} }),
+    Response.json({ connections: [{ client_id: "" }] }),
+    Response.json({ connections: [{ client_id: "name\n" }] }),
+    Response.json({ connections: [{ client_id: "same" }, { client_id: "same" }] }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  assert.deepEqual(await getMCPConnectionIds(session, signal), []);
+  assert.deepEqual(await getMCPConnectionIds(session, signal), []);
+  await assert.rejects(getMCPConnectionIds(session, signal), SessionRequired);
+  await assert.rejects(getMCPConnectionIds(session, signal), /Invalid MCP connections response/);
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(getMCPConnectionIds(session, signal), /Invalid MCP connection response/);
+  }
+});
+
+test("reads and explicitly saves the diary level for the selected client", async (t) => {
   const calls = [];
   const replies = ["off", "events", "transcript", "transcript"];
   t.mock.method(globalThis, "fetch", async (path, init) => {
@@ -154,17 +188,20 @@ test("reads and explicitly saves only the diary level with the application sessi
   });
   const { signal } = new AbortController();
   const session = { accessToken: token };
-  assert.equal(await getDiaryAccess(session, signal), "off");
-  assert.equal(await getDiaryAccess(session, signal), "events");
-  assert.equal(await setDiaryAccess(session, "transcript", signal), "transcript");
-  assert.equal(await getDiaryAccess(session, signal), "transcript");
+  const primary = "primary";
+  const secondary = "other/+?#&%=;";
+  assert.equal(await getDiaryAccess(session, primary, signal), "off");
+  assert.equal(await getDiaryAccess(session, secondary, signal), "events");
+  assert.equal(await setDiaryAccess(session, secondary, "transcript", signal), "transcript");
+  assert.equal(await getDiaryAccess(session, secondary, signal), "transcript");
   const common = { cache: "no-store", credentials: "omit", redirect: "error", signal };
   const headers = { Authorization: "Bearer " + token };
-  const read = ["/v1/mcp/grant/diary", { ...common, headers }];
-  assert.deepEqual(calls, [read, read, [
-    "/v1/mcp/grant/diary",
+  const secondaryPath = "/v1/mcp/connections/diary?client_id=other%2F%2B%3F%23%26%25%3D%3B";
+  const readSecondary = [secondaryPath, { ...common, headers }];
+  assert.deepEqual(calls, [["/v1/mcp/connections/diary?client_id=primary", { ...common, headers }], readSecondary, [
+    secondaryPath,
     { ...common, method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: '{"access":"transcript"}' },
-  ], read]);
+  ], readSecondary]);
 });
 
 test("distinguishes inaccessible diary settings from an expired session and an unconfirmed save", async (t) => {
@@ -184,17 +221,18 @@ test("distinguishes inaccessible diary settings from an expired session and an u
   t.mock.method(globalThis, "fetch", async () => replies.shift()());
   const { signal } = new AbortController();
   const session = { accessToken: token };
-  assert.equal(await getDiaryAccess(session, signal), null);
-  assert.equal(await getDiaryAccess(session, signal), null);
-  await assert.rejects(getDiaryAccess(session, signal), SessionRequired);
-  await assert.rejects(getDiaryAccess(session, signal), /Invalid diary access response/);
-  await assert.rejects(getDiaryAccess(session, signal), /Invalid diary access response/);
-  await assert.rejects(getDiaryAccess(session, signal), SyntaxError);
-  await assert.rejects(setDiaryAccess(session, "transcript", signal), /Unexpected saved diary access/);
-  await assert.rejects(setDiaryAccess(session, "transcript", signal), TypeError);
-  assert.equal(await getDiaryAccess(session, signal), "transcript");
-  assert.equal(await setDiaryAccess(session, "off", signal), null);
-  await assert.rejects(setDiaryAccess(session, "off", signal), SessionRequired);
+  const clientId = "secondary";
+  assert.equal(await getDiaryAccess(session, clientId, signal), null);
+  assert.equal(await getDiaryAccess(session, clientId, signal), null);
+  await assert.rejects(getDiaryAccess(session, clientId, signal), SessionRequired);
+  await assert.rejects(getDiaryAccess(session, clientId, signal), /Invalid diary access response/);
+  await assert.rejects(getDiaryAccess(session, clientId, signal), /Invalid diary access response/);
+  await assert.rejects(getDiaryAccess(session, clientId, signal), SyntaxError);
+  await assert.rejects(setDiaryAccess(session, clientId, "transcript", signal), /Unexpected saved diary access/);
+  await assert.rejects(setDiaryAccess(session, clientId, "transcript", signal), TypeError);
+  assert.equal(await getDiaryAccess(session, clientId, signal), "transcript");
+  assert.equal(await setDiaryAccess(session, clientId, "off", signal), null);
+  await assert.rejects(setDiaryAccess(session, clientId, "off", signal), SessionRequired);
 });
 
 const grantSwitches = [

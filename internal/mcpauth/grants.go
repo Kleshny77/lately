@@ -54,6 +54,23 @@ func NewGrantStore(pool *pgxpool.Pool) *GrantStore { return &GrantStore{db: pool
 
 func ValidGrantSubject(subject string) bool { return validIdentifier(subject) }
 
+// CheckOwner verifies the configured identity independently of any grants.
+func (s *GrantStore) CheckOwner(ctx context.Context, accountID, issuer, subject string) error {
+	var exists bool
+	err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM account_identities
+			WHERE account_id = $1 AND issuer = $2 AND subject = $3
+		)`, accountID, issuer, subject).Scan(&exists)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrGrantDenied
+	}
+	return nil
+}
+
 // Set issues a grant for the exact account identity or narrows its live scopes.
 func (s *GrantStore) Set(ctx context.Context, ownerAccountID string, binding GrantBinding, scopes []string) (Grant, error) {
 	read, write, inventoryWrite, err := grantScopes(scopes)
