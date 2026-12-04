@@ -2,7 +2,9 @@ package nutrition
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -31,19 +33,66 @@ type NutrientReportAmount struct {
 	MealsWithAmount int64  `json:"meals_with_amount"`
 }
 
-// NutrientReport reads the calendar summaries and additional weighed nutrients
-// from one snapshot so edits cannot change coverage between the two queries.
-func (s *Store) NutrientReport(ctx context.Context, account, date string, days int) (NutrientReport, error) {
+type NutrientReportRead struct {
+	JSON     string
+	CacheHit bool
+}
+
+// NutrientReport reuses JSON only for the current committed meal cursor.
+func (s *Store) NutrientReport(ctx context.Context, account, date string, days int) (NutrientReportRead, error) {
 	if days != nutritionWeekDays && days != nutritionLongReportDays {
-		return NutrientReport{}, ErrInvalidReportDays
+		return NutrientReportRead{}, ErrInvalidReportDays
 	}
 	from, ok := nutritionWindowStart(date, days)
 	if !ok {
-		return NutrientReport{}, ErrInvalidReportDate
+		return NutrientReportRead{}, ErrInvalidReportDate
 	}
 
+	key := nutrientReportCacheKey{account: account, date: date, days: days}
+	cursor, err := readNutrientReportCursor(ctx, s.db, account)
+	if err != nil {
+		return NutrientReportRead{}, err
+	}
+	if cursor != nil {
+		key.cursor = *cursor
+		if report, hit := s.nutrientReportCache.get(key, time.Now()); hit {
+			return NutrientReportRead{JSON: report, CacheHit: true}, nil
+		}
+	}
+
+	report, snapshotCursor, err := s.readNutrientReport(ctx, account, from, date, days)
+	if err != nil {
+		return NutrientReportRead{}, err
+	}
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		return NutrientReportRead{}, err
+	}
+	data := string(encoded)
+	if snapshotCursor != nil {
+		key.cursor = *snapshotCursor
+		s.nutrientReportCache.put(key, data, time.Now())
+	}
+	return NutrientReportRead{JSON: data}, nil
+}
+
+func readNutrientReportCursor(ctx context.Context, db mealQueryer, account string) (*int64, error) {
+	// An absent account still gets an empty report and never populates the cache.
+	var cursor *int64
+	err := db.QueryRow(ctx, `SELECT (SELECT sync_cursor FROM accounts WHERE id=$1)`, account).Scan(&cursor)
+	return cursor, err
+}
+
+func (s *Store) readNutrientReport(ctx context.Context, account, from, date string, days int) (NutrientReport, *int64, error) {
 	result := NutrientReport{From: from, To: date}
+	var cursor *int64
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		// Match the key to both report queries even if a meal changed after the lookup.
+		var err error
+		cursor, err = readNutrientReportCursor(ctx, tx, account)
+		if err != nil {
+			return err
+		}
 		summaries, err := readCalendarNutritionDays(ctx, tx, account, from, date, days)
 		if err != nil {
 			return err
@@ -63,9 +112,9 @@ func (s *Store) NutrientReport(ctx context.Context, account, date string, days i
 		return nil
 	})
 	if err != nil {
-		return NutrientReport{}, err
+		return NutrientReport{}, nil, err
 	}
-	return result, nil
+	return result, cursor, nil
 }
 
 func readCalendarNutrients(ctx context.Context, tx pgx.Tx, account, from, to string) (map[string][]NutrientReportAmount, error) {

@@ -35,8 +35,12 @@ func TestNutrientReportRequiresSessionAndStrictPeriod(t *testing.T) {
 	handler := NewHandler(nil, testSessions{account: owner})
 	const validEnd = "2024-03-03"
 	for _, accessToken := range []string{"", "invalid-token"} {
-		expectUnauthorized(t, requestWithToken(handler, accessToken, http.MethodGet,
-			nutrientReportTestPath+validEnd+"?days=7", "", ""))
+		response := requestWithToken(handler, accessToken, http.MethodGet,
+			nutrientReportTestPath+validEnd+"?days=7", "", "")
+		expectUnauthorized(t, response)
+		if got := response.Header().Get(nutrientReportCacheHeader); got != "" {
+			t.Fatalf("unauthorized report response had cache status %q", got)
+		}
 	}
 	for _, test := range []struct{ suffix, field string }{
 		{validEnd, "days"},
@@ -57,11 +61,101 @@ func TestNutrientReportRequiresSessionAndStrictPeriod(t *testing.T) {
 		t.Run(test.suffix, func(t *testing.T) {
 			response := request(handler, http.MethodGet, nutrientReportTestPath+test.suffix, "", "")
 			got := decode[apiError](t, response, http.StatusBadRequest)
-			if got.Code != "invalid_request" || got.Field != test.field || response.Header().Get("Cache-Control") != "no-store" {
+			if got.Code != "invalid_request" || got.Field != test.field || response.Header().Get("Cache-Control") != "no-store" ||
+				response.Header().Get(nutrientReportCacheHeader) != "" {
 				t.Fatalf("incorrect report error: %+v %v", got, response.Header())
 			}
 		})
 	}
+}
+
+func TestNutrientReportCacheTracksMealChanges(t *testing.T) {
+	store, _ := openStore(t, testDatabase(t))
+	first := NewHandler(store, testSessions{account: owner})
+	second := NewHandler(store, testSessions{account: "other-account"})
+	const reportDay = "2024-02-29"
+	product := decode[nutrition.Product](t, request(first, http.MethodPost, "/v1/products", "",
+		`{"name":"Тестовая смесь"}`), http.StatusCreated)
+	meal := decode[nutrition.Meal](t, request(first, http.MethodPost, "/v1/meals", "cache-estimate", fmt.Sprintf(`{
+		"name":"Тестовая смесь","date":%q,"grams":150,"product_id":%q,
+		"protein_estimate":{"protein_mg_per_100g":8000,"source_url":"https://example.test/estimate"}
+	}`, reportDay, product.ID)), http.StatusCreated)
+	expectStatus(t, request(second, http.MethodPost, "/v1/meals", "cache-foreign", fmt.Sprintf(`{
+		"name":"Тестовый приём","date":%q,"grams":200,"protein_mg_per_100g":7000
+	}`, reportDay)), http.StatusCreated)
+
+	read := func(client http.Handler, end string, days int, cache string) nutrientReportResponse {
+		t.Helper()
+		path := fmt.Sprintf("%s%s?days=%d", nutrientReportTestPath, end, days)
+		response := request(client, http.MethodGet, path, "", "")
+		got := decode[nutrientReportResponse](t, response, http.StatusOK)
+		if got.To != end || len(got.Days) != days {
+			t.Fatalf("wrong report window for %s: %+v", path, got)
+		}
+		if headers := response.Header(); headers.Get(nutrientReportCacheHeader) != cache ||
+			headers.Get("Cache-Control") != "no-store" || headers.Get("Content-Type") != "application/json" {
+			t.Fatalf("wrong headers for %s with cache %s: %v", path, cache, headers)
+		}
+		return got
+	}
+	initial := read(first, reportDay, 7, "miss")
+	estimate := initial.Days[6]
+	if estimate.MealCount != 1 || string(estimate.KnownProteinMg) != "null" ||
+		!reflect.DeepEqual(estimate.EstimatedProteinMg, &nutrition.AmountRange{Min: 12000, Max: 12000}) {
+		t.Fatalf("wrong initial estimate: %+v", estimate)
+	}
+	if hit := read(first, reportDay, 7, "hit"); !reflect.DeepEqual(initial, hit) {
+		t.Fatalf("cached report differs from initial result: %+v", hit)
+	}
+	read(first, reportDay, 30, "miss")
+	read(first, reportDay, 30, "hit")
+	read(first, "2024-03-01", 7, "miss")
+	read(first, "2024-03-01", 7, "hit")
+	// Each owner has one recorded meal, so the cache must distinguish the accounts independently of the cursor.
+	foreign := read(second, reportDay, 7, "miss").Days[6]
+	if foreign.MealCount != 1 || string(foreign.KnownProteinMg) != "14000" || foreign.EstimatedProteinMg != nil {
+		t.Fatalf("wrong second account report: %+v", foreign)
+	}
+
+	patch := func() {
+		t.Helper()
+		expectStatus(t, request(first, http.MethodPatch, "/v1/meals/"+meal.ID+"/portion", "cache-edit",
+			`{"revision":1,"grams":125}`), http.StatusOK)
+	}
+	patch()
+	edited := read(first, reportDay, 7, "miss")
+	if got := edited.Days[6].EstimatedProteinMg; !reflect.DeepEqual(got, &nutrition.AmountRange{Min: 10000, Max: 10000}) {
+		t.Fatalf("estimate after changing grams = %+v, want 10000 mg", got)
+	}
+	read(first, reportDay, 30, "miss")
+	read(second, reportDay, 7, "hit")
+	patch()
+	if hit := read(first, reportDay, 7, "hit"); !reflect.DeepEqual(edited, hit) {
+		t.Fatalf("replaying the edit changed the cached report: %+v", hit)
+	}
+
+	const confirmedComposition = `{
+		"source_url":"https://example.test/verified-label",
+		"nutrients":[
+			{"nutrient_code":"protein","unit":"g","basis_milli":100000,"basis_unit":"g","amount_milli":12000},
+			{"nutrient_code":"fiber","unit":"g","basis_milli":100000,"basis_unit":"g","amount_milli":4000}
+		]
+	}`
+	expectStatus(t, request(first, http.MethodPost, "/v1/products/"+product.ID+"/composition-versions", "cache-confirm-label",
+		confirmedComposition), http.StatusCreated)
+	confirmed := read(first, reportDay, 7, "miss").Days[6]
+	if string(confirmed.KnownProteinMg) != "15000" || confirmed.EstimatedProteinMg != nil ||
+		!slices.Equal(confirmed.Nutrients, []nutrientReportAmountResponse{{"fiber", "5", 1}}) {
+		t.Fatalf("confirmed composition not reflected in the report: %+v", confirmed)
+	}
+	read(first, reportDay, 7, "hit")
+
+	expectStatus(t, request(first, http.MethodDelete, "/v1/meals/"+meal.ID+"?revision=3", "cache-delete", ""), http.StatusNoContent)
+	deleted := read(first, reportDay, 7, "miss").Days[6]
+	if deleted.MealCount != 0 || string(deleted.KnownProteinMg) != "null" || len(deleted.Nutrients) != 0 {
+		t.Fatalf("deleted meal still contributed to the report: %+v", deleted)
+	}
+	read(first, reportDay, 7, "hit")
 }
 
 func TestNutrientReportUsesActiveMealsAndPinnedCompositions(t *testing.T) {

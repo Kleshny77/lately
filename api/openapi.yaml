@@ -3433,6 +3433,10 @@ paths:
       responses:
         '200':
           description: Отчёт по действующим записям аккаунта, включая календарные даты без записей.
+          headers:
+            X-Nutrient-Report-Cache:
+              description: hit означает чтение из серверного кэша, miss означает новый расчёт.
+              schema: {type: string, enum: [hit, miss]}
           content:
             application/json:
               schema:
