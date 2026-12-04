@@ -17,6 +17,9 @@ from rehearse_attachment_import import attachment_for_rehearsal, rehearse_origin
 DAY = "2000-01-02"
 PURCHASED_AT = DAY + "T00:05:00.123456+03:00"
 PURCHASED_AT_UTC = "2000-01-01T21:05:00.123456Z"
+CONSUMED_AT = DAY + "T01:05:00.654321+03:00"
+CONSUMED_AT_UTC = "2000-01-01T22:05:00.654321Z"
+OTHER_CONSUMED_AT = DAY + "T01:05:00.654322+03:00"
 SOURCE_MEAL_ID = "synthetic-linked-meal"
 PRODUCT = "Тестовый творог"
 MEAL = "Тестовая порция творога"
@@ -55,7 +58,7 @@ def synthetic_export():
         }],
         "nutrition_consumptions": [{
             "id": "consumption", "record_id": SOURCE_MEAL_ID, "product_id": "product", "batch_id": None,
-            "occurred_at": DAY + "T10:00:00+03:00",
+            "occurred_at": CONSUMED_AT,
             "identity_confirmed": 1, "portion_min": 121, "portion_max": 121, "portion_unit": "g",
             "estimates_json": '[{"nutrient_code":"protein","value_min":4.84,"value_max":4.84,"unit":"g"}]',
         }],
@@ -79,12 +82,13 @@ def prepare_plan():
         "protein_g": {"known_count": 1, "sum": "4.84"},
         **{name: {"known_count": 0, "sum": None} for name in ("calories", "fat_g", "carbs_g")},
     }}}, "Дневной итог исходной записи расходится с ожидаемым.")
-    stock, commands = plan(export, PURCHASED_AT)
+    stock, commands = plan(export, PURCHASED_AT, confirmed_consumed_at=CONSUMED_AT)
     expect(stock, {"schema_version": 1, "scope": "all", **STOCK}, "План не сохраняет точный остаток.")
     expect(commands["debit"], {"quantity_milli": STOCK["debited_milli"], "quantity_unit": "g"},
            "План не сохраняет точное списание.")
-    expect(commands["meal"], {"name": MEAL, "date": DAY, "grams": 121, "protein_mg_per_100g": 4000},
-           "План не сохраняет исходную порцию и белок.")
+    expect(commands["meal"], {
+        "name": MEAL, "date": DAY, "grams": 121, "protein_mg_per_100g": 4000, "consumed_at": CONSUMED_AT,
+    }, "План не сохраняет исходную порцию, белок или подтверждённое время.")
     expect(commands["receipt"], {
         "fiscal_identity": {"fn": "00001", "fd": "02", "fp": "03"}, "purchased_at": PURCHASED_AT,
         "store_name": "Тестовый магазин", "items": [{
@@ -128,10 +132,17 @@ def apply_chain(request, token, commands, *, prior=None):
     validate_meal_id(meal.get("id"))
     validate_recorded_at(meal.get("recorded_at"))
     expect(meal, {
-        **commands["meal"], "id": meal["id"], "recorded_at": meal["recorded_at"], "revision": 1, "protein_mg": PROTEIN_MG,
-    }, "Сохранённый приём расходится с исходными порцией, белком или датой.")
+        **commands["meal"], "consumed_at": CONSUMED_AT_UTC,
+        "id": meal["id"], "recorded_at": meal["recorded_at"], "revision": 1, "protein_mg": PROTEIN_MG,
+    }, "Сохранённый приём расходится с исходными порцией, белком, датой или временем.")
     if prior is not None:
         expect(meal, prior["meal"], "Повтор приёма изменил его ID, ревизию или время создания.")
+        same_instant = request("POST", MEAL_PATH, 201, {**meal_body, "consumed_at": CONSUMED_AT_UTC},
+                               token, commands["meal_key"])
+        expect(same_instant, prior["meal"], "То же время в UTC должно вернуть прежний приём.")
+        conflict = request("POST", MEAL_PATH, 409, {**meal_body, "consumed_at": OTHER_CONSUMED_AT},
+                           token, commands["meal_key"])
+        expect(conflict, {"code": "operation_id_reused"}, "Изменённое время должно отклоняться с прежним ключом.")
         conflict = request("POST", MEAL_PATH, 409, {**meal_body, "grams": meal_body["grams"] + 1}, token, commands["meal_key"])
         expect(conflict, {"code": "operation_id_reused"}, "Изменённая порция должна отклоняться с прежним ключом.")
 
@@ -159,6 +170,7 @@ def verify_destination(request, token, result):
     expect(request("GET", meal_path + "/revisions", 200, token=token, response_type=list), [meal],
            "У перенесённого приёма должна быть одна ревизия.")
     verify_day(request, token, DAY, 1, 1, PROTEIN_MG)
+    verify_day(request, token, CONSUMED_AT_UTC[:10], 0, 0, None)
 
 
 def verify_original(attachment, meal_id):

@@ -543,10 +543,14 @@ def verify_demo_linked_import(request, credential, restart):
         if token == first_token:
             raise DemoError("Для повтора связанного импорта ожидалась новая сессия.")
         verify_destination(request, token, initial)
-        replayed = apply_chain(request, token, commands, prior=initial)
+        retry_commands, retry_attachment = prepare_plan()
+        expect(retry_commands, commands, "После перезапуска изменились команды или ключи связанного импорта.")
+        expect(retry_attachment, attachment, "После перезапуска изменился исходный оригинал.")
+        replayed = apply_chain(request, token, retry_commands, prior=initial)
         verify_destination(request, token, replayed)
         verify_session_revoked(request, token)
-        return verify_original(attachment, replayed["meal"]["id"])
+        meal = replayed["meal"]
+        return {**verify_original(retry_attachment, meal["id"]), "date": meal["date"], "consumed_at": meal["consumed_at"]}
     except AuditError as error:
         raise DemoError(str(error)) from None
 
