@@ -27,7 +27,7 @@ func TestMCPConnectionManagement(t *testing.T) {
 	ctx := t.Context()
 	const (
 		clientA = "client-a"
-		clientB = "client/b+%2F"
+		clientB = "client+b/%2F"
 		subject = "connection-owner"
 		foreign = "another-owner"
 		day     = "2026-12-01"
@@ -70,6 +70,7 @@ func TestMCPConnectionManagement(t *testing.T) {
 	mux.Handle("/", NewHandler(nutritionStore, sessions))
 	mux.Handle(MCPGrantPath, NewMCPGrantManagementHandler(sessions, bindingA, grants))
 	mux.Handle(MCPDiaryGrantPath, NewMCPDiaryGrantManagementHandler(sessions, bindingA, grants))
+	mux.Handle(MCPConnectionsPath, NewMCPConnectionsHandler(sessions, issuer.URL, subject, []string{clientA, clientB}, grants))
 	mux.Handle(MCPConnectionGrantPath, management)
 	mux.Handle(MCPConnectionDiaryGrantPath, management)
 	login := func(subject string) accounts.IssuedSession {
@@ -77,6 +78,15 @@ func TestMCPConnectionManagement(t *testing.T) {
 		return decode[accounts.IssuedSession](t, exchange(t, mux, subject, challengeForTest(t, mux).Nonce), http.StatusCreated)
 	}
 	owner, other := login(subject), login(foreign)
+	catalog := func(token, query, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		response := requestWithToken(mux, token, http.MethodGet, MCPConnectionsPath+query, "", body)
+		if response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("connection catalog response lacks no-store")
+		}
+		return response
+	}
+	expectStatus(t, catalog(owner.AccessToken, "", ""), http.StatusForbidden)
 	if _, err := pool.Exec(ctx, `INSERT INTO account_identities (issuer, subject, account_id)
 		VALUES ($1, $2, $3), ($1, $4, $5)`, issuer.URL, subject, owner.AccountID, foreign, other.AccountID); err != nil {
 		t.Fatal(err)
@@ -112,6 +122,15 @@ func TestMCPConnectionManagement(t *testing.T) {
 			t.Fatalf("unexpected denial: %+v", got)
 		}
 	}
+	expectCatalog := func() {
+		t.Helper()
+		const want = `{"connections":[{"client_id":"` + clientA + `"},{"client_id":"` + clientB + `"}]}`
+		response := catalog(owner.AccessToken, "", "")
+		expectStatus(t, response, http.StatusOK)
+		if got := strings.TrimSpace(response.Body.String()); got != want {
+			t.Fatalf("connection catalog: got %s, want %s", got, want)
+		}
+	}
 	call := func(handler http.Handler, token, tool string, arguments any) diaryMCPReply {
 		t.Helper()
 		response := diaryMCPRequest(t, handler, token, "tools/call", map[string]any{"name": tool, "arguments": arguments})
@@ -145,6 +164,13 @@ func TestMCPConnectionManagement(t *testing.T) {
 			t.Fatalf("get_meal did not return the owner's meal: %+v", reply)
 		}
 	}
+
+	expectCatalog()
+	deny(catalog(other.AccessToken, "", ""))
+	expectUnauthorized(t, catalog("", "", ""))
+	expectUnauthorized(t, catalog(tokenB, "", ""))
+	expectStatus(t, catalog(owner.AccessToken, "?client_id=client-a", ""), http.StatusBadRequest)
+	expectStatus(t, catalog(owner.AccessToken, "", "{}"), http.StatusBadRequest)
 
 	for _, path := range []string{
 		MCPConnectionGrantPath,
@@ -195,6 +221,11 @@ func TestMCPConnectionManagement(t *testing.T) {
 	expectStatus(t, diaryMCPRequest(t, mcpHandler, tokenB, "tools/list", nil), http.StatusUnauthorized)
 	expectAccess(diaryA, mcpauth.DiaryAccessOff)
 	expectMeal(mcpHandler, tokenA)
+	expectCatalog()
+	if err := sessions.Revoke(ctx, owner.AccessToken); err != nil {
+		t.Fatal(err)
+	}
+	expectUnauthorized(t, catalog(owner.AccessToken, "", ""))
 }
 
 func connectionTestIssuer(t *testing.T) (*httptest.Server, func(clientID, subject string) string) {

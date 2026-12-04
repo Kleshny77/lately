@@ -208,6 +208,7 @@ func run() error {
 			mux.Handle(httpapi.MCPDiaryGrantPath, httpapi.NewMCPDiaryGrantManagementHandler(sessions, binding, grants))
 			mux.Handle(httpapi.MCPHabitsGrantPath, httpapi.NewMCPHabitsGrantManagementHandler(sessions, binding, grants))
 			mux.Handle(httpapi.MCPWeightGrantPath, httpapi.NewMCPWeightGrantManagementHandler(sessions, binding, grants))
+			mux.Handle(httpapi.MCPConnectionsPath, httpapi.NewMCPConnectionsHandler(sessions, issuer, mcpSubject, mcpClientIDs, grants))
 			bindings := make(map[string]mcpauth.GrantBinding, len(mcpClientIDs))
 			for _, clientID := range mcpClientIDs {
 				clientBinding := binding

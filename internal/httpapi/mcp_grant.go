@@ -14,6 +14,7 @@ import (
 const (
 	MCPGrantPath                = "/v1/mcp/grant"
 	MCPDiaryGrantPath           = "/v1/mcp/grant/diary"
+	MCPConnectionsPath          = "/v1/mcp/connections"
 	MCPConnectionGrantPath      = "/v1/mcp/connections/grant"
 	MCPConnectionDiaryGrantPath = "/v1/mcp/connections/diary"
 )
@@ -41,6 +42,18 @@ type mcpConnectionGrantManager interface {
 	mcpDiaryGrantManager
 }
 
+type mcpOwnerAuthorizer interface {
+	CheckOwner(ctx context.Context, accountID, issuer, subject string) error
+}
+
+type mcpConnection struct {
+	ClientID string `json:"client_id"`
+}
+
+type mcpConnectionList struct {
+	Connections []mcpConnection `json:"connections"`
+}
+
 // NewMCPGrantManagementHandler serves the configured grant using first-party sessions.
 func NewMCPGrantManagementHandler(sessions sessions, binding mcpauth.GrantBinding, grants MCPGrantManager) http.Handler {
 	mux := http.NewServeMux()
@@ -65,6 +78,30 @@ func NewMCPDiaryGrantManagementHandler(sessions sessions, binding mcpauth.GrantB
 	}))
 	mux.HandleFunc("PUT "+MCPDiaryGrantPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
 		setMCPDiaryGrant(w, r, account, binding, grants)
+	}))
+	return noStoreMCPGrantManagement(mux)
+}
+
+// NewMCPConnectionsHandler lists the configured clients for the configured owner.
+func NewMCPConnectionsHandler(sessions sessions, issuer, subject string, clientIDs []string, owner mcpOwnerAuthorizer) http.Handler {
+	list := mcpConnectionList{Connections: make([]mcpConnection, len(clientIDs))}
+	for index, clientID := range clientIDs {
+		list.Connections[index] = mcpConnection{ClientID: clientID}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+MCPConnectionsPath, withMCPGrantAccount(sessions, func(w http.ResponseWriter, r *http.Request, account string) {
+		if r.URL.RawQuery != "" {
+			invalid(w, "query")
+			return
+		}
+		if !readEmptyBody(w, r) {
+			return
+		}
+		if err := owner.CheckOwner(r.Context(), account, issuer, subject); err != nil {
+			writeMCPGrantError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
 	}))
 	return noStoreMCPGrantManagement(mux)
 }
