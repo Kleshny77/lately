@@ -1,0 +1,100 @@
+package nutrition
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+var (
+	ErrWakeFoodDayIncomplete    = errors.New("incomplete confirmed wakes or main sleep")
+	ErrWakeFoodDayNotMainSleep  = errors.New("food day from wake requires main sleep")
+	ErrWakeFoodDayInvalidDate   = errors.New("invalid wake food day date")
+	ErrWakeFoodDayInvalidPeriod = errors.New("invalid wake food day period")
+	ErrWakeFoodDayMealOutside   = errors.New("meal time is outside the supplied wake food day period")
+)
+
+// FoodDayWake is a confirmed wake and its assigned food day label.
+type FoodDayWake struct {
+	Date string
+	At   time.Time
+}
+
+// ResolveWakeMealDate assigns a meal to one of two adjacent confirmed wakes or
+// keeps its recorded date when the time is unknown or both wakes are equally near.
+// The supplied main sleep starts between the two wakes and ends at the following wake.
+func ResolveWakeMealDate(meal Meal, previous, following FoodDayWake, sleep FoodDaySleep) (string, error) {
+	if _, err := parseWakeFoodDayDate(meal.Date); err != nil {
+		return "", err
+	}
+	if meal.ConsumedAt == nil {
+		return meal.Date, nil
+	}
+
+	if previous.Date == "" || following.Date == "" || previous.At.IsZero() || following.At.IsZero() {
+		return "", ErrWakeFoodDayIncomplete
+	}
+	previousDate, err := parseWakeFoodDayDate(previous.Date)
+	if err != nil {
+		return "", err
+	}
+	followingDate, err := parseWakeFoodDayDate(following.Date)
+	if err != nil {
+		return "", err
+	}
+	if !previousDate.AddDate(0, 0, 1).Equal(followingDate) {
+		return "", fmt.Errorf("%w: wake dates must be adjacent", ErrWakeFoodDayInvalidPeriod)
+	}
+
+	before, after := previous.At.UTC(), following.At.UTC()
+	if !before.Before(after) {
+		return "", fmt.Errorf("%w: wakes must be chronological", ErrWakeFoodDayInvalidPeriod)
+	}
+	// Sub saturates at the time.Duration bounds. A saturated duration cannot
+	// safely establish which wake is closer.
+	if !before.Add(after.Sub(before)).Equal(after) {
+		return "", fmt.Errorf("%w: wake separation exceeds duration precision", ErrWakeFoodDayInvalidPeriod)
+	}
+
+	eatenAt := meal.ConsumedAt.UTC()
+	switch {
+	case eatenAt.Before(before) || eatenAt.After(after):
+		return "", ErrWakeFoodDayMealOutside
+	case eatenAt.Equal(before):
+		return previous.Date, nil
+	case eatenAt.Equal(after):
+		return following.Date, nil
+	}
+
+	if sleep.Kind == "" || sleep.StartsAt.IsZero() {
+		return "", ErrWakeFoodDayIncomplete
+	}
+	if sleep.Kind != FoodDayMainSleep {
+		return "", ErrWakeFoodDayNotMainSleep
+	}
+	mainSleepStart := sleep.StartsAt.UTC()
+	if mainSleepStart.Before(before) || !mainSleepStart.Before(after) {
+		return "", fmt.Errorf("%w: main sleep must start within the wake period", ErrWakeFoodDayInvalidPeriod)
+	}
+	if eatenAt.Before(mainSleepStart) {
+		return previous.Date, nil
+	}
+
+	sincePrevious, untilFollowing := eatenAt.Sub(before), after.Sub(eatenAt)
+	switch {
+	case sincePrevious < untilFollowing:
+		return previous.Date, nil
+	case sincePrevious > untilFollowing:
+		return following.Date, nil
+	default:
+		return meal.Date, nil
+	}
+}
+
+func parseWakeFoodDayDate(label string) (time.Time, error) {
+	date, err := time.Parse(time.DateOnly, label)
+	if err != nil || date.Year() < 1 || date.Format(time.DateOnly) != label {
+		return time.Time{}, fmt.Errorf("%w: %q", ErrWakeFoodDayInvalidDate, label)
+	}
+	return date, nil
+}
