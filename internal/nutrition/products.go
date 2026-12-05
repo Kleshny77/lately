@@ -182,7 +182,8 @@ func variantKey(variant *ProductVariant) *ProductVariant {
 	return &key
 }
 
-func matchReceiptProduct(ctx context.Context, tx pgx.Tx, account string, identity *ProductIdentity) (*string, error) {
+func matchReceiptProduct(ctx context.Context, tx pgx.Tx, account string, item ReceiptItem) (*string, error) {
+	identity := item.Identity
 	if identity == nil {
 		return nil, nil
 	}
@@ -195,8 +196,25 @@ func matchReceiptProduct(ctx context.Context, tx pgx.Tx, account string, identit
 		if err != nil {
 			return nil, err
 		}
-		if provided, saved := variantKey(identity.Variant), variantKey(product.Identity.Variant); provided != nil && saved != nil && *provided != *saved {
+		if identity.Variant == nil && product.Identity.Variant == nil && item.QuantityUnit != "piece" {
+			// A total amount in the receipt does not identify a package size or count.
 			return nil, nil
+		}
+		if identity.Variant != nil {
+			savedVariant := product.Identity.Variant
+			if savedVariant == nil {
+				observed, consistent, err := knownPackageReadingVariant(ctx, tx, account, product.ID, identity.GTIN)
+				if err != nil {
+					return nil, err
+				}
+				if !consistent {
+					return nil, nil
+				}
+				savedVariant = observed
+			}
+			if savedVariant == nil || *variantKey(identity.Variant) != *variantKey(savedVariant) {
+				return nil, nil
+			}
 		}
 		return &product.ID, nil
 	}
