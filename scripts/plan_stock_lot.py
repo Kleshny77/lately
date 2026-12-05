@@ -167,7 +167,7 @@ def meal_protein(tables, meal, consumption, grams):
     return protein[0]
 
 
-def plan(export, purchased_at):
+def plan(export, purchased_at, *, confirmed_consumed_at=None):
     tables = export_tables(export)
     purchase = single_row(tables, "nutrition_purchases")
     item = single_row(tables, "nutrition_purchase_items")
@@ -198,7 +198,8 @@ def plan(export, purchased_at):
             raise AuditError("У связанной карточки есть история изменений идентичности.")
 
     bought = parse_timestamp(purchased_at, "Время покупки")
-    consumed = parse_timestamp(consumption.get("occurred_at"), "Время исходного расхода")
+    occurred_at = consumption.get("occurred_at")
+    consumed = parse_timestamp(occurred_at, "Время исходного расхода")
     now = datetime.now(timezone.utc)
     if bought > now:
         raise AuditError("Время покупки должно быть в прошлом.")
@@ -208,6 +209,14 @@ def plan(export, purchased_at):
         raise AuditError("Время покупки должно совпадать с датой чека и предшествовать расходу.")
     if consumed.date().isoformat() != meal.day:
         raise AuditError("Дата записи питания расходится с исходным временем потребления.")
+    if confirmed_consumed_at is not None:
+        confirmed = parse_timestamp(confirmed_consumed_at, "Подтверждённое время приёма")
+        if confirmed != consumed:
+            raise AuditError("Подтверждённое время приёма расходится с исходным временем потребления.")
+        if "meal_time_evidence" in tables:
+            for row in table_rows(tables, "meal_time_evidence"):
+                if row_id(row, "meal_time_evidence", "record_id") == meal.identifier:
+                    raise AuditError("В исходной записи время приёма отмечено как оценочное.")
 
     receipt = receipt_command(purchase, item, fiscal, purchased_at)
     grams = measured_debit(serving, consumption, meal)
@@ -224,13 +233,16 @@ def plan(export, purchased_at):
     except UnicodeEncodeError:
         raise AuditError("Некорректный идентификатор записи питания.") from None
 
+    meal_body = {"name": name, "date": meal.day, "grams": grams, "protein_mg_per_100g": density}
+    if confirmed_consumed_at is not None:
+        meal_body["consumed_at"] = occurred_at
     return {
         "schema_version": 1, "scope": "all", "quantity_unit": "g",
         "received_milli": received_milli, "debited_milli": debited_milli,
         "remaining_milli": received_milli - debited_milli,
     }, {
         "receipt": receipt,
-        "meal": {"name": name, "date": meal.day, "grams": grams, "protein_mg_per_100g": density},
+        "meal": meal_body,
         "meal_key": "stock-meal-" + sha256(source_id).hexdigest(),
         "debit": {"quantity_milli": debited_milli, "quantity_unit": "g"},
     }
@@ -240,9 +252,10 @@ def main():
     parser = argparse.ArgumentParser(description="Сверить план переноса одного чека и списания")
     parser.add_argument("path", type=Path, help="полный переносимый JSON-экспорт")
     parser.add_argument("--purchased-at", required=True, help="подтверждённое время покупки в формате RFC3339")
+    parser.add_argument("--confirmed-consumed-at", metavar="RFC3339", help="подтверждённое время приёма с часовым поясом")
     args = parser.parse_args()
     try:
-        report, _ = plan(read_export_file(args.path), args.purchased_at)
+        report, _ = plan(read_export_file(args.path), args.purchased_at, confirmed_consumed_at=args.confirmed_consumed_at)
     except AuditError as error:
         print(error, file=sys.stderr)
         return 1
