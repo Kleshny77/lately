@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  getNutrientReport, getNutritionDayMeals, getNutritionWeek, nutritionReportStart, nutritionWeekStart, SessionRequired,
+  getHistory, getNutrientReport, getNutritionDayMeals, getNutritionWeek, nutritionReportStart, nutritionWeekStart, SessionRequired,
 } from "../src/api.ts";
 
 const session = { accessToken: "x".repeat(43) };
@@ -190,4 +190,67 @@ test("reads contributions for the requested day and distinguishes empty lists fr
     cache: "no-store", credentials: "omit", redirect: "error", headers: { Authorization: "Bearer " + session.accessToken },
     signal,
   }]);
+});
+
+test("keeps the day total and meal history in sync across a meal's revisions and removal", async (t) => {
+  const lifecycleDays = [18, 19, 20, 21, 22, 23, 24].map((day) => "2026-11-" + day);
+  const date = lifecycleDays.at(-1);
+  const firstDay = lifecycleDays[0];
+  const dayPath = "/v1/nutrition/days/" + date + "/meals";
+  const weekPath = "/v1/nutrition/weeks/" + date;
+  const control = { id: knownMealId, name: "Контрольный приём", date, grams: 100, revision: 1 };
+  const created = { id: "306d0853-f15f-45d7-b5cc-33236dc4474b", name: "Тестовый приём", date, grams: 50, revision: 1 };
+  const corrected = { ...created, grams: 75, revision: 2 };
+  const { signal } = new AbortController();
+
+  let state;
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    assert.equal(init.cache, "no-store");
+    if (path === "/v1/sync/snapshot") return Response.json({ cursor: state.cursor, meals: state.history });
+    if (path === dayPath) return Response.json({ date, meals: state.contributions });
+    if (path === weekPath) {
+      const empty = { meal_count: 0, meals_with_energy: 0, known_energy_kcal: null, meals_with_protein: 0,
+        meals_with_estimated_protein: 0, known_protein_mg: null };
+      const days = lifecycleDays.map((date) => ({ date, ...empty }));
+      Object.assign(days.at(-1), {
+        meal_count: state.history.length,
+        meals_with_protein: state.history.length,
+        known_protein_mg: state.total,
+        total_protein_mg: { min: state.total, max: state.total },
+      });
+      return Response.json({ from: firstDay, to: date, days });
+    }
+    assert.fail("Unexpected request: " + path);
+  });
+
+  const contribution = (meal, protein) => ({
+    id: meal.id, name: meal.name, energy_kcal: null, protein_mg: protein, estimated_protein_mg: null,
+  });
+  const steps = [
+    { cursor: "1", target: null, protein: null, total: 10_000 },
+    { cursor: "2", target: created, protein: 5_000, total: 15_000 },
+    { cursor: "3", target: corrected, protein: 7_500, total: 17_500 },
+    { cursor: "4", target: null, protein: null, total: 10_000 },
+  ];
+  for (const { cursor, target, protein, total } of steps) {
+    const history = [control];
+    const contributions = [contribution(control, 10_000)];
+    if (target !== null) {
+      history.push(target);
+      contributions.push(contribution(target, protein));
+    }
+    state = { cursor, history, contributions, total };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const historyRows = await getHistory(session, signal);
+      const dayMeals = await getNutritionDayMeals(session, date, signal);
+      const dayTotal = (await getNutritionWeek(session, date, signal)).days.at(-1);
+      assert.deepEqual(historyRows, history.map((meal) => ({ ...meal, prepared: false })));
+      assert.deepEqual(dayMeals.meals.map((meal) => [meal.id, meal.proteinMg]),
+        contributions.map((item) => [item.id, item.protein_mg]));
+      assert.equal(dayTotal.date, date);
+      assert.equal(dayTotal.mealCount, history.length);
+      assert.equal(dayTotal.mealsWithProtein, history.length);
+      assert.deepEqual(dayTotal.proteinMg, { min: total, max: total });
+    }
+  }
 });
