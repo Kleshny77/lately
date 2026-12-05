@@ -499,6 +499,69 @@ paths:
           description: Маршрут выключен.
         '503':
           $ref: '#/components/responses/MCPGrantUnavailable'
+  /v1/mcp/connections/cooking:
+    description: Доступен для подключения, заданного в OAuth-профиле MCP с владельцем.
+    parameters:
+      - $ref: '#/components/parameters/MCPConnectionClientId'
+    get:
+      operationId: getMCPConnectionCookingGrant
+      summary: Прочитать разрешение выбранного подключения на повтор готовки
+      description: Требуется сессия владельца. Отправьте пустое тело.
+      responses:
+        '200':
+          description: Текущее разрешение на повтор приготовления.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPCookingGrantAccess'
+        '400':
+          description: Некорректные параметры или непустое тело.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
+    put:
+      operationId: setMCPConnectionCookingGrant
+      summary: Изменить разрешение выбранного подключения на повтор готовки
+      description: |
+        Владелец включает или выключает разрешение своей сессией приложения. Оно выключено по умолчанию.
+        Для включения требуется действующее разрешение подключения со scope inventory:write.
+        Для записи повтора приготовления OAuth-токен также должен иметь inventory:write.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPCookingGrantAccess'
+      responses:
+        '200':
+          description: Сохранённое разрешение на повтор приготовления.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPCookingGrantAccess'
+        '400':
+          description: Некорректные параметры или JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/MCPGrantDenied'
+        '404':
+          description: Маршрут выключен.
+        '503':
+          $ref: '#/components/responses/MCPGrantUnavailable'
   /v1/mcp/grant/habits:
     description: Доступен, когда для OAuth-профиля MCP настроен владелец.
     get:
@@ -4470,6 +4533,14 @@ components:
           type: string
           enum: ['off', events, transcript]
           example: events
+    MCPCookingGrantAccess:
+      type: object
+      required: [enabled]
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+          example: false
     MCPHabitsGrantAccess:
       type: object
       required: [enabled]

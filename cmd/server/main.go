@@ -218,6 +218,7 @@ func run() error {
 			connectionManagement := httpapi.NewMCPConnectionManagementHandler(sessions, bindings, grants)
 			mux.Handle(httpapi.MCPConnectionGrantPath, connectionManagement)
 			mux.Handle(httpapi.MCPConnectionDiaryGrantPath, connectionManagement)
+			mux.Handle(httpapi.MCPConnectionCookingGrantPath, connectionManagement)
 		}
 		oauthMCP, err := httpapi.NewOAuthMCPHandlerWithOptions(store, mcpResource, issuer, mcpVerifier, resolver, httpapi.OAuthMCPOptions{
 			DiaryStore: diaryStore, HabitStore: habitStore, WeightStore: weightStore, WebOrigin: webOrigin,
