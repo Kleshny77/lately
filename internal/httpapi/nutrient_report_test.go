@@ -158,6 +158,121 @@ func TestNutrientReportCacheTracksMealChanges(t *testing.T) {
 	read(first, reportDay, 7, "hit")
 }
 
+func TestNutrientReportUsesActivePreparedPortionRevision(t *testing.T) {
+	store, _ := openStore(t, testDatabase(t))
+	handler := NewHandler(store, testSessions{account: owner})
+	batch, ingredientProductID := weighedBatchFixture(t, store, handler, new(800))
+	secondIngredient, err := store.ResolvePurchasedProduct(t.Context(), owner, "Второй тестовый ингредиент")
+	if err != nil || secondIngredient.ProductID == "" {
+		t.Fatalf("second ingredient: %+v, %v", secondIngredient, err)
+	}
+	addB12 := func(productID string, energy, protein, amount int64, second bool) {
+		t.Helper()
+		rows := append(weighedIngredientComposition(energy, protein, second), nutrition.ProductNutrientInput{
+			NutrientCode: "vitamin_b12", Unit: "ug", BasisUnit: "g", BasisMilli: 100000, AmountMilli: &amount,
+		})
+		publishWeighedTestComposition(t, store, productID, rows)
+	}
+	// 0.2 µg per 100 g of the first ingredient gives 0.4 µg in the 200 g portion.
+	addB12(ingredientProductID, 100000, 10000, 200, false)
+	addB12(secondIngredient.ProductID, 836800, 20000, 0, true)
+	portions := preparedBatchesPath + "/" + batch.ID + "/portions"
+	created := decode[nutrition.Meal](t, request(handler, http.MethodPost, portions, "report-prepared-create",
+		fmt.Sprintf(`{"date":%q,"grams":200}`, weighedMealDate)), http.StatusCreated)
+	if created.Grams != 200 || created.Revision != 1 || created.ProteinMg == nil || *created.ProteinMg != 40_000 {
+		t.Fatalf("initial prepared portion = %+v", created)
+	}
+	expectPreparedBatchFraction(t, handler, batch.ID, 3, 4)
+
+	reportDay := func(meals int64, energy string, protein int64, nutrients ...nutrition.NutrientReportAmount) nutrition.NutrientReportDay {
+		return nutrition.NutrientReportDay{
+			WeekDaySummary: nutrition.WeekDaySummary{
+				Summary: nutrition.Summary{
+					Date: weighedMealDate, MealCount: meals, ProteinCount: meals, KnownProtein: &protein,
+					TotalProteinMg: &nutrition.AmountRange{Min: protein, Max: protein},
+				},
+				KnownEnergyKcal: &energy, MealsWithEnergy: meals,
+			},
+			Nutrients: nutrients,
+		}
+	}
+	amount := func(code, grams string, meals int64) nutrition.NutrientReportAmount {
+		return nutrition.NutrientReportAmount{NutrientCode: code, KnownAmountG: grams, MealsWithAmount: meals}
+	}
+	read := func(days int, cache string, want nutrition.NutrientReportDay) string {
+		t.Helper()
+		path := fmt.Sprintf("%s%s?days=%d", nutrientReportTestPath, weighedMealDate, days)
+		response := request(handler, http.MethodGet, path, "", "")
+		got := decode[nutrition.NutrientReport](t, response, http.StatusOK)
+		if got.To != weighedMealDate || len(got.Days) != days || response.Header().Get(nutrientReportCacheHeader) != cache {
+			t.Fatalf("wrong %d-day report window or %s cache header: %+v %v", days, cache, got, response.Header())
+		}
+		if day := got.Days[days-1]; !reflect.DeepEqual(day, want) {
+			t.Fatalf("%d-day report (%s): nutrients = %+v, want %+v; summary = %+v, want %+v",
+				days, cache, day.Nutrients, want.Nutrients, day.WeekDaySummary, want.WeekDaySummary)
+		}
+		return response.Body.String()
+	}
+	readColdAndWarm := func(want nutrition.NutrientReportDay) [2]string {
+		t.Helper()
+		var reports [2]string
+		for i, days := range []int{7, 30} {
+			reports[i] = read(days, "miss", want)
+			if read(days, "hit", want) != reports[i] {
+				t.Fatalf("%d-day report changed after warming the cache", days)
+			}
+		}
+		overview := decode[nutrition.WakeFoodDayOverview](t, request(handler, http.MethodGet,
+			"/v1/nutrition/food-days/"+weighedMealDate+"/overview", "", ""), http.StatusOK)
+		if !reflect.DeepEqual(overview.Summary, want.WeekDaySummary) {
+			t.Fatalf("food day and period totals disagree: %+v, want %+v", overview.Summary, want.WeekDaySummary)
+		}
+		return reports
+	}
+	readColdAndWarm(reportDay(1, "400", 40_000,
+		amount("carbohydrate", "36", 1), amount("fat", "10", 1), amount("fiber", "0", 1),
+		amount("iodine", "0.00004", 1), amount("vitamin_b12", "0.0000004", 1)))
+
+	adjust := func() nutrition.Meal {
+		t.Helper()
+		return decode[nutrition.Meal](t, request(handler, http.MethodPatch, "/v1/meals/"+created.ID+"/prepared-portion",
+			"report-prepared-adjust", `{"revision":1,"grams":100}`), http.StatusOK)
+	}
+	adjusted := adjust()
+	if adjusted.ID != created.ID || adjusted.Date != created.Date || !adjusted.RecordedAt.Equal(created.RecordedAt) ||
+		adjusted.Revision != 2 || adjusted.Grams != 100 || adjusted.ProteinMg == nil || *adjusted.ProteinMg != 20_000 {
+		t.Fatalf("adjusted prepared portion = %+v", adjusted)
+	}
+	expectPreparedBatchFraction(t, handler, batch.ID, 7, 8)
+	want := reportDay(1, "200", 20_000,
+		amount("carbohydrate", "18", 1), amount("fat", "5", 1), amount("fiber", "0", 1),
+		amount("iodine", "0.00002", 1), amount("vitamin_b12", "0.0000002", 1))
+	editedReports := readColdAndWarm(want)
+	if replay := adjust(); !reflect.DeepEqual(replay, adjusted) {
+		t.Fatalf("exact replay changed the correction receipt: %+v", replay)
+	}
+	for i, days := range []int{7, 30} {
+		if read(days, "hit", want) != editedReports[i] {
+			t.Fatalf("exact replay changed the cached %d-day report", days)
+		}
+	}
+	expectPreparedBatchFraction(t, handler, batch.ID, 7, 8)
+	for _, ingredient := range batch.Ingredients {
+		expectStockBalance(t, handler, ingredient.LotID, 0)
+	}
+	snapshot := decode[nutrition.SyncSnapshot](t, request(handler, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
+	if snapshot.Cursor != 2 || !reflect.DeepEqual(snapshot.Meals, []nutrition.Meal{adjusted}) {
+		t.Fatalf("portion correction or replay changed the meal history unexpectedly: %+v", snapshot)
+	}
+
+	// The ordinary meal has its own known zero and contributes iron that is missing from the batch.
+	expectStatus(t, request(handler, http.MethodPost, "/v1/meals", "report-ordinary-with-prepared",
+		fmt.Sprintf(`{"name":"Тестовый ингредиент","date":%q,"grams":100,"product_id":%q}`, weighedMealDate, ingredientProductID)), http.StatusCreated)
+	read(7, "miss", reportDay(2, "300", 30_000,
+		amount("carbohydrate", "26", 2), amount("fat", "7", 2), amount("fiber", "0", 2),
+		amount("iodine", "0.00003", 2), amount("iron", "0.002", 1), amount("vitamin_b12", "0.0000004", 2)))
+}
+
 func TestNutrientReportUsesActiveMealsAndPinnedCompositions(t *testing.T) {
 	store, _ := openStore(t, testDatabase(t))
 	handler := NewHandler(store, testSessions{account: owner})

@@ -118,7 +118,7 @@ func (s *Store) readNutrientReport(ctx context.Context, account, from, date stri
 }
 
 func readCalendarNutrients(ctx context.Context, tx pgx.Tx, account, from, to string) (map[string][]NutrientReportAmount, error) {
-	// Each pinned composition contributes at most one value per code per meal.
+	// Each pinned composition or active prepared revision contributes at most one value per code per meal.
 	// Match CSV precision for fat and carbohydrates and retain finer mass units
 	// for nutrients that can occur in tiny amounts.
 	rows, err := tx.Query(ctx, `
@@ -130,6 +130,9 @@ func readCalendarNutrients(ctx context.Context, tx pgx.Tx, account, from, to str
 				CASE WHEN n.nutrient_code IN ('fat', 'carbohydrate') THEN 6 ELSE 12 END) AS portion
 			`+mealPinnedMeasuredNutrientsSQL+`
 				AND n.nutrient_code NOT IN ('energy', 'protein') AND n.unit IN ('g', 'mg', 'ug')
+			UNION ALL
+			SELECT p.nutrient_code, p.portion FROM (`+preparedMealNutrientPortionsSQL+`) p
+			WHERE p.unit = 'g' AND p.nutrient_code NOT IN ('energy', 'protein')
 		) AS contributions
 		WHERE meals.account_id = $1 AND meals.deleted_at IS NULL
 			AND meals.event_date BETWEEN $2::text::date AND $3::text::date
