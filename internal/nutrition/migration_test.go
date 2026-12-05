@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 39
+const latestNutritionTestSchema = 40
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -70,6 +70,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, replaceMealStockDebitSchema,
 		mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema, preparedPortionNutrientsSchema,
+		mcpRepeatCookingGrantSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -342,6 +343,45 @@ func TestUpgradeMCPHabitsGrantFromVersionThirtyThree(t *testing.T) {
 		FROM mcp_grants g`).Scan(&after, &defaultOff, &version)
 	if err != nil || after != before || !defaultOff || version != latestNutritionTestSchema {
 		t.Fatalf("migrated grant columns changed or habits access enabled (version=%d, error=%v)", version, err)
+	}
+}
+
+func TestUpgradeNutrientConfirmationFromVersionThirtyNine(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 39)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO accounts (id) VALUES ('nutrient-owner');
+		INSERT INTO food_products (account_id, id, name) VALUES
+			('nutrient-owner', 'a1000000-0000-0000-0000-000000000001', 'Test package');
+		INSERT INTO food_product_composition_versions (account_id, product_id, id, source_url) VALUES
+			('nutrient-owner', 'a1000000-0000-0000-0000-000000000001',
+			 'a1000000-0000-0000-0000-000000000002', 'https://example.test/old-label');
+		INSERT INTO food_product_nutrients (account_id, product_id, composition_version_id,
+			nutrient_code, amount_milli, unit, basis_milli, basis_unit)
+			VALUES ('nutrient-owner', 'a1000000-0000-0000-0000-000000000001',
+			        'a1000000-0000-0000-0000-000000000002', 'fat', 0, 'g', 100000, 'g');
+		INSERT INTO product_nutrient_searches (id, account_id, product_id) VALUES
+			('a1000000-0000-0000-0000-000000000003', 'nutrient-owner', 'a1000000-0000-0000-0000-000000000001');
+		INSERT INTO product_nutrient_search_source_attempts (search_id, source, result) VALUES
+			('a1000000-0000-0000-0000-000000000003', 'legacy',
+			 '{"source":"legacy","status":"found","official_label":true,"source_url":"https://example.test/catalogue"}')`); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	composition, err := store.ProductComposition(ctx, "nutrient-owner", "a1000000-0000-0000-0000-000000000001", "a1000000-0000-0000-0000-000000000002")
+	if err != nil || len(composition.Nutrients) != 1 || composition.Nutrients[0].SourceURL != "https://example.test/old-label" ||
+		composition.Nutrients[0].AmountMilli == nil || *composition.Nutrients[0].AmountMilli != 0 {
+		t.Fatalf("migration changed existing composition evidence: %+v, error %v", composition, err)
+	}
+	var official bool
+	var version int
+	if err := pool.QueryRow(ctx, `SELECT official_label, (SELECT max(version) FROM schema_migrations)
+		FROM product_nutrient_search_source_attempts WHERE source='legacy'`).Scan(&official, &version); err != nil ||
+		official || version != latestNutritionTestSchema {
+		t.Fatalf("migration certified an old checkpoint or did not upgrade: %v, version %d, error %v", official, version, err)
 	}
 }
 
