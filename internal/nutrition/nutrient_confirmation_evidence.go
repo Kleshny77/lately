@@ -14,6 +14,15 @@ type confirmationPoint struct {
 	conflict  bool
 }
 
+type confirmationBounds struct {
+	min *big.Rat
+	max *big.Rat
+}
+
+func (bounds confirmationBounds) permits(amount *big.Rat) bool {
+	return bounds.min == nil || amount.Cmp(bounds.min) >= 0 && amount.Cmp(bounds.max) <= 0
+}
+
 var confirmableNutrientCodes = [...]string{"carbohydrate", "energy", "fat", "protein"}
 
 func isAutoConfirmNutrient(code string) bool {
@@ -30,7 +39,7 @@ func confirmedNutrientEvidence(identity *ProductIdentity, reading *PackageReadin
 		identity.Variant.PackageQuantityMilli <= 0 {
 		return nil
 	}
-	local := packageConfirmationPoints(identity, reading)
+	local, bounds := packageConfirmationEvidence(identity, reading)
 	official := make(map[string]confirmationPoint)
 	if externalNutrientIdentity(identity) {
 		for _, result := range results {
@@ -53,7 +62,7 @@ func confirmedNutrientEvidence(identity *ProductIdentity, reading *PackageReadin
 		if !hasLocal {
 			point = official[code]
 		}
-		if point.amount == nil || point.conflict {
+		if point.amount == nil || point.conflict || !bounds[code].permits(point.amount) {
 			continue
 		}
 		if input, ok := storeConfirmationPoint(code, point); ok {
@@ -118,22 +127,21 @@ func storeConfirmationPoint(code string, point confirmationPoint) (ProductNutrie
 	return input, true
 }
 
-func packageConfirmationPoints(identity *ProductIdentity, reading *PackageReading) map[string]confirmationPoint {
+func packageConfirmationEvidence(identity *ProductIdentity, reading *PackageReading) (map[string]confirmationPoint, map[string]confirmationBounds) {
 	if reading == nil || reading.Identity.Variant == nil || identity.GTIN != reading.Identity.GTIN ||
 		*variantKey(identity.Variant) != *variantKey(reading.Identity.Variant) {
-		return nil
+		return nil, nil
 	}
-	points := make(map[string]confirmationPoint)
-	type readPoint struct {
+	type readValue struct {
 		claim  packagelabel.Claim
-		amount *big.Rat
+		bounds confirmationBounds
+		point  bool
 		url    string
 	}
-	var values []readPoint
+	var values []readValue
 	calorieRows := make(map[[2]int]bool)
 	for _, claim := range reading.Claims {
-		if !isAutoConfirmNutrient(claim.NutrientCode) || claim.Status != "extracted" ||
-			claim.AmountMilli == nil || claim.BasisMilli == nil || claim.MinMilli != nil || claim.MaxMilli != nil ||
+		if !isAutoConfirmNutrient(claim.NutrientCode) || claim.Status != "extracted" || claim.BasisMilli == nil ||
 			claim.PanelIndex < 1 || claim.PanelIndex > len(reading.Panels) || claim.LineNumber < 1 {
 			continue
 		}
@@ -142,24 +150,54 @@ func packageConfirmationPoints(identity *ProductIdentity, reading *PackageReadin
 			continue
 		}
 		gramBasis := packageConfirmationBasis(reading, claim)
-		amount := normalizedConfirmationAmount(claim.NutrientCode, claim.Unit, *claim.AmountMilli, gramBasis)
-		if amount == nil {
+		min, max, point := packageConfirmationAmounts(claim)
+		if min == nil || max == nil {
+			continue
+		}
+		lower := normalizedConfirmationAmount(claim.NutrientCode, claim.Unit, *min, gramBasis)
+		upper := normalizedConfirmationAmount(claim.NutrientCode, claim.Unit, *max, gramBasis)
+		if lower == nil || upper == nil || lower.Cmp(upper) > 0 {
 			continue
 		}
 		if claim.NutrientCode == "energy" && claim.Unit == "kcal" {
 			calorieRows[[2]int{claim.PanelIndex, claim.LineNumber}] = true
 		}
-		values = append(values, readPoint{claim: claim, amount: amount, url: panel.SourceURL})
+		values = append(values, readValue{claim: claim, bounds: confirmationBounds{min: lower, max: upper}, point: point, url: panel.SourceURL})
 	}
+	points := make(map[string]confirmationPoint)
+	ranges := make(map[string]confirmationBounds)
 	for _, value := range values {
 		claim := value.claim
 		// A single row can print both kcal and the rounded kJ equivalent.
 		if claim.NutrientCode == "energy" && claim.Unit == "kj" && calorieRows[[2]int{claim.PanelIndex, claim.LineNumber}] {
 			continue
 		}
-		addConfirmationPoint(points, claim.NutrientCode, value.amount, value.url)
+		if value.point {
+			addConfirmationPoint(points, claim.NutrientCode, value.bounds.min, value.url)
+			continue
+		}
+		// A range cannot supply a point. Intersect all ranges so that they can
+		// rule out an otherwise exact point from the same package or the catalogue.
+		bounds := ranges[claim.NutrientCode]
+		if bounds.min == nil || value.bounds.min.Cmp(bounds.min) > 0 {
+			bounds.min = value.bounds.min
+		}
+		if bounds.max == nil || value.bounds.max.Cmp(bounds.max) < 0 {
+			bounds.max = value.bounds.max
+		}
+		ranges[claim.NutrientCode] = bounds
 	}
-	return points
+	return points, ranges
+}
+
+func packageConfirmationAmounts(claim packagelabel.Claim) (min, max *int64, point bool) {
+	if claim.AmountMilli == nil {
+		return claim.MinMilli, claim.MaxMilli, false
+	}
+	if claim.MinMilli != nil || claim.MaxMilli != nil {
+		return nil, nil, false
+	}
+	return claim.AmountMilli, claim.AmountMilli, true
 }
 
 func packageConfirmationBasis(reading *PackageReading, claim packagelabel.Claim) int64 {

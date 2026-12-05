@@ -85,6 +85,36 @@ func TestConfirmedNutrientEvidenceLeavesConflictingCodesUnknown(t *testing.T) {
 	}
 }
 
+func TestConfirmedNutrientEvidenceUsesRangesToCheckPoints(t *testing.T) {
+	identity := confirmationTestIdentity()
+	const labelURL = "https://example.test/label-130"
+	const catalogURL = "https://fdc.nal.usda.gov/food-details/1/nutrients"
+	for _, test := range []struct {
+		name, pointText string
+		officialMilli   int64
+		want            []ProductNutrientInput
+	}{
+		{"label point outside range", "\nБелок 5,2 г на 100 г", 0, nil},
+		{"label point at upper bound", "\nБелок 8 г на 100 г", 0, []ProductNutrientInput{confirmationTestPoint("protein", labelURL, "g", 8000)}},
+		{"official point outside range", "", 5200, nil},
+		{"official point at lower bound", "", 6000, []ProductNutrientInput{confirmationTestPoint("protein", catalogURL, "g", 6000)}},
+		{"range by itself", "", 0, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reading := confirmationTestReading(identity, packagelabel.Panel{
+				Side: "back", SourceURL: labelURL, Text: "На 50 г\nБелок 3000–4000 мг" + test.pointText,
+			})
+			var official []ExternalNutrientResult
+			if test.officialMilli > 0 {
+				official = append(official, confirmationTestResult(catalogURL, true, "protein", test.officialMilli, "g"))
+			}
+			if got := confirmedNutrientEvidence(identity, reading, official); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("range comparison = %+v, want %+v; claims = %+v", got, test.want, reading.Claims)
+			}
+		})
+	}
+}
+
 func TestConfirmedNutrientEvidenceRespectsDeclaredServingMass(t *testing.T) {
 	identity := confirmationTestIdentity()
 	const labelURL = "https://example.test/label-130"
