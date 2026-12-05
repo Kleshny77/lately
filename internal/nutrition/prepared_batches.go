@@ -172,7 +172,7 @@ func (s *Store) CreatePreparedBatch(ctx context.Context, account, operation stri
 		}
 
 		for index, ingredient := range input.Ingredients {
-			if _, err := debitStockLot(ctx, tx, account, ingredient); err != nil {
+			if _, err := debitStockLotForFood(ctx, tx, account, ingredient); err != nil {
 				return err
 			}
 			_, err := tx.Exec(ctx, `INSERT INTO prepared_batch_ingredients

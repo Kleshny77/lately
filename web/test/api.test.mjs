@@ -20,10 +20,11 @@ test("accepts only a full meal UUID in a meal fragment", () => {
 
 test("logs in and fetches the current revision independently of the history snapshot", async (t) => {
   const currentMeal = { ...oldMeal, grams: 28, revision: 2 };
+  const accountId = "fixture-account";
   const calls = [];
   t.mock.method(globalThis, "fetch", async (path, init) => {
     calls.push([path, init]);
-    if (path === "/v1/auth/sessions") return Response.json({ access_token: token }, { status: 201 });
+    if (path === "/v1/auth/sessions") return Response.json({ account_id: accountId, access_token: token }, { status: 201 });
     if (path === "/v1/sync/snapshot") return Response.json({ cursor: "1", meals: [oldMeal] });
     if (path === "/v1/meals/" + id) return Response.json(currentMeal);
     if (path === "/v1/auth/session") return new Response(null, { status: 204 });
@@ -32,6 +33,7 @@ test("logs in and fetches the current revision independently of the history snap
 
   const { signal } = new AbortController();
   const session = await signIn("fixture-key", signal);
+  assert.deepEqual(session, { accessToken: token, accountId });
   assert.deepEqual(await getHistory(session, signal), [{ ...oldMeal, prepared: false }]);
   assert.deepEqual(await getMeal(session, id, signal), { ...currentMeal, prepared: false });
   await revokeSession(session, signal);
@@ -51,6 +53,17 @@ test("logs in and fetches the current revision independently of the history snap
     assert.equal(init.redirect, "error");
   }
   for (const [, init] of calls.slice(1)) assert.equal(init.headers.Authorization, "Bearer " + token);
+});
+
+test("requires a stable nonblank account identifier in the issued session", async (t) => {
+  const accountIds = [undefined, "", "  ", 42];
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ account_id: accountIds.shift(), access_token: token }, { status: 201 }));
+
+  const { signal } = new AbortController();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await assert.rejects(signIn("fixture-key", signal), /Invalid session response/);
+  }
 });
 
 test("handles empty history, a prepared portion without weight, and an expired session", async (t) => {

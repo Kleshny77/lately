@@ -32,7 +32,8 @@ export default defineConfig({
         target: "http://127.0.0.1:" + apiPort,
         bypass: (request) => request.method === "GET" ? undefined : false,
       },
-      ["^/v1/nutrition/(?:weeks/" + calendarDate + "|days/" + calendarDate + "/meals)$"]: {
+      ["^/v1/nutrition/(?:weeks/" + calendarDate + "|days/" + calendarDate + "/meals|report/" + calendarDate +
+        "\\?days=(?:7|30))$"]: {
         target: "http://127.0.0.1:" + apiPort,
         bypass: (request) => request.method === "GET" ? undefined : false,
       },
