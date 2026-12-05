@@ -35,6 +35,96 @@ import kotlin.test.assertTrue
 
 class HistoryClientTest {
     @Test
+    fun writesOnlyTheSelectedFoodDayBoundaryAndRevokesWithExplicitNulls() = runTest {
+        withDatabase { path ->
+            val date = original.date
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val settingsPath = "/v1/nutrition/food-day-settings"
+            val boundaryPath = "/v1/nutrition/food-day-boundaries/$date"
+            val zone = "Europe/Moscow"
+            val start = "${date}T00:45:00.000000001Z"
+            val roundedStart = "${date}T00:45:00.000001Z"
+            val steps = ArrayDeque(listOf(
+                Triple(HttpMethod.Get, settingsPath, """{"code":"food_day_settings_not_found"}"""),
+                Triple(HttpMethod.Get, boundaryPath, """{"date":"$date","revision":0,"starts_at":null,"time_zone":null}"""),
+                Triple(HttpMethod.Put, settingsPath, """{"time_zone":"$zone","bedtime":null}"""),
+                Triple(HttpMethod.Put, boundaryPath, """{"revision":0,"starts_at":"$start","time_zone":"$zone"}"""),
+                Triple(HttpMethod.Put, boundaryPath, """{"revision":1,"starts_at":null,"time_zone":null}"""),
+            ))
+            withHttp(MockEngine { request ->
+                val (method, endpoint, payload) = steps.removeFirst()
+                assertEquals(method, request.method)
+                assertEquals(endpoint, request.url.encodedPath)
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                if (method == HttpMethod.Put) {
+                    val body = assertIs<TextContent>(request.body).text
+                    assertEquals(historyJson.parseToJsonElement(payload), historyJson.parseToJsonElement(body))
+                }
+                when {
+                    method == HttpMethod.Get && endpoint == settingsPath -> respond(payload, HttpStatusCode.NotFound)
+                    endpoint == settingsPath || method == HttpMethod.Get -> respond(payload)
+                    payload.contains("\"starts_at\":null") ->
+                        respond("""{"date":"$date","revision":2,"starts_at":null,"time_zone":null}""")
+                    else -> respond("""{"date":"$date","revision":1,"starts_at":"$roundedStart","time_zone":"$zone"}""")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val missing = assertIs<FoodDayContextResult.Loaded>(client.foodDayContext(date)).context
+                assertNull(missing.settings)
+                assertEquals(FoodDayContextResult.TimeZoneRequired, client.saveFoodDayBoundary(missing, start))
+                val ready = assertIs<FoodDayContextResult.Loaded>(
+                    client.saveFoodDaySettings(missing, zone, null),
+                ).context
+                val confirmed = assertIs<FoodDayContextResult.Loaded>(client.saveFoodDayBoundary(ready, start)).context
+                assertEquals(FoodDayBoundary(date, 1, roundedStart, zone), confirmed.boundary)
+                val revoked = assertIs<FoodDayContextResult.Loaded>(client.saveFoodDayBoundary(confirmed, null)).context
+                assertEquals(FoodDayBoundary(date, 2, null, null), revoked.boundary)
+                assertTrue(steps.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun neverSendsAStaleFoodDayContextAfterAnAccountSwitchOrRetriesAConflict() = runTest {
+        withDatabase { path ->
+            val date = original.date
+            val owner = StoredSession(origin, accountID, token)
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(owner))
+            val zone = "Europe/Moscow"
+            var requests = 0
+            var conflict = "food_day_boundary_conflict"
+            withHttp(MockEngine { request ->
+                assertEquals("Bearer $token", request.headers[HttpHeaders.Authorization])
+                requests++
+                when {
+                    request.url.encodedPath.endsWith("/food-day-settings") ->
+                        respond("""{"time_zone":"$zone","bedtime":"01:15"}""")
+                    request.method == HttpMethod.Get ->
+                        respond("""{"date":"$date","revision":4,"starts_at":null,"time_zone":null}""")
+                    else -> respond("""{"code":"$conflict"}""", HttpStatusCode.Conflict)
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                val context = assertIs<FoodDayContextResult.Loaded>(client.foodDayContext(date)).context
+                assertEquals(2, requests)
+                vault.write(historyJson.encodeToString(owner.copy(accountID = "another-account")))
+                assertEquals(FoodDayContextResult.StaleSession, client.saveFoodDayBoundary(context, null))
+                assertEquals(FoodDayContextResult.StaleSession, client.saveFoodDaySettings(context, zone, null))
+                assertEquals(2, requests)
+
+                vault.write(historyJson.encodeToString(owner))
+                assertEquals(FoodDayContextResult.Conflict, client.saveFoodDayBoundary(context, null))
+                assertEquals(3, requests)
+                conflict = "food_day_boundary_order"
+                assertEquals(FoodDayContextResult.BoundaryOrder, client.saveFoodDayBoundary(context, null))
+                assertEquals(4, requests)
+            }
+        }
+    }
+
+    @Test
     fun rereadsFoodDayAfterAChangeWithoutChangingTheCachedCalendarHistory() = runTest {
         withDatabase { path ->
             val date = original.date

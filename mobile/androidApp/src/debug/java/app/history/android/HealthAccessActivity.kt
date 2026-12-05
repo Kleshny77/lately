@@ -15,7 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 
-class WeightAccessActivity : ComponentActivity() {
+class HealthAccessActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -25,8 +25,9 @@ class WeightAccessActivity : ComponentActivity() {
                         modifier = Modifier.padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(stringResource(R.string.weight_title), style = MaterialTheme.typography.titleLarge)
+                        Text(stringResource(R.string.health_access_title), style = MaterialTheme.typography.titleLarge)
                         Text(stringResource(R.string.weight_access_explanation))
+                        Text(stringResource(R.string.food_day_sleep_explanation))
                         TextButton(onClick = ::finish) { Text(stringResource(R.string.back)) }
                     }
                 }

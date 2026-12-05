@@ -24,6 +24,7 @@ import io.ktor.http.encodedPath
 import kotlinx.io.IOException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlin.time.Instant
 
 private val localHosts = setOf("127.0.0.1", "localhost", "10.0.2.2")
 
@@ -63,6 +64,7 @@ internal class SnapshotRequired : Exception()
 internal class MealCreationRejected(val reason: MealCreationRejection) : Exception()
 internal class CorrectionRejected(val reason: PortionCorrectionRejection) : Exception()
 internal class CorrectionRevisionConflict(val current: MealEntry) : Exception()
+internal class FoodDayRequestRejected(val result: FoodDayContextResult) : Exception()
 
 internal class HistoryApi(private val http: HttpClient) {
     suspend fun signIn(origin: String, credential: String): IssuedSession {
@@ -109,6 +111,51 @@ internal class HistoryApi(private val http: HttpClient) {
         check((summary.knownProteinMg ?: 0) >= 0)
         check(listOfNotNull(summary.estimatedProteinMg, summary.totalProteinMg).all { it.min in 0..it.max })
         return FoodDaySummaryResult.Loaded(summary)
+    }
+
+    suspend fun foodDaySettings(session: StoredSession): FoodDaySettings? {
+        val response = http.get("${session.origin}/v1/nutrition/food-day-settings") {
+            bearerAuth(session.token)
+        }
+        if (response.status == HttpStatusCode.NotFound && response.errorCode() == "food_day_settings_not_found") {
+            return null
+        }
+        response.requireFoodDayResponse()
+        return historyJson.decodeFromString<FoodDaySettings>(response.bodyAsText()).also { check(it.isWellFormed()) }
+    }
+
+    suspend fun saveFoodDaySettings(session: StoredSession, settings: FoodDaySettings): FoodDaySettings {
+        val response = http.put("${session.origin}/v1/nutrition/food-day-settings") {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(settings))
+        }
+        response.requireFoodDayResponse()
+        return historyJson.decodeFromString<FoodDaySettings>(response.bodyAsText()).also { check(it == settings) }
+    }
+
+    suspend fun foodDayBoundary(session: StoredSession, date: String): FoodDayBoundary {
+        val response = http.get("${session.origin}/v1/nutrition/food-day-boundaries/$date") {
+            bearerAuth(session.token)
+        }
+        response.requireFoodDayResponse()
+        return response.readFoodDayBoundary(date)
+    }
+
+    suspend fun saveFoodDayBoundary(
+        session: StoredSession, current: FoodDayBoundary, startsAt: Instant?, timeZone: String?,
+    ): FoodDayBoundary {
+        val body = SaveFoodDayBoundaryRequest(current.revision, startsAt?.toString(), timeZone)
+        val response = http.put("${session.origin}/v1/nutrition/food-day-boundaries/${current.date}") {
+            bearerAuth(session.token)
+            contentType(ContentType.Application.Json)
+            setBody(historyJson.encodeToString(body))
+        }
+        response.requireFoodDayResponse()
+        return response.readFoodDayBoundary(current.date).also { saved ->
+            check(saved.revision > 0 && saved.revision in current.revision..(current.revision + 1))
+            check(saved.timeZone == timeZone && saved.startsAt?.let { Instant.parse(it) } == startsAt?.ceilToMicrosecond())
+        }
     }
 
     suspend fun diaryDays(session: StoredSession, before: String?, limit: Int): DiaryDaysResult {
@@ -503,6 +550,43 @@ private val goalTotalFormat = Regex("0|[1-9][0-9]*")
 
 private suspend fun HttpResponse.errorCode(): String =
     historyJson.decodeFromString<HistoryApiError>(bodyAsText()).code
+
+private suspend fun HttpResponse.requireFoodDayResponse() {
+    if (status == HttpStatusCode.BadRequest) throw FoodDayRequestRejected(FoodDayContextResult.InvalidRequest)
+    if (status == HttpStatusCode.Conflict) {
+        val result = when (errorCode()) {
+            "food_day_time_zone_required" -> FoodDayContextResult.TimeZoneRequired
+            "food_day_boundary_conflict" -> FoodDayContextResult.Conflict
+            "food_day_boundary_order" -> FoodDayContextResult.BoundaryOrder
+            else -> FoodDayContextResult.Error
+        }
+        throw FoodDayRequestRejected(result)
+    }
+    requireStatus(HttpStatusCode.OK)
+}
+
+private suspend fun HttpResponse.readFoodDayBoundary(date: String): FoodDayBoundary =
+    historyJson.decodeFromString<FoodDayBoundary>(bodyAsText()).also { boundary ->
+        check(boundary.date == date && boundary.revision in 0..maxFoodDayRevision)
+        check((boundary.startsAt == null) == (boundary.timeZone == null))
+        boundary.startsAt?.let {
+            check(boundary.revision > 0 && FoodDaySettings(checkNotNull(boundary.timeZone), null).isWellFormed())
+            Instant.parse(it)
+        }
+    }
+
+private fun Instant.ceilToMicrosecond(): Instant {
+    // The server rounds cutoff times up to preserve membership of stored meals.
+    val remainder = nanosecondsOfSecond % 1000
+    return if (remainder == 0) this else Instant.fromEpochSeconds(epochSeconds, nanosecondsOfSecond + 1000 - remainder)
+}
+
+@Serializable
+private data class SaveFoodDayBoundaryRequest(
+    val revision: Long,
+    @SerialName("starts_at") val startsAt: String?,
+    @SerialName("time_zone") val timeZone: String?,
+)
 
 @Serializable
 private data class HistoryApiError(val code: String)

@@ -17,6 +17,8 @@ import app.history.core.DiaryDayTitleWriteResult
 import app.history.core.DiaryEntryCommand
 import app.history.core.DiaryEntryPreparationResult
 import app.history.core.DiaryEntryWriteResult
+import app.history.core.FoodDayContext
+import app.history.core.FoodDayContextResult
 import app.history.core.FoodDaySummaryResult
 import app.history.core.HabitCalendar
 import app.history.core.HabitCalendarScale
@@ -40,6 +42,7 @@ import app.history.core.WellbeingEntryCommand
 import app.history.core.WellbeingEntryPreparationResult
 import app.history.core.WellbeingEntryWriteResult
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -58,7 +61,20 @@ internal data class HistoryScreenState(
     val foodDay: FoodDayDemoState? = null,
 )
 
-internal data class FoodDayDemoState(val date: LocalDate, val result: FoodDaySummaryResult? = null)
+internal data class FoodDayDemoState(
+    val date: LocalDate,
+    val result: FoodDaySummaryResult? = null,
+    val contextResult: FoodDayContextResult? = null,
+    val saving: Boolean = false,
+    val feedback: Int? = null,
+) {
+    val lastSelectableDate: LocalDate
+        get() {
+            val accountZone = (contextResult as? FoodDayContextResult.Loaded)?.context?.settings?.timeZone
+            val zone = accountZone?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: ZoneId.systemDefault()
+            return LocalDate.now(zone).plusDays(1)
+        }
+}
 
 internal data class HabitDemoState(
     val items: List<HabitListEntry> = emptyList(),
@@ -373,27 +389,83 @@ internal class HistoryViewModel(
 
     fun selectFoodDay(date: LocalDate) {
         val current = mutableState.value.foodDay ?: return
-        if (current.date != date && date.year >= 1 && !date.isAfter(LocalDate.now())) loadFoodDay(date)
+        if (!current.saving && current.date != date && date.year >= 1 && !date.isAfter(current.lastSelectableDate)) {
+            loadFoodDay(date)
+        }
     }
 
     fun reloadFoodDay() {
         val day = mutableState.value.foodDay ?: return
-        if (day.result != null) loadFoodDay(day.date)
+        if (day.result != null && !day.saving) loadFoodDay(day.date)
+    }
+
+    fun saveFoodDaySettings(context: FoodDayContext, timeZone: String, bedtime: String?) {
+        writeFoodDay(context) { client.saveFoodDaySettings(context, timeZone, bedtime) }
+    }
+
+    fun saveFoodDayBoundary(context: FoodDayContext, startsAt: String?) {
+        writeFoodDay(context) { client.saveFoodDayBoundary(context, startsAt) }
     }
 
     private fun loadFoodDay(date: LocalDate) {
         cancelFoodDayJob()
-        val request = FoodDayDemoState(date)
-        mutableState.value = mutableState.value.copy(foodDay = request)
+        setFoodDay(FoodDayDemoState(date))
         foodDayJob = viewModelScope.launch {
-            val result = client.foodDaySummary(date.toString())
+            readFoodDay(date)
+        }
+    }
+
+    private fun writeFoodDay(context: FoodDayContext, operation: suspend () -> FoodDayContextResult) {
+        val day = mutableState.value.foodDay ?: return
+        val displayed = (day.contextResult as? FoodDayContextResult.Loaded)?.context
+        if (day.saving || displayed !== context) return
+
+        setFoodDay(day.copy(saving = true, feedback = null))
+        foodDayJob = viewModelScope.launch {
+            val saved = operation()
             currentCoroutineContext().ensureActive()
-            if (result == FoodDaySummaryResult.AuthRequired) {
-                demoAuthRequired()
-            } else {
-                mutableState.value = mutableState.value.copy(foodDay = request.copy(result = result))
+            when (saved) {
+                is FoodDayContextResult.Loaded -> readFoodDay(day.date, saved)
+                FoodDayContextResult.AuthRequired, FoodDayContextResult.StaleSession -> demoAuthRequired()
+                FoodDayContextResult.Conflict -> readFoodDay(day.date, feedback = R.string.food_day_sleep_conflict)
+                FoodDayContextResult.InvalidRequest -> setFoodDay(
+                    day.copy(feedback = R.string.food_day_settings_invalid, saving = false),
+                )
+                FoodDayContextResult.BoundaryOrder -> setFoodDay(
+                    day.copy(feedback = R.string.food_day_sleep_order, saving = false),
+                )
+                FoodDayContextResult.TimeZoneRequired -> readFoodDay(
+                    day.date,
+                    feedback = R.string.food_day_timezone_required,
+                )
+                else -> readFoodDay(day.date, feedback = R.string.food_day_save_unconfirmed)
             }
         }
+    }
+
+    private suspend fun readFoodDay(
+        date: LocalDate,
+        saved: FoodDayContextResult.Loaded? = null,
+        feedback: Int? = null,
+    ) {
+        val requestedDate = date.toString()
+        val context = saved ?: client.foodDayContext(requestedDate)
+        currentCoroutineContext().ensureActive()
+        if (context == FoodDayContextResult.AuthRequired || context == FoodDayContextResult.StaleSession) {
+            demoAuthRequired()
+            return
+        }
+        val summary = client.foodDaySummary(requestedDate)
+        currentCoroutineContext().ensureActive()
+        if (summary == FoodDaySummaryResult.AuthRequired) {
+            demoAuthRequired()
+            return
+        }
+        setFoodDay(FoodDayDemoState(date, summary, context, feedback = feedback))
+    }
+
+    private fun setFoodDay(day: FoodDayDemoState) {
+        mutableState.value = mutableState.value.copy(foodDay = day)
     }
 
     private fun cancelFoodDayJob() {

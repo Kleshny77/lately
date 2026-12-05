@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.IOException
+import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
 class HistoryClient internal constructor(
@@ -40,6 +41,52 @@ class HistoryClient internal constructor(
                 FoodDaySummaryResult.AuthRequired
             } catch (_: IOException) {
                 FoodDaySummaryResult.Offline
+            }
+        }
+
+    suspend fun foodDayContext(date: String): FoodDayContextResult = withFoodDayAccount { session ->
+        if (parseCalendarDate(date) == null) return@withFoodDayAccount FoodDayContextResult.InvalidRequest
+        val settings = api.foodDaySettings(session)
+        val boundary = api.foodDayBoundary(session, date)
+        FoodDayContextResult.Loaded(FoodDayContext(session.scope(), settings, boundary))
+    }
+
+    suspend fun saveFoodDaySettings(
+        context: FoodDayContext, timeZone: String, bedtime: String?,
+    ): FoodDayContextResult = withFoodDayAccount { session ->
+        if (session.scope() != context.scope) return@withFoodDayAccount FoodDayContextResult.StaleSession
+        val settings = FoodDaySettings(timeZone, bedtime)
+        if (!settings.isWellFormed()) return@withFoodDayAccount FoodDayContextResult.InvalidRequest
+        val saved = api.saveFoodDaySettings(session, settings)
+        FoodDayContextResult.Loaded(FoodDayContext(context.scope, saved, context.boundary))
+    }
+
+    suspend fun saveFoodDayBoundary(context: FoodDayContext, startsAt: String?): FoodDayContextResult =
+        withFoodDayAccount { session ->
+            if (session.scope() != context.scope) return@withFoodDayAccount FoodDayContextResult.StaleSession
+            val start = if (startsAt == null) null else try {
+                Instant.parse(startsAt)
+            } catch (_: IllegalArgumentException) {
+                return@withFoodDayAccount FoodDayContextResult.InvalidRequest
+            }
+            val zone = start?.let {
+                context.settings?.timeZone ?: return@withFoodDayAccount FoodDayContextResult.TimeZoneRequired
+            }
+            val saved = api.saveFoodDayBoundary(session, context.boundary, start, zone)
+            FoodDayContextResult.Loaded(FoodDayContext(context.scope, context.settings, saved))
+        }
+
+    private suspend fun withFoodDayAccount(block: suspend (StoredSession) -> FoodDayContextResult): FoodDayContextResult =
+        serialized(onFailure = { FoodDayContextResult.Error }) {
+            val session = readSession() ?: return@serialized FoodDayContextResult.AuthRequired
+            try {
+                block(session)
+            } catch (rejected: FoodDayRequestRejected) {
+                rejected.result
+            } catch (_: AuthenticationRequired) {
+                FoodDayContextResult.AuthRequired
+            } catch (_: IOException) {
+                FoodDayContextResult.Offline
             }
         }
 

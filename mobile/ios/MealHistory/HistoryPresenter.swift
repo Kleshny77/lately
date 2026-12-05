@@ -86,6 +86,29 @@ final class HistoryPresenter {
         }
         return result
     }
+
+    func foodDayContext(date: String) async -> FoodDayContextResult? {
+        await foodDayOperation { try await $0.foodDayContext(date: date) }
+    }
+
+    func saveFoodDaySettings(context: FoodDayContext, timeZone: String, bedtime: String?) async -> FoodDayContextResult? {
+        await foodDayOperation { try await $0.saveFoodDaySettings(context: context, timeZone: timeZone, bedtime: bedtime) }
+    }
+
+    func saveFoodDayBoundary(context: FoodDayContext, startsAt: String?) async -> FoodDayContextResult? {
+        await foodDayOperation { try await $0.saveFoodDayBoundary(context: context, startsAt: startsAt) }
+    }
+
+    private func foodDayOperation(
+        _ operation: (HistoryClient) async throws -> FoodDayContextResult
+    ) async -> FoodDayContextResult? {
+        guard let client else { return nil }
+        let result = try? await operation(client)
+        if !Task.isCancelled, result is FoodDayContextResult.AuthRequired {
+            foodDayNeedsSignIn = true
+        }
+        return result
+    }
     #endif
 
     @discardableResult
