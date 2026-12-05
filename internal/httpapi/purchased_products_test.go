@@ -88,11 +88,13 @@ func TestPurchasedProductResolution(t *testing.T) {
 	largerVariant := &nutrition.ProductVariant{Brand: "Берёза", Name: "Зефир яблочный", PackageQuantityMilli: 300_000, PackageUnit: "g"}
 	larger := createProduct(owner, "Зефир в большой пачке", &nutrition.ProductIdentity{Variant: largerVariant, GTIN: "4006381333931"})
 	saveReceipt(owner, "5", past.Add(24*time.Hour), "Зефир в большой пачке", &nutrition.ProductIdentity{GTIN: larger.Identity.GTIN})
-	result := resolve("зефир")
-	if result.Status != "ambiguous" || result.ProductID != "" || result.Question != "Какой вариант записать?" ||
-		result.HasMore || len(result.Candidates) != 2 || result.Candidates[0].Product.ID != product.ID ||
-		!reflect.DeepEqual(result.Candidates[1].Product, larger) || result.Candidates[1].ReceiptVariant != nil {
-		t.Fatalf("different confirmed sizes: %+v; want both cards and a question", result)
+	for _, query := range []string{"зефир", "зефир?"} {
+		result := resolve(query)
+		if result.Status != "ambiguous" || result.ProductID != "" || result.Question != "Какой вариант записать?" ||
+			result.HasMore || len(result.Candidates) != 2 || result.Candidates[0].Product.ID != product.ID ||
+			!reflect.DeepEqual(result.Candidates[1].Product, larger) || result.Candidates[1].ReceiptVariant != nil {
+			t.Fatalf("%q: %+v; want both cards and a question", query, result)
+		}
 	}
 
 	drinkVariant := &nutrition.ProductVariant{Brand: "Роса", Name: "Напиток", PackageQuantityMilli: 250_500, PackageUnit: "ml"}
@@ -104,17 +106,29 @@ func TestPurchasedProductResolution(t *testing.T) {
 	for _, tc := range []struct{ query, productID string }{
 		{"мой обычный зефир\u00a0200г", product.ID},
 		{"зефир 300 г", larger.ID},
+		{"зефир 300 г?", larger.ID},
+		{"зефир 200 г!", product.ID},
 		{"НАПИТОК 250,5 МЛ", drink.ID},
+		{"НАПИТОК 250,5 МЛ ?", drink.ID},
 		{"вафли 6 шт.", waffles.ID},
+		{"вафли 6 шт.?", waffles.ID},
 	} {
 		result := resolve(tc.query)
 		if result.Status != "matched" || result.ProductID != tc.productID || len(result.Candidates) != 1 {
 			t.Fatalf("%q: %+v; want exact confirmed size for %s", tc.query, result, tc.productID)
 		}
 	}
-	for _, query := range []string{"зефир 200 мл", "напиток 250,501 мл", "старая этикетка 200 г", "старая этикетка 300 г"} {
+	for _, query := range []string{
+		"зефир 250 г?", "зефир 200 мл", "напиток 250,501 мл", "старая этикетка 200 г", "старая этикетка 300 г", "старая этикетка 300 г?",
+	} {
 		if result := resolve(query); result.Status != "no_match" || len(result.Candidates) != 0 {
 			t.Fatalf("%q: %+v; want no match without compatible size evidence", query, result)
+		}
+	}
+	for _, query := range []string{"зефир -300 г?", "зефир 10,0001 г!"} {
+		response := request(handler, http.MethodGet, purchasedProductsPath+"?q="+url.QueryEscape(query), "", "")
+		if result := decode[apiError](t, response, http.StatusBadRequest); result.Code != "invalid_request" || result.Field != "q" {
+			t.Fatalf("invalid search %q: %+v", query, result)
 		}
 	}
 
