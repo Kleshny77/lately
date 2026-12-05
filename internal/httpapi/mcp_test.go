@@ -162,12 +162,36 @@ func TestReadOneMealThroughMCP(t *testing.T) {
 		})
 	}
 
-	otherMeal, err := store.Create(t.Context(), "other-account", "mcp-foreign", nutrition.CreateMeal{
-		Name: "Чужая тестовая запись", Date: "2026-11-24", Grams: 25,
-	})
-	if err != nil {
-		t.Fatal(err)
+	pinnedMeal := func(account, source string) nutrition.Meal {
+		t.Helper()
+		pinnedProduct, err := store.CreateProduct(t.Context(), account, "Продукт для закреплённой версии")
+		if err != nil {
+			t.Fatal(err)
+		}
+		version, err := store.RecordProductComposition(t.Context(), account, pinnedProduct.ID, nutrition.ProductCompositionInput{
+			SourceURL: source, Nutrients: []nutrition.ProductNutrientInput{
+				{NutrientCode: "protein", Unit: "g", AmountMilli: new(int64(0)), BasisMilli: 100_000, BasisUnit: "g"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		meal, err := store.Create(t.Context(), account, "mcp-pinned-zero", nutrition.CreateMeal{
+			Name: pinnedProduct.Name, Date: "2026-11-24", Grams: 25, CompositionVersionID: &version.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meal
 	}
+	const legacySource = "https://example.test/legacy-composition"
+	legacy := pinnedMeal(owner, legacySource)
+	detail := decodeStockMealTool[getMealResult](t, callMCPTool(t, client, "get_meal", map[string]any{"meal_id": legacy.ID}))
+	if legacy.ProductID != nil || legacy.ProteinMg == nil || *legacy.ProteinMg != 0 ||
+		!reflect.DeepEqual(detail.Meal, legacy) || detail.ConfirmedProteinSourceURL != legacySource {
+		t.Fatalf("pinned zero without a product ID did not return its composition source: %+v", detail)
+	}
+	otherMeal := pinnedMeal("other-account", "https://example.test/foreign-composition")
 	deletedMeal, err := store.Create(t.Context(), owner, "mcp-deleted", nutrition.CreateMeal{
 		Name: "Удалённая тестовая запись", Date: "2026-11-24", Grams: 25,
 	})

@@ -79,23 +79,31 @@ func TestStockMealEvidenceSeparatesExactEstimatedAndUnknownThroughOAuthMCP(t *te
 			stockReceiptBody(receipt.ID, index+1)), http.StatusCreated)
 	}
 	versionPath := "/v1/products/" + small.ID + "/composition-versions"
-	version := decode[productCompositionResponse](t, request(rest, http.MethodPost, versionPath,
-		"confirm-small-protein", confirmationBody), http.StatusCreated)
-	const estimateSource = "https://example.test/label-300g"
-	label := decode[nutrition.PackageReading](t, request(rest, http.MethodPost, "/v1/products/"+large.ID+"/package-readings",
-		"capture-large-estimate", encode(nutrition.PackageReadingInput{
-			PackageRevision: "synthetic-300g", Identity: *large.Identity,
-			Panels: []packagelabel.Panel{{Side: "back", SourceURL: estimateSource, Text: "На 100 г\nБелок 8,2 г"}},
+	const headerSource = "https://example.test/verified-energy"
+	const proteinSource = "https://example.test/verified-protein"
+	header := decode[productCompositionResponse](t, request(rest, http.MethodPost, versionPath,
+		"confirm-small-energy", encode(productCompositionRequest{
+			SourceURL: headerSource,
+			Nutrients: []productNutrientRequest{{Code: "energy", Unit: "kcal", BasisMilli: 100_000, BasisUnit: "g", AmountMilli: new(int64(65_000))}},
+		})), http.StatusCreated)
+	label := decode[nutrition.PackageReading](t, request(rest, http.MethodPost, "/v1/products/"+small.ID+"/package-readings",
+		"capture-small-protein", encode(nutrition.PackageReadingInput{
+			PackageRevision: "synthetic-150g", Identity: *small.Identity,
+			Panels: []packagelabel.Panel{{Side: "back", SourceURL: proteinSource, Text: "На 100 г\nБелок 12 г"}},
 		})), http.StatusCreated)
 	for range 2 {
 		if processed, err := store.ProcessNextNutrientSearch(ctx); err != nil || !processed {
 			t.Fatalf("local nutrient search did not process both purchases: processed=%v error=%v", processed, err)
 		}
 	}
-	search := decode[nutrition.NutrientSearch](t, request(rest, http.MethodGet, "/v1/products/"+large.ID+"/nutrient-search", "", ""), http.StatusOK)
-	if search.Status != "found" || search.PackageReadingID == nil || *search.PackageReadingID != label.ID || search.CompositionVersionID != nil {
-		t.Fatalf("estimate should come from the large package label, without a confirmed composition: %+v", search)
+	search := decode[nutrition.NutrientSearch](t, request(rest, http.MethodGet, "/v1/products/"+small.ID+"/nutrient-search", "", ""), http.StatusOK)
+	if search.Status != "found" || search.PackageReadingID == nil || *search.PackageReadingID != label.ID ||
+		search.CompositionVersionID == nil || *search.CompositionVersionID == header.ID {
+		t.Fatalf("search did not confirm the label in a mixed composition: %+v", search)
 	}
+	version := decode[productCompositionResponse](t, request(rest, http.MethodGet, versionPath+"/"+*search.CompositionVersionID,
+		"", ""), http.StatusOK)
+	const estimateSource = "https://example.test/similar-yogurt-300g"
 
 	purchases := decode[nutrition.PurchasedProductResolution](t, request(rest, http.MethodGet,
 		purchasedProductsPath+"?q="+url.QueryEscape(name), "", ""), http.StatusOK)
@@ -158,6 +166,7 @@ func TestStockMealEvidenceSeparatesExactEstimatedAndUnknownThroughOAuthMCP(t *te
 	known["stock_debit"] = map[string]any{"lot_id": lots[0].ID, "quantity_milli": "1000", "quantity_unit": "piece"}
 	estimated := recording("estimate-without-lot", "Йогурт из упаковки 300 г", 125)
 	estimated["product_id"], estimated["stock_debit_pending_reason"] = large.ID, "lot_unknown"
+	estimated["protein_estimate"] = nutrition.ProteinEstimate{ProteinMgPer100g: new(8200), SourceURL: estimateSource}
 	command := map[string]any{"items": []map[string]any{
 		{"recording": known}, {"recording": estimated}, {"recording": recording("unknown-protein", unknownName, 80)},
 	}}
@@ -174,6 +183,17 @@ func TestStockMealEvidenceSeparatesExactEstimatedAndUnknownThroughOAuthMCP(t *te
 		{Status: "pending", Reason: "lot_unknown"},
 		{Status: "not_requested"},
 	}
+	expectRead := func(meal nutrition.Meal, source string) {
+		t.Helper()
+		result := callMCPTool(t, client, "get_meal", map[string]any{"meal_id": meal.ID})
+		mcpRead := decodeStockMealTool[getMealResult](t, result)
+		_, hasSource := decodeStockMealTool[map[string]any](t, result)["confirmed_protein_source_url"]
+		restRead := decode[nutrition.Meal](t, request(rest, http.MethodGet, "/v1/meals/"+meal.ID, "", ""), http.StatusOK)
+		if !reflect.DeepEqual(mcpRead.Meal, meal) || !reflect.DeepEqual(restRead, meal) ||
+			mcpRead.ConfirmedProteinSourceURL != source || hasSource != (source != "") {
+			t.Fatalf("meal read changed its saved facts or provenance: saved=%+v MCP=%+v REST=%+v, want source %q", meal, mcpRead, restRead, source)
+		}
+	}
 	for i, item := range saved.Items {
 		if item.Status != "recorded" || item.Recording == nil || item.Recording.Meal.ID == "" ||
 			!reflect.DeepEqual(item.Recording.StockDebit, stockDebitResult(wantDebits[i])) {
@@ -181,11 +201,7 @@ func TestStockMealEvidenceSeparatesExactEstimatedAndUnknownThroughOAuthMCP(t *te
 		}
 		meal := item.Recording.Meal
 		path := "/v1/meals/" + meal.ID
-		mcpRead := decodeStockMealTool[nutrition.Meal](t, callMCPTool(t, client, "get_meal", map[string]any{"meal_id": meal.ID}))
-		restRead := decode[nutrition.Meal](t, request(rest, http.MethodGet, path, "", ""), http.StatusOK)
-		if !reflect.DeepEqual(mcpRead, meal) || !reflect.DeepEqual(restRead, meal) {
-			t.Fatalf("MCP and REST disagree with saved item %d: saved=%+v MCP=%+v REST=%+v", i, meal, mcpRead, restRead)
-		}
+		expectRead(meal, []string{proteinSource, "", ""}[i])
 		expectMealStockDebit(t, request(rest, http.MethodGet, path+"/stock-debit", "", ""), wantDebits[i])
 	}
 
@@ -196,7 +212,8 @@ func TestStockMealEvidenceSeparatesExactEstimatedAndUnknownThroughOAuthMCP(t *te
 		t.Fatalf("known meal did not retain the confirmed composition: %+v", exactMeal)
 	}
 	if source := decode[productCompositionResponse](t, request(rest, http.MethodGet, versionPath+"/"+*exactMeal.CompositionVersionID,
-		"", ""), http.StatusOK); !reflect.DeepEqual(source, version) || source.SourceURL != "https://example.test/verified-label" {
+		"", ""), http.StatusOK); !reflect.DeepEqual(source, version) || source.SourceURL != headerSource ||
+		len(source.Nutrients) != 2 || source.Nutrients[1].Code != "protein" || source.Nutrients[1].SourceURL != proteinSource {
 		t.Fatalf("confirmed meal lost the source of its composition: %+v", source)
 	}
 	if estimateMeal.Grams != 125 || estimateMeal.ProductID == nil || *estimateMeal.ProductID != large.ID ||
@@ -238,6 +255,59 @@ func TestStockMealEvidenceSeparatesExactEstimatedAndUnknownThroughOAuthMCP(t *te
 	}
 	if total := readTotal(); !reflect.DeepEqual(total, wantTotal) {
 		t.Fatalf("retry changed the day total: %+v", total)
+	}
+	newer := decode[productCompositionResponse](t, request(rest, http.MethodPost, versionPath,
+		"confirm-newer-protein", encode(productCompositionRequest{
+			SourceURL: "https://example.test/newer-label",
+			Nutrients: []productNutrientRequest{{Code: "protein", Unit: "g", BasisMilli: 100_000, BasisUnit: "g", AmountMilli: new(int64(16_000))}},
+		})), http.StatusCreated)
+	if newer.ID == version.ID {
+		t.Fatalf("fixture did not create an alternate composition: %+v", newer)
+	}
+	for _, step := range []struct {
+		meal   nutrition.Meal
+		source string
+		grams  int
+		key    string
+	}{
+		{exactMeal, proteinSource, 125, "correct-verified-portion"},
+		{estimateMeal, "", 150, "correct-estimated-portion"},
+	} {
+		expectRead(step.meal, step.source)
+		args := correctionArguments(step.meal.ID, step.grams, step.meal.Revision, step.key)
+		correct := func() nutrition.Meal {
+			t.Helper()
+			result := callMCPTool(t, client, "correct_meal_portion", args)
+			if _, hasSource := decodeStockMealTool[map[string]any](t, result)["confirmed_protein_source_url"]; hasSource {
+				t.Fatal("correction receipt exposed the read-only detail field")
+			}
+			return decodeStockMealTool[nutrition.Meal](t, result)
+		}
+		corrected := correct()
+		if corrected.ID != step.meal.ID || corrected.Revision != step.meal.Revision+1 || corrected.Grams != step.grams ||
+			corrected.Date != step.meal.Date || !corrected.RecordedAt.Equal(step.meal.RecordedAt) ||
+			!reflect.DeepEqual(corrected.CompositionVersionID, step.meal.CompositionVersionID) ||
+			!reflect.DeepEqual(corrected.ProteinEstimate, step.meal.ProteinEstimate) {
+			t.Fatalf("portion correction changed the stored evidence: before=%+v after=%+v", step.meal, corrected)
+		}
+		expectRead(corrected, step.source)
+		if retry := correct(); !reflect.DeepEqual(retry, corrected) {
+			t.Fatalf("correction replay did not return the same receipt: %+v", retry)
+		}
+		revisions := decode[[]nutrition.Meal](t, request(rest, http.MethodGet, "/v1/meals/"+step.meal.ID+"/revisions", "", ""), http.StatusOK)
+		if len(revisions) != 2 {
+			t.Fatalf("correction and retry changed the revision count: %+v", revisions)
+		}
+	}
+	expectRead(unknownMeal, "")
+	wantTotal.KnownProtein = new(int64(15000))
+	wantTotal.EstimatedProteinMg = &nutrition.AmountRange{Min: 12300, Max: 12300}
+	wantTotal.TotalProteinMg = &nutrition.AmountRange{Min: 27300, Max: 27300}
+	if total := readTotal(); !reflect.DeepEqual(total, wantTotal) {
+		t.Fatalf("portion corrections changed the evidence in the day total: got=%+v want=%+v", total, wantTotal)
+	}
+	if snapshot := readSnapshot(); snapshot.Cursor != 5 || len(snapshot.Meals) != 3 {
+		t.Fatalf("correction replay changed the count or advanced its cursor: %+v", snapshot)
 	}
 	for _, lot := range lots {
 		expectStockBalance(t, rest, lot.ID, 1000)

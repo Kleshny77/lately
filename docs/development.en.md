@@ -393,6 +393,8 @@ For each `/mcp` request, the server verifies the token and intersects its scopes
 
 `meals:read` enables `get_meal` and `meals:write` enables `correct_meal_portion`. With both scopes, both tools are available. Pass a `meal_id` from the owner's history. IDs absent from that account return `meal_not_found`.
 
+In `get_meal` details, `confirmed_protein_source_url` links to the protein source in the saved composition version. Show the full link when asked or in meal details, and always label values in `protein_estimate` as estimates.
+
 With `meals:read`, `explain_daily_protein_change` takes a date in `YYYY-MM-DD` format. It returns the current summary and the contribution of the latest linked change to one meal. It distinguishes known, estimated, and unknown contributions for adjacent revisions. With two numeric contributions, it returns the change in each bound of the displayed range. `meal_web_path` opens the entry after sign-in. To get an absolute `meal_url` in OAuth mode, set `DAILY_WEB_ORIGIN` to the public HTTPS origin of the web app, such as `https://app.example.test`.
 
 With `meals:read`, `list_meals_for_date` lists up to 20 weighed entries for `date` and indicates truncation. After selection and confirmation, `repeat_meal` with `meals:read` and `meals:write` takes `source_meal_id`, the displayed `source_revision`, the new date, optional `grams`, and `idempotency_key`. The new entry uses the saved composition of the selected meal. Retry with the same parameters and key.
