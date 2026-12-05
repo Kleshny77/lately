@@ -122,6 +122,12 @@ var mcpHabitsGrantSchema string
 //go:embed schema_mcp_weight_grant.sql
 var mcpWeightGrantSchema string
 
+//go:embed schema_food_day_nights.sql
+var foodDayNightsSchema string
+
+//go:embed schema_food_day_preferences.sql
+var foodDayPreferencesSchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -217,7 +223,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema,
-			replaceMealStockDebitSchema, mcpHabitsGrantSchema, mcpWeightGrantSchema,
+			replaceMealStockDebitSchema, mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -337,17 +343,27 @@ func (s *Store) StockMealRecording(ctx context.Context, account, operation strin
 	return &meal, nil
 }
 
+// NormalizeMealConsumedAt applies the range and precision used to store an exact time of eating.
+func NormalizeMealConsumedAt(at *time.Time) (*time.Time, error) {
+	if at == nil {
+		return nil, nil
+	}
+	consumedAt := at.UTC().Truncate(time.Microsecond)
+	if consumedAt.IsZero() || consumedAt.Year() < 1 || consumedAt.Year() > 9999 {
+		return nil, ErrInvalidMealConsumedAt
+	}
+	return &consumedAt, nil
+}
+
 func normalizeMealCreation(input CreateMeal) (CreateMeal, pgtype.UUID, error) {
 	if err := validateVoiceTranscript(input.VoiceTranscript); err != nil {
 		return input, pgtype.UUID{}, err
 	}
-	if input.ConsumedAt != nil {
-		consumedAt := input.ConsumedAt.UTC().Truncate(time.Microsecond)
-		if consumedAt.IsZero() || consumedAt.Year() < 1 || consumedAt.Year() > 9999 {
-			return input, pgtype.UUID{}, ErrInvalidMealConsumedAt
-		}
-		input.ConsumedAt = &consumedAt
+	consumedAt, err := NormalizeMealConsumedAt(input.ConsumedAt)
+	if err != nil {
+		return input, pgtype.UUID{}, err
 	}
+	input.ConsumedAt = consumedAt
 	if input.StockDebitPendingReason != nil &&
 		(input.StockDebit != nil || !validPendingStockReason(*input.StockDebitPendingReason)) {
 		return input, pgtype.UUID{}, InvalidStockInput{Field: "stock_debit_pending_reason"}

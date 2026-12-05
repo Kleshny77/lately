@@ -25,6 +25,11 @@ type WeekDaySummary struct {
 	EstimatedProteinCount int64   `json:"meals_with_estimated_protein"`
 }
 
+const energyAndEstimateCoverageSQL = `count(energy_kcal) AS meals_with_energy,
+	trim_scale(sum(energy_kcal))::text AS known_energy_kcal,
+	count(*) FILTER (WHERE protein_mg IS NULL AND estimated_min IS NOT NULL AND estimated_max IS NOT NULL)
+		AS meals_with_estimated_protein`
+
 // WeekSummary reads seven calendar dates ending on the supplied date.
 func (s *Store) WeekSummary(ctx context.Context, account, date string) (WeekSummary, error) {
 	from, ok := nutritionWindowStart(date, nutritionWeekDays)
@@ -62,11 +67,7 @@ func readCalendarNutritionDays(ctx context.Context, db interface {
 		WHERE meals.account_id = $1 AND meals.deleted_at IS NULL
 			AND meals.event_date BETWEEN $2::text::date AND $3::text::date
 	), daily AS (
-		SELECT event_date, count(*) AS meal_count, count(energy_kcal) AS meals_with_energy,
-			trim_scale(sum(energy_kcal))::text AS known_energy_kcal,
-			count(*) FILTER (WHERE protein_mg IS NULL AND estimated_min IS NOT NULL AND estimated_max IS NOT NULL)
-				AS meals_with_estimated_protein,
-			`+proteinSummarySQL+`
+		SELECT event_date, count(*) AS meal_count, `+energyAndEstimateCoverageSQL+`, `+proteinSummarySQL+`
 		FROM contributions
 		GROUP BY event_date
 	)

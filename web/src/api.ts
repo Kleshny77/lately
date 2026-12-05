@@ -62,6 +62,15 @@ type NutritionDayMeal = Readonly<{
 
 export type NutritionDayMeals = Readonly<{ date: string; meals: NutritionDayMeal[] }>;
 
+type FoodDayMeal = NutritionDayMeal & Readonly<{
+  recordedDate: string;
+  consumedAt: string | null;
+  basis: "confirmed_wake" | "recorded_date" | "configured_bedtime" | "default_boundary";
+}>;
+
+export type FoodDayPreferences = Readonly<{ timeZone: string | null; bedtime: string | null }>;
+export type FoodDayOverview = Readonly<{ summary: NutritionWeekDay; meals: FoodDayMeal[]; preferences: FoodDayPreferences }>;
+
 export type PortionCorrection = Readonly<{
   mealId: string;
   grams: number;
@@ -78,7 +87,7 @@ export type PortionCorrectionOutcome =
 
 const mealIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const mealFragmentPrefix = "#meal=";
-const weightTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const offsetTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const calendarDatePattern = /^(?!0000)\d{4}-\d{2}-\d{2}$/;
 const energyKcalPattern = /^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$/;
 const nutrientCodePattern = /^[a-z][a-z0-9_]{0,63}$/;
@@ -243,6 +252,32 @@ function parseNutritionDayMeal(value: unknown): NutritionDayMeal {
     throw new Error("Invalid nutrition day meal");
   }
   return { id, name, energyKcal, proteinMg, estimatedProteinMg: parseProteinRange(estimated_protein_mg) };
+}
+
+function parseFoodDayMeal(value: unknown, date: string): FoodDayMeal {
+  if (!object(value)) throw new Error("Invalid food day meal");
+  const { recorded_date: recordedDate, consumed_at: consumedAt, basis } = value;
+  if (
+    typeof recordedDate !== "string" || calendarDateOffset(recordedDate, 0) === null ||
+    (consumedAt !== null &&
+      (typeof consumedAt !== "string" || !offsetTimestampPattern.test(consumedAt) || !Number.isFinite(Date.parse(consumedAt)))) ||
+    (basis !== "confirmed_wake" && basis !== "recorded_date" && basis !== "configured_bedtime" && basis !== "default_boundary") ||
+    (basis !== "recorded_date" && consumedAt === null) ||
+    (basis === "recorded_date" && recordedDate !== date)
+  ) {
+    throw new Error("Invalid food day meal basis");
+  }
+  return { ...parseNutritionDayMeal(value), recordedDate, consumedAt, basis };
+}
+
+function parseFoodDayPreferences(value: unknown): FoodDayPreferences {
+  if (!object(value)) throw new Error("Invalid food day preferences");
+  const { time_zone: timeZone, bedtime } = value;
+  if (timeZone !== null && (typeof timeZone !== "string" || timeZone.length === 0) ||
+      bedtime !== null && (timeZone === null || typeof bedtime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(bedtime))) {
+    throw new Error("Invalid food day preferences");
+  }
+  return { timeZone, bedtime };
 }
 
 function parseMeal(value: unknown): Meal {
@@ -453,6 +488,43 @@ export async function getNutritionDayMeals(session: Session, date: string, signa
   return { date, meals: data.meals.map(parseNutritionDayMeal) };
 }
 
+export async function getFoodDayOverview(session: Session, date: string, signal: AbortSignal): Promise<FoodDayOverview> {
+  if (calendarDateOffset(date, 0) === null) throw new Error("Invalid food day date");
+  const response = await request("/v1/nutrition/food-days/" + date + "/overview", 200, { headers: bearer(session), signal });
+  const data: unknown = await response.json();
+  if (!object(data) || !Array.isArray(data.meals)) throw new Error("Invalid food day response");
+  const summary = parseNutritionWeekDay(data.summary, date);
+  const meals = data.meals.map((value) => parseFoodDayMeal(value, date));
+  if (
+    summary.mealCount !== meals.length ||
+    new Set(meals.map(({ id }) => id.toLowerCase())).size !== meals.length ||
+    summary.mealsWithEnergy !== meals.filter(({ energyKcal }) => energyKcal !== null).length ||
+    summary.mealsWithProtein !== meals.filter(({ proteinMg, estimatedProteinMg }) => proteinMg !== null || estimatedProteinMg !== null).length
+  ) {
+    throw new Error("Invalid food day coverage");
+  }
+  const preferences = data.preferences === undefined ? { timeZone: null, bedtime: null } : parseFoodDayPreferences(data.preferences);
+  if (meals.some(({ basis }) =>
+    basis === "configured_bedtime" && preferences.bedtime === null ||
+    basis === "default_boundary" && (preferences.timeZone === null || preferences.bedtime !== null)
+  )) throw new Error("Invalid food day fallback basis");
+  return { summary, meals, preferences };
+}
+
+export async function setFoodDayPreferences(
+  session: Session, timeZone: string, bedtime: string | null, signal: AbortSignal,
+): Promise<FoodDayPreferences> {
+  const response = await request("/v1/nutrition/food-day-preferences", 200, {
+    method: "PUT",
+    headers: { ...bearer(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ time_zone: timeZone, bedtime }),
+    signal,
+  });
+  const saved = parseFoodDayPreferences(await response.json());
+  if (saved.timeZone !== timeZone || saved.bedtime !== bedtime) throw new Error("Unexpected saved food day preferences");
+  return saved;
+}
+
 export async function getLatestWeight(session: Session, signal: AbortSignal): Promise<WeightMeasurement | null> {
   const response = await request("/v1/health/weight?limit=1", 200, { headers: bearer(session), signal });
   const data: unknown = await response.json();
@@ -463,7 +535,7 @@ export async function getLatestWeight(session: Session, signal: AbortSignal): Pr
   const { kilograms, measured_at: measuredAt } = data.latest;
   if (
     typeof kilograms !== "number" || !Number.isFinite(kilograms) || kilograms <= 0 ||
-    typeof measuredAt !== "string" || !weightTimestampPattern.test(measuredAt) ||
+    typeof measuredAt !== "string" || !offsetTimestampPattern.test(measuredAt) ||
     !Number.isFinite(Date.parse(measuredAt))
   ) {
     throw new Error("Invalid latest weight");
