@@ -990,7 +990,7 @@ paths:
                 properties:
                   code: {type: string, enum: [product_not_found, composition_version_not_found]}
         '409':
-          description: Известный штрихкод или фасовка не совпадают с данными упаковки, либо ключ уже использован с другими данными.
+          description: Штрихкод или фасовка не совпадают с карточкой, штрихкод закреплён за другой карточкой этого аккаунта или ключ уже использован с другими данными.
           content:
             application/json:
               schema:

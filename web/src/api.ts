@@ -1,4 +1,4 @@
-export type Session = Readonly<{ accessToken: string }>;
+export type Session = Readonly<{ accessToken: string; accountId: string }>;
 
 export type DiaryAccess = "off" | "events" | "transcript";
 
@@ -34,6 +34,24 @@ export type NutritionWeek = Readonly<{
   days: NutritionWeekDay[];
 }>;
 
+export type NutrientReportDays = 7 | 30;
+
+export type NutrientReportAmount = Readonly<{
+  code: string;
+  amountG: string;
+  mealsWithAmount: number;
+}>;
+
+export type NutrientReportDay = NutritionWeekDay & Readonly<{
+  nutrients: readonly NutrientReportAmount[];
+}>;
+
+export type NutrientReport = Readonly<{
+  from: string;
+  to: string;
+  days: NutrientReportDay[];
+}>;
+
 type NutritionDayMeal = Readonly<{
   id: string;
   name: string;
@@ -63,6 +81,8 @@ const mealFragmentPrefix = "#meal=";
 const weightTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const calendarDatePattern = /^(?!0000)\d{4}-\d{2}-\d{2}$/;
 const energyKcalPattern = /^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$/;
+const nutrientCodePattern = /^[a-z][a-z0-9_]{0,63}$/;
+const nutrientMassPattern = /^(0|[1-9][0-9]*)(\.[0-9]{1,12})?$/;
 const nutritionWeekDays = 7;
 
 export function mealIdFromFragment(fragment: string): string | null {
@@ -85,6 +105,56 @@ function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function portionCorrectionKey(accountId: string, mealId: string): string {
+  return "lately:portion-correction:" + JSON.stringify([accountId, mealId.toLowerCase()]);
+}
+
+export function readPendingPortionCorrection(accountId: string, mealId: string): PortionCorrection | null {
+  try {
+    const raw = sessionStorage.getItem(portionCorrectionKey(accountId, mealId));
+    if (raw === null) return null;
+    const command: unknown = JSON.parse(raw);
+    if (!object(command) || Object.keys(command).length !== 4 ||
+      typeof command.mealId !== "string" || !mealIdPattern.test(command.mealId) ||
+      command.mealId.toLowerCase() !== mealId.toLowerCase() ||
+      typeof command.grams !== "number" || !validPortionGrams(command.grams) ||
+      typeof command.revision !== "number" || !validCorrectionRevision(command.revision) ||
+      typeof command.idempotencyKey !== "string" || !mealIdPattern.test(command.idempotencyKey)) return null;
+    return { mealId: command.mealId, grams: command.grams, revision: command.revision, idempotencyKey: command.idempotencyKey };
+  } catch {
+    return null;
+  }
+}
+
+export function rememberPendingPortionCorrection(accountId: string, command: PortionCorrection): PortionCorrection {
+  const pending = readPendingPortionCorrection(accountId, command.mealId);
+  if (pending !== null) {
+    const sameCommand = pending.idempotencyKey === command.idempotencyKey &&
+      pending.grams === command.grams && pending.revision === command.revision;
+    return sameCommand ? command : pending;
+  }
+  try {
+    const { mealId, grams, revision, idempotencyKey } = command;
+    sessionStorage.setItem(portionCorrectionKey(accountId, mealId), JSON.stringify({ mealId, grams, revision, idempotencyKey }));
+  } catch {
+    // The open page can still retry the command if the browser blocks storage.
+  }
+  return command;
+}
+
+export function forgetPendingPortionCorrection(accountId: string, command: PortionCorrection): void {
+  if (readPendingPortionCorrection(accountId, command.mealId)?.idempotencyKey !== command.idempotencyKey) return;
+  try {
+    sessionStorage.removeItem(portionCorrectionKey(accountId, command.mealId));
+  } catch {
+    // A later retry is safe even if the browser blocks removal.
+  }
+}
+
+export function mostRecentMeal(loaded: Meal, outcome: Meal): Meal {
+  return loaded.revision > outcome.revision ? loaded : outcome;
+}
+
 function nonnegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -104,6 +174,10 @@ function calendarDateOffset(input: string, offset: number): string | null {
 
 export function nutritionWeekStart(endDate: string): string | null {
   return calendarDateOffset(endDate, 1 - nutritionWeekDays);
+}
+
+export function nutritionReportStart(endDate: string, days: NutrientReportDays): string | null {
+  return days === 7 || days === 30 ? calendarDateOffset(endDate, 1 - days) : null;
 }
 
 function parseProteinRange(value: unknown): ProteinRange | null {
@@ -137,6 +211,26 @@ function parseNutritionWeekDay(value: unknown, date: string | null): NutritionWe
     throw new Error("Invalid protein coverage");
   }
   return { date, mealCount, energyKcal, mealsWithEnergy, proteinMg, proteinEstimated: estimatedProtein > 0, mealsWithProtein };
+}
+
+function parseNutrientReportDay(value: unknown, date: string | null): NutrientReportDay {
+  const day = parseNutritionWeekDay(value, date);
+  if (!object(value) || !Array.isArray(value.nutrients)) throw new Error("Invalid nutrient report amounts");
+  const seenCodes = new Set(["energy", "protein"]);
+  const nutrients = value.nutrients.map((amount: unknown): NutrientReportAmount => {
+    if (!object(amount)) throw new Error("Invalid nutrient report amount");
+    const { nutrient_code: code, known_amount_g: amountG, meals_with_amount: mealsWithAmount } = amount;
+    if (
+      typeof code !== "string" || !nutrientCodePattern.test(code) || seenCodes.has(code) ||
+      typeof amountG !== "string" || !nutrientMassPattern.test(amountG) ||
+      !nonnegativeInteger(mealsWithAmount) || mealsWithAmount < 1 || mealsWithAmount > day.mealCount
+    ) {
+      throw new Error("Invalid nutrient report amount");
+    }
+    seenCodes.add(code);
+    return { code, amountG, mealsWithAmount };
+  });
+  return { ...day, nutrients };
 }
 
 function parseNutritionDayMeal(value: unknown): NutritionDayMeal {
@@ -300,10 +394,11 @@ export async function signIn(credential: string, signal: AbortSignal): Promise<S
     signal,
   });
   const data: unknown = await response.json();
-  if (!object(data) || typeof data.access_token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(data.access_token)) {
+  if (!object(data) || typeof data.access_token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(data.access_token) ||
+    typeof data.account_id !== "string" || data.account_id.trim().length === 0) {
     throw new Error("Invalid session response");
   }
-  return { accessToken: data.access_token };
+  return { accessToken: data.access_token, accountId: data.account_id };
 }
 
 export async function getHistory(session: Session, signal: AbortSignal): Promise<Meal[]> {
@@ -326,6 +421,25 @@ export async function getNutritionWeek(session: Session, endDate: string, signal
     from,
     to: endDate,
     days: data.days.map((day, offset) => parseNutritionWeekDay(day, calendarDateOffset(from, offset))),
+  };
+}
+
+export async function getNutrientReport(
+  session: Session, endDate: string, days: NutrientReportDays, signal: AbortSignal,
+): Promise<NutrientReport> {
+  const from = nutritionReportStart(endDate, days);
+  if (from === null) throw new Error("Invalid nutrient report period");
+  const response = await request("/v1/nutrition/report/" + endDate + "?days=" + days, 200, {
+    headers: bearer(session), signal,
+  });
+  const data: unknown = await response.json();
+  if (!object(data) || data.from !== from || data.to !== endDate || !Array.isArray(data.days) || data.days.length !== days) {
+    throw new Error("Invalid nutrient report response");
+  }
+  return {
+    from,
+    to: endDate,
+    days: data.days.map((day, offset) => parseNutrientReportDay(day, calendarDateOffset(from, offset))),
   };
 }
 

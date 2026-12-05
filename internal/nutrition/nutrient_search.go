@@ -286,6 +286,9 @@ func (s *Store) ProcessNextNutrientSearch(ctx context.Context) (bool, error) {
 			return err
 		}
 
+		if err := resolveReceiptPackageEvidence(ctx, tx, job); err != nil {
+			return err
+		}
 		local, err := readLocalNutrientEvidence(ctx, tx, job)
 		if err != nil {
 			return err
