@@ -36,7 +36,7 @@ type Verifier struct {
 	clientIDs     map[string]struct{}
 }
 
-// ParseResourceURL validates the canonical OAuth audience used by the MCP endpoint.
+// ParseResourceURL validates the canonical upstream MCP URL.
 func ParseResourceURL(raw string) (*url.URL, error) {
 	return parseResourceURL(raw, "/mcp", "MCP")
 }
@@ -76,21 +76,33 @@ func NewVerifier(ctx context.Context, issuer, resource, clientID string, client 
 
 // NewVerifierForClients verifies tokens from registered clients against one issuer and resource.
 func NewVerifierForClients(ctx context.Context, issuer, resource string, clientIDs []string, client *http.Client) (*Verifier, error) {
-	return newVerifier(ctx, issuer, resource, clientIDs, "/mcp", "MCP", client)
+	mcpResource, err := NewMCPResource(resource, "")
+	if err != nil {
+		return nil, err
+	}
+	return mcpResource.NewVerifierForClients(ctx, issuer, clientIDs, client)
+}
+
+// NewVerifierForClients verifies tokens against this resource's selected audience.
+func (r MCPResource) NewVerifierForClients(ctx context.Context, issuer string, clientIDs []string, client *http.Client) (*Verifier, error) {
+	if r.audience == "" {
+		return nil, errors.New("MCP OAuth resource is required")
+	}
+	return newVerifier(ctx, issuer, r.audience, clientIDs, "MCP", client)
 }
 
 // NewAliceVerifier uses a separate client and audience with the same access-token checks.
 func NewAliceVerifier(ctx context.Context, issuer, resource, clientID string, client *http.Client) (*Verifier, error) {
-	return newVerifier(ctx, issuer, resource, []string{clientID}, "/alice/webhook", "Alice", client)
+	if _, err := ParseAliceResourceURL(resource); err != nil {
+		return nil, err
+	}
+	return newVerifier(ctx, issuer, resource, []string{clientID}, "Alice", client)
 }
 
-func newVerifier(ctx context.Context, issuer, resource string, clientIDs []string, path, profile string, client *http.Client) (*Verifier, error) {
+func newVerifier(ctx context.Context, issuer, resource string, clientIDs []string, profile string, client *http.Client) (*Verifier, error) {
 	issuerURL, err := parseHTTPSEndpoint(issuer)
 	if err != nil {
 		return nil, errors.New(profile + " OAuth issuer must be an HTTPS URL")
-	}
-	if _, err := parseResourceURL(resource, path, profile); err != nil {
-		return nil, err
 	}
 	if len(clientIDs) == 0 {
 		return nil, errors.New("no " + profile + " OAuth client IDs configured")
