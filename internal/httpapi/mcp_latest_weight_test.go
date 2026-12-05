@@ -181,7 +181,7 @@ func TestLatestWeightThroughOAuthMCP(t *testing.T) {
 		expectStatus(t, request(managed, http.MethodPut, MCPWeightGrantPath, "", invalid), http.StatusBadRequest)
 	}
 
-	baseTools := []string{"get_meal", dailyProteinChangeTool, listMealsForDateTool}
+	baseTools := []string{"get_meal", dailyProteinChangeTool, listMealsForDateTool, wakeFoodDayToolName}
 	checkTools("both", baseTools...)
 	checkUnavailable("both")
 	checkAccess(http.MethodPut, enable, true)

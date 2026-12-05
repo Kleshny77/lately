@@ -25,8 +25,8 @@ class WeightAccessActivity : ComponentActivity() {
                         modifier = Modifier.padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(stringResource(R.string.weight_title), style = MaterialTheme.typography.titleLarge)
-                        Text(stringResource(R.string.weight_access_explanation))
+                        Text(stringResource(R.string.health_access_title), style = MaterialTheme.typography.titleLarge)
+                        Text(stringResource(R.string.health_access_explanation))
                         TextButton(onClick = ::finish) { Text(stringResource(R.string.back)) }
                     }
                 }

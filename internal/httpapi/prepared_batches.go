@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 
 	"lately/internal/nutrition"
@@ -8,6 +10,48 @@ import (
 
 const preparedBatchesPath = "/v1/prepared-batches"
 const preparedBatchBodyLimitBytes = 32 * 1024
+
+type preparedPortionSizeInput struct {
+	Basis    json.RawMessage `json:"basis"`
+	Fraction json.RawMessage `json:"fraction"`
+	Grams    json.RawMessage `json:"grams"`
+}
+
+type preparedPortionSize struct {
+	Basis    string
+	Fraction nutrition.PreparedBatchFraction
+	Grams    *int
+}
+
+func readPreparedPortionSize(w http.ResponseWriter, input preparedPortionSizeInput) (preparedPortionSize, bool) {
+	var size preparedPortionSize
+	if input.Grams != nil {
+		if input.Basis != nil || input.Fraction != nil {
+			invalid(w, "body")
+			return size, false
+		}
+		if err := json.Unmarshal(input.Grams, &size.Grams); err != nil || size.Grams == nil {
+			invalid(w, "grams")
+			return size, false
+		}
+		return size, true
+	}
+	if input.Basis != nil {
+		if err := json.Unmarshal(input.Basis, &size.Basis); err != nil {
+			invalid(w, "body")
+			return size, false
+		}
+	}
+	if input.Fraction != nil {
+		decoder := json.NewDecoder(bytes.NewReader(input.Fraction))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&size.Fraction); err != nil {
+			invalid(w, "body")
+			return size, false
+		}
+	}
+	return size, true
+}
 
 func (a api) createPreparedBatch(w http.ResponseWriter, r *http.Request, account string) {
 	operation, ok := readOperation(w, r)
@@ -41,7 +85,10 @@ func (a api) getPreparedBatch(w http.ResponseWriter, r *http.Request, account st
 }
 
 func (a api) createPreparedPortion(w http.ResponseWriter, r *http.Request, account string) {
-	var input *nutrition.CreatePreparedPortion
+	var input *struct {
+		Date string `json:"date"`
+		preparedPortionSizeInput
+	}
 	operation, ok := readCommand(w, r, &input)
 	if !ok {
 		return
@@ -50,7 +97,13 @@ func (a api) createPreparedPortion(w http.ResponseWriter, r *http.Request, accou
 		invalid(w, "body")
 		return
 	}
-	meal, err := a.store.CreatePreparedPortion(r.Context(), account, operation, r.PathValue("id"), *input)
+	size, ok := readPreparedPortionSize(w, input.preparedPortionSizeInput)
+	if !ok {
+		return
+	}
+	meal, err := a.store.CreatePreparedPortion(r.Context(), account, operation, r.PathValue("id"), nutrition.CreatePreparedPortion{
+		Date: input.Date, Basis: size.Basis, Fraction: size.Fraction, Grams: size.Grams,
+	})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -64,7 +117,10 @@ func (a api) correctPreparedPortion(w http.ResponseWriter, r *http.Request, acco
 	if !ok {
 		return
 	}
-	var input *nutrition.CorrectPreparedPortion
+	var input *struct {
+		Revision int64 `json:"revision"`
+		preparedPortionSizeInput
+	}
 	operation, ok := readCommand(w, r, &input)
 	if !ok {
 		return
@@ -73,10 +129,29 @@ func (a api) correctPreparedPortion(w http.ResponseWriter, r *http.Request, acco
 		invalid(w, "body")
 		return
 	}
-	meal, err := a.store.CorrectPreparedPortion(r.Context(), account, operation, id, *input)
+	size, ok := readPreparedPortionSize(w, input.preparedPortionSizeInput)
+	if !ok {
+		return
+	}
+	meal, err := a.store.CorrectPreparedPortion(r.Context(), account, operation, id, nutrition.CorrectPreparedPortion{
+		Revision: input.Revision, Basis: size.Basis, Fraction: size.Fraction, Grams: size.Grams,
+	})
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, meal)
+}
+
+func (a api) getPreparedPortionNutrients(w http.ResponseWriter, r *http.Request, account string) {
+	id, ok := readMealID(w, r)
+	if !ok {
+		return
+	}
+	portion, err := a.store.PreparedPortionNutrients(r.Context(), account, id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, portion)
 }

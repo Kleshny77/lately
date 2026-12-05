@@ -73,7 +73,7 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	stock, meals, other := connect("stock-only"), connect("meal-read-only"), connect(foreign)
 	both := connect(owner)
 	stockTools, err := stock.ListTools(ctx, nil)
-	if err != nil || len(stockTools.Tools) != 4 || !slices.ContainsFunc(stockTools.Tools, func(item *mcp.Tool) bool {
+	if err != nil || len(stockTools.Tools) != 5 || !slices.ContainsFunc(stockTools.Tools, func(item *mcp.Tool) bool {
 		return item.Name == tool && item.Annotations != nil && item.Annotations.ReadOnlyHint
 	}) {
 		t.Fatalf("inventory-only discovery = %+v, %v", stockTools, err)
@@ -158,13 +158,32 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	external := product(foreign, "Йогурт Север", "Север", "Йогурт", 180_000, "g")
 	first := receive(receipt(north.Name, north.Identity))
 	second := manual(owner, "north-manual", north, "piece", purchasedAt)
-	manual(owner, "south-manual", south, "piece", purchasedAt)
+	southLot := manual(owner, "south-manual", south, "piece", purchasedAt)
 	externalLot := manual(foreign, "external", external, "piece", purchasedAt)
 	receive(receipt("Йогурт Север, старая строка", nil))
 	receipt("Тестовый хлеб без партии", nil)
 	result := resolve(stock, "йогурт", "ambiguous")
 	if len(result.Candidates) != 2 || !result.NeedsCheck || !result.HasPurchaseHistory {
 		t.Fatalf("want two known cards and separate unknown evidence: %+v", result)
+	}
+	for _, tc := range []struct{ query, productID string }{
+		{"йогурт 300 г", south.ID},
+		{"йогурт 300 г?", south.ID},
+		{"йогурт 180 г!", north.ID},
+	} {
+		result := resolve(stock, tc.query, "matched")
+		if len(result.Candidates) != 1 || result.Candidates[0].ProductID != tc.productID {
+			t.Fatalf("%q: %+v; want only %s", tc.query, result, tc.productID)
+		}
+	}
+	resolve(stock, "йогурт 250 г?", "no_match")
+	expectMCPToolError(t, callMCPTool(t, stock, tool, map[string]any{"query": "йогурт -300 г?"}), apiError{Code: "invalid_request", Field: "query"})
+	countWithPunctuation := count("Йогурт 300 г?", "piece", 1000, time.Now())
+	result = resolve(stock, "йогурт 300 г?", "matched")
+	if len(result.Candidates) != 1 || result.Candidates[0].ProductID != south.ID ||
+		len(result.Candidates[0].Lots) != 1 || result.Candidates[0].Lots[0].LotID != southLot.ID ||
+		len(result.CountObservations) != 1 || result.CountObservations[0].CountID != countWithPunctuation.ID {
+		t.Fatalf("saved count wording should remain separate from the matched lot: %+v", result)
 	}
 	result = resolve(stock, "мой обычный йогурт север", "matched")
 	if !result.NeedsCheck || len(result.Candidates) != 1 || result.Candidates[0].ProductID != north.ID {
@@ -288,8 +307,8 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	narrowed, err := both.ListTools(ctx, nil)
-	if err != nil || len(narrowed.Tools) != 3 || narrowed.Tools[0].Name != dailyProteinChangeTool ||
-		narrowed.Tools[1].Name != "get_meal" || narrowed.Tools[2].Name != listMealsForDateTool {
+	if err != nil || len(narrowed.Tools) != 4 || narrowed.Tools[0].Name != dailyProteinChangeTool ||
+		narrowed.Tools[1].Name != wakeFoodDayToolName || narrowed.Tools[2].Name != "get_meal" || narrowed.Tools[3].Name != listMealsForDateTool {
 		t.Fatalf("tools after scope withdrawal: %+v, %v", narrowed, err)
 	}
 	expectMCPToolUnavailable(t, both, tool, args)
