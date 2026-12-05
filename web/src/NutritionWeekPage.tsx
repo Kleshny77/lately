@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import type { FormEvent } from "react";
-import { getFoodDayOverview, getNutrientReport, getNutritionDayMeals, getNutritionWeek, nutritionReportStart, nutritionWeekStart, SessionRequired } from "./api";
-import type { FoodDayOverview, NutrientReport, NutrientReportDay, NutrientReportDays, NutritionDayMeals, NutritionWeek, Session } from "./api";
+import { getFoodDayOverview, getNutrientReport, getNutritionDayMeals, getNutritionWeek, nutritionReportStart, nutritionWeekStart, SessionRequired, setFoodDayPreferences } from "./api";
+import type { FoodDayOverview, FoodDayPreferences, NutrientReport, NutrientReportDay, NutrientReportDays, NutritionDayMeals, NutritionWeek, Session } from "./api";
 
 type Reading<T> =
   | { kind: "loading" | "error" }
@@ -180,7 +180,14 @@ export function NutritionWeekPage({ session, startRequest, onSessionExpired, onC
         {reading.kind === "ready" && (
           <>
             <FoodDayTotals summary={reading.data.summary} />
-            <NutritionDayRecords meals={reading.data.meals} foodDate={date} />
+            <NutritionDayRecords meals={reading.data.meals} foodDate={date} bedtime={reading.data.preferences.bedtime} />
+            <FoodDayPreferencesForm
+              preferences={reading.data.preferences}
+              session={session}
+              startRequest={startRequest}
+              onSessionExpired={onSessionExpired}
+              onSaved={() => void loadFoodDay(date, window)}
+            />
           </>
         )}
       </section>
@@ -375,7 +382,72 @@ function FoodDayTotals({ summary }: { summary: FoodDayOverview["summary"] }) {
   );
 }
 
-function NutritionDayRecords({ meals, foodDate }: { meals: NutritionDayMeals["meals"] | FoodDayOverview["meals"]; foodDate?: string }) {
+function FoodDayPreferencesForm({ preferences, session, startRequest, onSessionExpired, onSaved }: {
+  preferences: FoodDayPreferences;
+  session: Session;
+  startRequest: () => AbortSignal;
+  onSessionExpired: () => void;
+  onSaved: () => void;
+}) {
+  const [timeZone, setTimeZone] = useState(() => preferences.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const [bedtime, setBedtime] = useState(preferences.bedtime ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const zone = timeZone.trim();
+    try {
+      new Intl.DateTimeFormat("ru-RU", { timeZone: zone });
+    } catch {
+      setError("Укажи часовой пояс, например Europe/Moscow.");
+      return;
+    }
+    const signal = startRequest();
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
+    setError(null);
+    setSaving(true);
+    try {
+      await setFoodDayPreferences(session, zone, bedtime || null, requestSignal);
+      requestSignal.throwIfAborted();
+      onSaved();
+    } catch (failure) {
+      if (signal.aborted) return;
+      if (failure instanceof SessionRequired && !requestSignal.aborted) onSessionExpired();
+      else setError("Не удалось сохранить границу пищевого дня.");
+    } finally {
+      if (!signal.aborted) setSaving(false);
+    }
+  }
+
+  return (
+    <details>
+      <summary>Настройки пищевого дня</summary>
+      <p>Если подтверждённой ночи нет, день сменяется по заданному времени. Пустое время означает 03:00.</p>
+      <form className="nutrition-period" onSubmit={(event) => void save(event)}>
+        <div className="export-fields nutrient-report-fields">
+          <label>Часовой пояс<input type="text" value={timeZone} onChange={(event) => setTimeZone(event.target.value)} required /></label>
+          <label>Обычное время окончания дня<input type="time" step="60" value={bedtime} onChange={(event) => setBedtime(event.target.value)} /></label>
+          <button type="submit" disabled={saving}>{saving ? "Сохраняю…" : "Сохранить"}</button>
+        </div>
+      </form>
+      {error && <p role="alert">{error}</p>}
+    </details>
+  );
+}
+
+const foodDayBasisLabel = {
+  confirmed_wake: "По подтверждённому подъёму",
+  recorded_date: "По записанной дате",
+  configured_bedtime: "По заданной границе",
+  default_boundary: "По границе 03:00",
+} as const;
+
+function NutritionDayRecords({ meals, foodDate, bedtime }: {
+  meals: NutritionDayMeals["meals"] | FoodDayOverview["meals"];
+  foodDate?: string;
+  bedtime?: string | null;
+}) {
   if (meals.length === 0) return <p>Нет записей</p>;
   return (
     <table className="nutrition-table">
@@ -398,7 +470,7 @@ function NutritionDayRecords({ meals, foodDate }: { meals: NutritionDayMeals["me
                   <>
                     <br />
                     <small>
-                      {meal.basis === "confirmed_wake" ? "По подтверждённому подъёму" : "По записанной дате"}
+                      {foodDayBasisLabel[meal.basis]}{meal.basis === "configured_bedtime" && bedtime && " " + bedtime}
                       {meal.recordedDate !== foodDate && <> · Записано за <time dateTime={meal.recordedDate}>{meal.recordedDate}</time></>}
                     </small>
                   </>

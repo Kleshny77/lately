@@ -65,10 +65,11 @@ export type NutritionDayMeals = Readonly<{ date: string; meals: NutritionDayMeal
 type FoodDayMeal = NutritionDayMeal & Readonly<{
   recordedDate: string;
   consumedAt: string | null;
-  basis: "confirmed_wake" | "recorded_date";
+  basis: "confirmed_wake" | "recorded_date" | "configured_bedtime" | "default_boundary";
 }>;
 
-export type FoodDayOverview = Readonly<{ summary: NutritionWeekDay; meals: FoodDayMeal[] }>;
+export type FoodDayPreferences = Readonly<{ timeZone: string | null; bedtime: string | null }>;
+export type FoodDayOverview = Readonly<{ summary: NutritionWeekDay; meals: FoodDayMeal[]; preferences: FoodDayPreferences }>;
 
 export type PortionCorrection = Readonly<{
   mealId: string;
@@ -260,13 +261,23 @@ function parseFoodDayMeal(value: unknown, date: string): FoodDayMeal {
     typeof recordedDate !== "string" || calendarDateOffset(recordedDate, 0) === null ||
     (consumedAt !== null &&
       (typeof consumedAt !== "string" || !offsetTimestampPattern.test(consumedAt) || !Number.isFinite(Date.parse(consumedAt)))) ||
-    (basis !== "confirmed_wake" && basis !== "recorded_date") ||
-    (basis === "confirmed_wake" && consumedAt === null) ||
+    (basis !== "confirmed_wake" && basis !== "recorded_date" && basis !== "configured_bedtime" && basis !== "default_boundary") ||
+    (basis !== "recorded_date" && consumedAt === null) ||
     (basis === "recorded_date" && recordedDate !== date)
   ) {
     throw new Error("Invalid food day meal basis");
   }
   return { ...parseNutritionDayMeal(value), recordedDate, consumedAt, basis };
+}
+
+function parseFoodDayPreferences(value: unknown): FoodDayPreferences {
+  if (!object(value)) throw new Error("Invalid food day preferences");
+  const { time_zone: timeZone, bedtime } = value;
+  if (timeZone !== null && (typeof timeZone !== "string" || timeZone.length === 0) ||
+      bedtime !== null && (timeZone === null || typeof bedtime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(bedtime))) {
+    throw new Error("Invalid food day preferences");
+  }
+  return { timeZone, bedtime };
 }
 
 function parseMeal(value: unknown): Meal {
@@ -492,7 +503,26 @@ export async function getFoodDayOverview(session: Session, date: string, signal:
   ) {
     throw new Error("Invalid food day coverage");
   }
-  return { summary, meals };
+  const preferences = data.preferences === undefined ? { timeZone: null, bedtime: null } : parseFoodDayPreferences(data.preferences);
+  if (meals.some(({ basis }) =>
+    basis === "configured_bedtime" && preferences.bedtime === null ||
+    basis === "default_boundary" && (preferences.timeZone === null || preferences.bedtime !== null)
+  )) throw new Error("Invalid food day fallback basis");
+  return { summary, meals, preferences };
+}
+
+export async function setFoodDayPreferences(
+  session: Session, timeZone: string, bedtime: string | null, signal: AbortSignal,
+): Promise<FoodDayPreferences> {
+  const response = await request("/v1/nutrition/food-day-preferences", 200, {
+    method: "PUT",
+    headers: { ...bearer(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ time_zone: timeZone, bedtime }),
+    signal,
+  });
+  const saved = parseFoodDayPreferences(await response.json());
+  if (saved.timeZone !== timeZone || saved.bedtime !== bedtime) throw new Error("Unexpected saved food day preferences");
+  return saved;
 }
 
 export async function getLatestWeight(session: Session, signal: AbortSignal): Promise<WeightMeasurement | null> {

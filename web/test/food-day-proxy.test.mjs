@@ -35,3 +35,15 @@ test("keeps the existing week, calendar day and nutrient report GET routes", () 
   }
   assert.equal(proxyFor("/v1/nutrition/report/2026-12-04?days=6"), undefined);
 });
+
+test("proxies only first-party reads and saves for the exact preferences route", () => {
+  const path = "/v1/nutrition/food-day-preferences";
+  const route = proxyFor(path);
+  assert.ok(route);
+  assert.equal(route.bypass({ method: "GET" }), undefined);
+  assert.equal(route.bypass({ method: "PUT" }), undefined);
+  assert.equal(route.bypass({ method: "POST" }), false);
+  assert.equal(route.bypass({ method: "DELETE" }), false);
+  assert.equal(proxyFor(path + "/other"), undefined);
+  assert.equal(proxyFor(path + "?account=other"), undefined);
+});

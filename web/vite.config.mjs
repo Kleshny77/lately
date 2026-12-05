@@ -38,6 +38,10 @@ export default defineConfig({
         target: "http://127.0.0.1:" + apiPort,
         bypass: (request) => request.method === "GET" ? undefined : false,
       },
+      "^/v1/nutrition/food-day-preferences$": {
+        target: "http://127.0.0.1:" + apiPort,
+        bypass: (request) => request.method === "GET" || request.method === "PUT" ? undefined : false,
+      },
     },
   },
   preview: {
