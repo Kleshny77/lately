@@ -42,8 +42,9 @@ func registerWakeFoodDayTool(server *mcp.Server, store *nutrition.Store, authori
 	mcp.AddTool(server, &mcp.Tool{
 		Name: wakeFoodDayToolName,
 		Description: "Read a food day’s active meals and calorie and protein totals from one snapshot. " +
-			"Use this for the food day based on confirmed main sleep and wakes. " +
-			"The basis field tells whether a meal was assigned by confirmed wake data or by its recorded date. " +
+			"Use this for the food day based on confirmed main sleep and wakes, or the account’s fallback boundary. " +
+			"State the fallback briefly when basis is configured_bedtime (preferences.bedtime) or default_boundary (03:00 in preferences.time_zone). " +
+			"If preferences.time_zone is null and a timed meal uses its recorded date, explain that the user can set their time zone in food day settings. " +
 			"Null amounts mean unknown. Use list_meals_for_date for calendar-date repeat candidates.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input wakeFoodDayInput) (*mcp.CallToolResult, nutrition.WakeFoodDayOverview, error) {

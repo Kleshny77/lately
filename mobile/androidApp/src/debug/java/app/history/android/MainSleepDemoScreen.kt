@@ -349,6 +349,15 @@ private fun FoodDayOverviewSection(
             } ?: unknown
             Text(stringResource(R.string.food_day_overview_totals, summary.mealCount, energy, protein),
                 modifier = Modifier.testTag("food_day_overview_totals"))
+            if (overview.preferences.timeZone == null &&
+                overview.meals.any { it.basis == FoodDayMealBasis.RECORDED_DATE && it.consumedAt != null }
+            ) {
+                Text(
+                    stringResource(R.string.food_day_overview_time_zone_needed),
+                    modifier = Modifier.testTag("food_day_overview_time_zone_needed"),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             val timeFormat = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withZone(zone)
             for (meal in overview.meals) {
                 Text(meal.name, Modifier.testTag("food_day_overview_meal_${meal.id}"))
@@ -362,11 +371,19 @@ private fun FoodDayOverviewSection(
                     stringResource(R.string.food_day_overview_unknown_protein)
                 }
                 Text("$mealEnergy · $proteinContribution", style = MaterialTheme.typography.bodySmall)
-                val basis = stringResource(if (meal.basis == FoodDayMealBasis.CONFIRMED_WAKE) {
-                    R.string.food_day_overview_confirmed
-                } else {
-                    R.string.food_day_overview_recorded
-                })
+                val basis = when (meal.basis) {
+                    FoodDayMealBasis.CONFIRMED_WAKE -> stringResource(R.string.food_day_overview_confirmed)
+                    FoodDayMealBasis.RECORDED_DATE -> stringResource(R.string.food_day_overview_recorded)
+                    FoodDayMealBasis.CONFIGURED_BEDTIME -> {
+                        val bedtime = overview.preferences.bedtime
+                        if (bedtime == null) {
+                            stringResource(R.string.food_day_overview_configured)
+                        } else {
+                            stringResource(R.string.food_day_overview_configured_time, bedtime)
+                        }
+                    }
+                    FoodDayMealBasis.DEFAULT_BOUNDARY -> stringResource(R.string.food_day_overview_default)
+                }
                 val time = meal.consumedAt?.let { " · ${timeFormat.format(Instant.parse(it))}" }.orEmpty()
                 Text("$basis · ${meal.recordedDate}$time", style = MaterialTheme.typography.bodySmall)
             }

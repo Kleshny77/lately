@@ -30,6 +30,7 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 		Name: "resolve_current_stock",
 		Description: "Find a confirmed product and its lots with positive recorded stock. " +
 			"Matched identifies the product, not the lot physically used. If multiple lots remain, ask which lot before recording a debit. " +
+			"For an unresolved receipt package, request one label photo only if the current request requires that exact package for a debit. " +
 			"Count observations are the latest dated physical counts for their labels and units, not guaranteed current quantities or lot assignments. " +
 			"Purchase history alone does not establish available stock. Needs_check means the stock remains uncertain. " +
 			"Historical lots are separate evidence for correcting a past meal, never available stock. Do not select among several historical lots without confirmation. " +
@@ -54,6 +55,13 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 		if err != nil {
 			_, response := apiErrorResponse(err)
 			return nil, nutrition.CurrentStockResolution{}, mcpToolError(response)
+		}
+		if result.NeedsPackagePhoto {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{
+				Text: "The purchase is saved. The receipt and barcode do not yet identify a verified package. " +
+					"Do not substitute another package or lot. Only if the user wants a stock debit that needs this exact package, ask once for a photo of the label. " +
+					"For a stock or purchase lookup, report that the package is unverified and leave the purchase as saved.",
+			}}}, result, nil
 		}
 		return nil, result, nil
 	})
