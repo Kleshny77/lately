@@ -47,6 +47,10 @@ type RepeatPreparedBatch struct {
 }
 
 const preparedBatchSourceColumns = "id::text, name, prepared_at"
+const preparedBatchSourceNameMatch = `lower(btrim(regexp_replace(name COLLATE pg_catalog.pg_unicode_fast, '[[:space:]]+', ' ', 'g'))) =
+			lower($2::text COLLATE pg_catalog.pg_unicode_fast)`
+const repeatSourceIngredientLots = stockLotEvidenceSources + `
+	JOIN prepared_batch_ingredients b ON (b.account_id, b.lot_id) = (l.account_id, l.id)`
 
 func readPreparedBatchSource(row pgx.Row) (PreparedBatchSource, error) {
 	var source PreparedBatchSource
@@ -58,15 +62,21 @@ func readPreparedBatchSource(row pgx.Row) (PreparedBatchSource, error) {
 	return source, err
 }
 
-func (s *Store) FindPreparedBatchSources(ctx context.Context, account, name string) ([]PreparedBatchSource, error) {
+func normalizePreparedBatchSourceName(name string) (string, error) {
 	name = strings.Join(strings.Fields(name), " ")
 	if !validProductName(name) {
-		return nil, InvalidStockInput{Field: "name"}
+		return "", InvalidStockInput{Field: "name"}
+	}
+	return name, nil
+}
+
+func (s *Store) FindPreparedBatchSources(ctx context.Context, account, name string) ([]PreparedBatchSource, error) {
+	name, err := normalizePreparedBatchSourceName(name)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.db.Query(ctx, `SELECT `+preparedBatchSourceColumns+` FROM prepared_batches
-		WHERE account_id=$1
-			AND lower(btrim(regexp_replace(name COLLATE pg_catalog.pg_unicode_fast, '[[:space:]]+', ' ', 'g'))) =
-				lower($2::text COLLATE pg_catalog.pg_unicode_fast)
+		WHERE account_id=$1 AND `+preparedBatchSourceNameMatch+`
 		ORDER BY prepared_at DESC, id DESC LIMIT $3`, account, name, preparedBatchSourceLimit)
 	if err != nil {
 		return nil, err
@@ -75,6 +85,43 @@ func (s *Store) FindPreparedBatchSources(ctx context.Context, account, name stri
 		return readPreparedBatchSource(row)
 	})
 	return sources, err
+}
+
+// ResolvePreparedRecipeSource resolves an explicit request to use the same recipe.
+// The display list is bounded, but every matching preparation must have the same proven ingredients.
+func (s *Store) ResolvePreparedRecipeSource(ctx context.Context, account, name string) (PreparedBatchSource, bool, error) {
+	name, err := normalizePreparedBatchSourceName(name)
+	if err != nil {
+		return PreparedBatchSource{}, false, err
+	}
+	source, err := readPreparedBatchSource(s.db.QueryRow(ctx, `WITH matching AS (
+		SELECT id, account_id, name, prepared_at FROM prepared_batches
+		WHERE account_id=$1 AND `+preparedBatchSourceNameMatch+`
+	), quantities AS (
+		SELECT b.batch_id, p.id AS product_id, b.quantity_unit, sum(b.quantity_milli) AS quantity_milli,
+			bool_and(p.identity IS NOT NULL) AS verified
+		`+repeatSourceIngredientLots+`
+		JOIN matching m ON (m.account_id, m.id) = (b.account_id, b.batch_id)
+		GROUP BY b.batch_id, p.id, b.quantity_unit
+	), recipes AS (
+		SELECT batch_id,
+			jsonb_agg(jsonb_build_array(product_id, quantity_unit, quantity_milli) ORDER BY product_id, quantity_unit) AS ingredients
+		FROM quantities GROUP BY batch_id
+		HAVING bool_and(verified AND quantity_milli <= 9223372036854775807)
+	), representative AS (
+		SELECT m.id, m.name, m.prepared_at, r.ingredients FROM matching m
+		LEFT JOIN recipes r ON r.batch_id=m.id
+		ORDER BY m.prepared_at DESC, m.id DESC LIMIT 1
+	)
+	SELECT `+preparedBatchSourceColumns+` FROM representative source
+	WHERE source.ingredients IS NOT NULL AND NOT EXISTS (
+		SELECT 1 FROM matching m LEFT JOIN recipes r ON r.batch_id=m.id
+		WHERE r.ingredients IS DISTINCT FROM source.ingredients
+	)`, account, name))
+	if errors.Is(err, ErrPreparedBatchNotFound) {
+		return PreparedBatchSource{}, false, nil
+	}
+	return source, err == nil, err
 }
 
 func (s *Store) PreviewPreparedBatchRepeat(ctx context.Context, account, sourceID string) (PreparedBatchRepeatPreview, error) {
@@ -232,8 +279,7 @@ func (s *Store) readPreparedBatchRepeatPlan(ctx context.Context, tx pgx.Tx, acco
 
 func readRepeatSourceIngredients(ctx context.Context, tx pgx.Tx, account, sourceID string) ([]PreparedBatchRepeatIngredient, error) {
 	rows, err := tx.Query(ctx, `SELECT COALESCE(p.id::text, ''), COALESCE(p.name, i.name, l.manual_name, ''),
-		p.identity IS NOT NULL, b.quantity_milli, b.quantity_unit `+stockLotEvidenceSources+`
-		JOIN prepared_batch_ingredients b ON (b.account_id, b.lot_id) = (l.account_id, l.id)
+		p.identity IS NOT NULL, b.quantity_milli, b.quantity_unit `+repeatSourceIngredientLots+`
 		WHERE b.account_id=$1 AND b.batch_id=$2 ORDER BY b.position`, account, sourceID)
 	if err != nil {
 		return nil, err

@@ -99,11 +99,16 @@ func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer stri
 		withDiaryEvents
 		withDiaryTranscript
 	)
+	const inventoryWriteMask = 1 << 2
 	const habitScopeMask = 1 << 3
 	const weightScopeMask = 1 << 4
-	var transports [2 * weightScopeMask][withDiaryTranscript + 1]http.Handler
+	const repeatCookingMask = 1 << 5
+	var transports [2 * repeatCookingMask][withDiaryTranscript + 1]http.Handler
 	for mask := range transports {
 		if (!habitsEnabled && mask&habitScopeMask != 0) || (!weightEnabled && mask&weightScopeMask != 0) {
+			continue
+		}
+		if mask&repeatCookingMask != 0 && mask&inventoryWriteMask == 0 {
 			continue
 		}
 		for disclosure := range transports[mask] {
@@ -111,7 +116,10 @@ func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer stri
 				continue
 			}
 			server := newMealMCPServer()
-			registerMealMCPTools(server, store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&4 != 0, webOrigin)
+			registerMealMCPTools(server, store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&inventoryWriteMask != 0, webOrigin)
+			if mask&repeatCookingMask != 0 {
+				registerConfirmPreparedBatchRepeatTool(server, store, authorizedAccount)
+			}
 			if disclosure != withoutDiary {
 				registerDiaryDayTool(server, options.DiaryStore, authorizedAccount, disclosure == withDiaryTranscript)
 			}
@@ -165,6 +173,9 @@ func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer stri
 			}
 			if weightEnabled && hasScope(mcpauth.ScopeWeightRead) {
 				mask |= weightScopeMask
+			}
+			if grant.CanRepeatCooking && hasScope(mcpauth.ScopeInventoryWrite) {
+				mask |= repeatCookingMask
 			}
 			disclosure := withoutDiary
 			if diaryEnabled && hasScope(mcpauth.ScopeDiaryRead) {
