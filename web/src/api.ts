@@ -1,4 +1,4 @@
-export type Session = Readonly<{ accessToken: string }>;
+export type Session = Readonly<{ accessToken: string; accountId: string }>;
 
 export type DiaryAccess = "off" | "events" | "transcript";
 
@@ -83,6 +83,56 @@ export class SessionRequired extends Error {}
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function portionCorrectionKey(accountId: string, mealId: string): string {
+  return "lately:portion-correction:" + JSON.stringify([accountId, mealId.toLowerCase()]);
+}
+
+export function readPendingPortionCorrection(accountId: string, mealId: string): PortionCorrection | null {
+  try {
+    const raw = sessionStorage.getItem(portionCorrectionKey(accountId, mealId));
+    if (raw === null) return null;
+    const command: unknown = JSON.parse(raw);
+    if (!object(command) || Object.keys(command).length !== 4 ||
+      typeof command.mealId !== "string" || !mealIdPattern.test(command.mealId) ||
+      command.mealId.toLowerCase() !== mealId.toLowerCase() ||
+      typeof command.grams !== "number" || !validPortionGrams(command.grams) ||
+      typeof command.revision !== "number" || !validCorrectionRevision(command.revision) ||
+      typeof command.idempotencyKey !== "string" || !mealIdPattern.test(command.idempotencyKey)) return null;
+    return { mealId: command.mealId, grams: command.grams, revision: command.revision, idempotencyKey: command.idempotencyKey };
+  } catch {
+    return null;
+  }
+}
+
+export function rememberPendingPortionCorrection(accountId: string, command: PortionCorrection): PortionCorrection {
+  const pending = readPendingPortionCorrection(accountId, command.mealId);
+  if (pending !== null) {
+    const sameCommand = pending.idempotencyKey === command.idempotencyKey &&
+      pending.grams === command.grams && pending.revision === command.revision;
+    return sameCommand ? command : pending;
+  }
+  try {
+    const { mealId, grams, revision, idempotencyKey } = command;
+    sessionStorage.setItem(portionCorrectionKey(accountId, mealId), JSON.stringify({ mealId, grams, revision, idempotencyKey }));
+  } catch {
+    // The open page can still retry the command if the browser blocks storage.
+  }
+  return command;
+}
+
+export function forgetPendingPortionCorrection(accountId: string, command: PortionCorrection): void {
+  if (readPendingPortionCorrection(accountId, command.mealId)?.idempotencyKey !== command.idempotencyKey) return;
+  try {
+    sessionStorage.removeItem(portionCorrectionKey(accountId, command.mealId));
+  } catch {
+    // A later retry is safe even if the browser blocks removal.
+  }
+}
+
+export function mostRecentMeal(loaded: Meal, outcome: Meal): Meal {
+  return loaded.revision > outcome.revision ? loaded : outcome;
 }
 
 function nonnegativeInteger(value: unknown): value is number {
@@ -300,10 +350,11 @@ export async function signIn(credential: string, signal: AbortSignal): Promise<S
     signal,
   });
   const data: unknown = await response.json();
-  if (!object(data) || typeof data.access_token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(data.access_token)) {
+  if (!object(data) || typeof data.access_token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(data.access_token) ||
+    typeof data.account_id !== "string" || data.account_id.trim().length === 0) {
     throw new Error("Invalid session response");
   }
-  return { accessToken: data.access_token };
+  return { accessToken: data.access_token, accountId: data.account_id };
 }
 
 export async function getHistory(session: Session, signal: AbortSignal): Promise<Meal[]> {
