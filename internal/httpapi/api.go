@@ -97,7 +97,10 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 	mux.HandleFunc("GET "+stockCountsPath, api.withSession(api.getLatestStockCount))
 	mux.HandleFunc("GET "+stockCountsPath+"/{id}", api.withSession(api.getStockCount))
 	mux.HandleFunc("POST "+preparedBatchesPath, api.withSession(api.createPreparedBatch))
+	mux.HandleFunc("GET "+preparedBatchesPath, api.withSession(api.findPreparedBatchSources))
 	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}", api.withSession(api.getPreparedBatch))
+	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}/repeat-preview", api.withSession(api.previewPreparedBatchRepeat))
+	mux.HandleFunc("POST "+preparedBatchesPath+"/{id}/repeat", api.withSession(api.repeatPreparedBatch))
 	mux.HandleFunc("POST "+preparedBatchesPath+"/{id}/portions", api.withSession(api.createPreparedPortion))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}/meals", api.withSession(api.getDayMeals))
@@ -204,6 +207,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusNotFound, apiError{Code: "stock_count_not_found"}
 	case errors.Is(err, nutrition.ErrPreparedBatchNotFound):
 		return http.StatusNotFound, apiError{Code: "prepared_batch_not_found"}
+	case errors.Is(err, nutrition.ErrPreparedBatchPlanChanged):
+		return http.StatusConflict, apiError{Code: "prepared_batch_plan_changed"}
 	case errors.Is(err, nutrition.ErrPreparedBatchYieldUnknown):
 		return http.StatusConflict, apiError{Code: "prepared_batch_yield_unknown"}
 	case errors.Is(err, nutrition.ErrInsufficientPreparedBatch):

@@ -74,7 +74,7 @@ func TestManualPurchaseSchemaAndExactNumbers(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"explain_current_stock", "record_manual_purchase", "resolve_current_stock", "set_stock_lot_expiry"}) || purchase == nil {
+	if !slices.Equal(names, []string{"explain_current_stock", "record_manual_purchase", "resolve_current_stock", preparedBatchRepeatToolName, "set_stock_lot_expiry"}) || purchase == nil {
 		t.Fatalf("unexpected inventory-only tools %+v", tools.Tools)
 	}
 	encoded, err := json.Marshal(purchase.InputSchema)

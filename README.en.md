@@ -383,6 +383,10 @@ The `/v1/mcp/grant*` routes manage the primary client. For any configured client
 
 `GET /v1/mcp/connections` lists configured IDs for the owner in configuration order, starting with the primary client. The list also includes connections that have never been granted access or have been revoked.
 
+The owner enables recording repeat preparations separately for each connection. Read or change this setting with an application session using `GET` or `PUT /v1/mcp/connections/cooking?client_id=…`. Send `{"enabled":true}` to enable it. Recording is off by default and requires `inventory:write` in both the current grant and OAuth token. Preview keeps its existing access rules when recording is disabled.
+
+`resolve_prepared_batch_repeat` finds prior batches and previews the ingredients, amounts, and eligible lots. For an explicit request to use the same recipe, pass `same_recipe: true` and the dish name. Ask which batch to repeat when prior recipes differ or include unknown ingredients. Show the plan and obtain the owner's confirmation before calling `confirm_prepared_batch_repeat` with `confirmed: true`, the source batch, the exact debits, and the idempotency key. The server checks current stock before recording. Retrying the same arguments returns the original batch. Eating is recorded separately.
+
 For each `/mcp` request, the server verifies the token and intersects its scopes with the current grant. A missing grant returns `403 access_denied`. An empty intersection returns `403 insufficient_scope`. After full revocation, the same token gets `401 invalid_token`.
 
 `meals:read` enables `get_meal` and `meals:write` enables `correct_meal_portion`. With both scopes, both tools are available. Pass a `meal_id` from the owner's history. IDs absent from that account return `meal_not_found`.
