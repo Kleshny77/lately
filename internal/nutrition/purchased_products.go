@@ -101,12 +101,24 @@ type purchasedProductQuery struct {
 }
 
 func parsePurchasedProductQuery(query string) (purchasedProductQuery, error) {
+	return parsePurchasedProductText(query, true)
+}
+
+func parseStockCountName(name string) (purchasedProductQuery, error) {
+	// Changes to search syntax must preserve the interpretation of saved count names.
+	return parsePurchasedProductText(name, false)
+}
+
+func parsePurchasedProductText(query string, allowSentencePunctuation bool) (purchasedProductQuery, error) {
 	if !validProductName(query) {
 		return purchasedProductQuery{}, ErrInvalidPurchasedProductQuery
 	}
 
 	search := purchasedProductQuery{}
 	normalized := strings.Join(strings.Fields(strings.ToLower(query)), " ")
+	if allowSentencePunctuation {
+		normalized = strings.TrimSpace(strings.TrimRight(normalized, "?!"))
+	}
 	if suffix := purchasedPackageSuffix.FindStringSubmatch(normalized); suffix != nil {
 		fraction := strings.TrimRight(suffix[3], "0")
 		if len(fraction) > 3 {

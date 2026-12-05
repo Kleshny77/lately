@@ -188,7 +188,7 @@ func currentStockCountEvidence(ctx context.Context, tx pgx.Tx, account string, s
 		if err := rows.Scan(&evidence.key, &count.ID, &count.Name, &count.QuantityMilli, &count.QuantityUnit, &count.CountedAt); err != nil {
 			return nil, err
 		}
-		evidence.query, _ = parsePurchasedProductQuery(count.Name)
+		evidence.query, _ = parseStockCountName(count.Name)
 		evidence.compatiblePackage = search.packageUnit == "" || evidence.query.packageUnit == "" ||
 			search.packageUnit == evidence.query.packageUnit && search.packageQuantityMilli == evidence.query.packageQuantityMilli
 		evidence.shown = evidence.compatiblePackage && containsProductWords(search.terms, count.Name)
