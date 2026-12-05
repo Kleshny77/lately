@@ -42,6 +42,74 @@ func TestFindPreparedBatchSourcesMatchesExactCaseFoldedName(t *testing.T) {
 	}
 }
 
+func TestResolvePreparedRecipeSourceUsesProvenIngredientsAcrossLots(t *testing.T) {
+	f := openInventoryFixture(t)
+	ctx := t.Context()
+	const name = "Сырники с творогом"
+	if got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name); err != nil || found || got.ID != "" {
+		t.Fatalf("empty history resolved a recipe: %+v, %t, %v", got, found, err)
+	}
+	curd, firstCurd := preparedProteinIngredient(t, f, "Творог тестовый", "g")
+	flour, firstFlour := preparedProteinIngredient(t, f, "Мука тестовая", "g")
+	secondCurd := repeatTestReceive(t, f, curd, 2000)
+	repeatTestSource(t, f, inventoryOwner, "source-old", "СЫРНИКИ\t С ТВОРОГОМ", firstCurd, firstFlour,
+		StockDebit{LotID: secondCurd.ID, QuantityMilli: 2000, QuantityUnit: "g"})
+	newCurd := repeatTestReceive(t, f, curd, 3000)
+	newFlour := repeatTestReceive(t, f, flour, 1000)
+	latest, err := f.store.CreatePreparedBatch(ctx, inventoryOwner, "source-equivalent", CreatePreparedBatch{
+		Name: name, YieldGrams: new(600), Ingredients: []StockDebit{
+			{LotID: newFlour.ID, QuantityMilli: 1000, QuantityUnit: "g"},
+			{LotID: newCurd.ID, QuantityMilli: 3000, QuantityUnit: "g"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := f.receive("other-owner", f.receipt("other-owner", "Творог тестовый", "g", 1000, time.Now().Add(-time.Hour)), time.Time{})
+	repeatTestSource(t, f, "other-owner", "source-foreign", name, StockDebit{LotID: foreign.ID, QuantityMilli: 1000, QuantityUnit: "g"})
+	got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, "  сырники   с творогом ")
+	if err != nil || !found || got.ID != latest.ID || !got.PreparedAt.Equal(latest.PreparedAt) {
+		t.Fatalf("equivalent recipes did not resolve: %+v, %t, %v", got, found, err)
+	}
+	if got, found, err = f.store.ResolvePreparedRecipeSource(ctx, "other-owner", name); err != nil || found || got.ID != "" {
+		t.Fatalf("an unverified ingredient resolved a recipe: %+v, %t, %v", got, found, err)
+	}
+	differentCurd := repeatTestReceive(t, f, curd, 2000)
+	differentFlour := repeatTestReceive(t, f, flour, 1000)
+	repeatTestSource(t, f, inventoryOwner, "source-different", name,
+		StockDebit{LotID: differentCurd.ID, QuantityMilli: 2000, QuantityUnit: "g"},
+		StockDebit{LotID: differentFlour.ID, QuantityMilli: 1000, QuantityUnit: "g"})
+	if got, found, err = f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name); err != nil || found || got.ID != "" {
+		t.Fatalf("different quantities resolved a recipe: %+v, %t, %v", got, found, err)
+	}
+}
+
+func TestResolvePreparedRecipeSourceChecksHistoryOutsideDisplayLimit(t *testing.T) {
+	f := openInventoryFixture(t)
+	ctx := t.Context()
+	const name = "Сырники"
+	curd, _ := preparedProteinIngredient(t, f, "Проверенный творог", "g")
+	lot := repeatTestReceive(t, f, curd, 10000)
+	older := repeatTestSource(t, f, inventoryOwner, "older-source", name,
+		StockDebit{LotID: lot.ID, QuantityMilli: 900, QuantityUnit: "g"})
+	for index := range preparedBatchSourceLimit {
+		repeatTestSource(t, f, inventoryOwner, "repeat-"+strconv.Itoa(index), name,
+			StockDebit{LotID: lot.ID, QuantityMilli: 1000, QuantityUnit: "g"})
+	}
+	displayed, err := f.store.FindPreparedBatchSources(ctx, inventoryOwner, name)
+	if err != nil || len(displayed) != preparedBatchSourceLimit {
+		t.Fatalf("display list = %+v, error=%v", displayed, err)
+	}
+	for _, source := range displayed {
+		if source.ID == older.ID {
+			t.Fatal("older different recipe should be outside the display limit")
+		}
+	}
+	if got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name); err != nil || found || got.ID != "" {
+		t.Fatalf("bounded display list hid a different recipe: %+v, %t, %v", got, found, err)
+	}
+}
+
 func TestRepeatPreparedBatchRebindsExactProductAndReplaysWithoutWritingAMeal(t *testing.T) {
 	f := openInventoryFixture(t)
 	ctx := t.Context()
