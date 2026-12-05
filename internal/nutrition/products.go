@@ -196,25 +196,21 @@ func matchReceiptProduct(ctx context.Context, tx pgx.Tx, account string, item Re
 		if err != nil {
 			return nil, err
 		}
-		if identity.Variant == nil && product.Identity.Variant == nil && item.QuantityUnit != "piece" {
-			// A total amount in the receipt does not identify a package size or count.
-			return nil, nil
-		}
-		if identity.Variant != nil {
-			savedVariant := product.Identity.Variant
-			if savedVariant == nil {
-				observed, consistent, err := knownPackageReadingVariant(ctx, tx, account, product.ID, identity.GTIN)
-				if err != nil {
-					return nil, err
-				}
-				if !consistent {
-					return nil, nil
-				}
-				savedVariant = observed
+		savedVariant := product.Identity.Variant
+		if savedVariant == nil && (identity.Variant != nil || item.QuantityUnit != "piece") {
+			observed, consistent, err := knownPackageReadingVariant(ctx, tx, account, product.ID, identity.GTIN)
+			if err != nil {
+				return nil, err
 			}
-			if savedVariant == nil || *variantKey(identity.Variant) != *variantKey(savedVariant) {
+			// A weighed line can identify a bulk product by barcode. Once a label
+			// identifies a package, total weight alone cannot establish that package.
+			if !consistent || identity.Variant == nil && observed != nil {
 				return nil, nil
 			}
+			savedVariant = observed
+		}
+		if identity.Variant != nil && (savedVariant == nil || *variantKey(identity.Variant) != *variantKey(savedVariant)) {
+			return nil, nil
 		}
 		return &product.ID, nil
 	}

@@ -32,8 +32,11 @@ func knownPackageReadingVariant(ctx context.Context, tx pgx.Tx, account, product
 
 const receiptBarcodeCard = `LEFT JOIN food_products barcode ON barcode.account_id=i.account_id AND barcode.identity->>'gtin'=i.identity->>'gtin'`
 
-const receiptPackageEvidenceColumns = `COALESCE(barcode.id::text, ''), barcode.identity, CASE
-	WHEN barcode.identity->'variant' IS NULL AND i.identity->'variant' IS NOT NULL THEN (
+const receiptBarcodeCardColumns = `COALESCE(barcode.id::text, ''), barcode.identity`
+
+const receiptPackageEvidenceColumns = receiptBarcodeCardColumns + `, CASE
+	WHEN barcode.id IS NOT NULL AND barcode.identity->'variant' IS NULL
+		AND (i.identity->'variant' IS NOT NULL OR i.quantity_unit<>'piece') THEN (
 		SELECT jsonb_agg(DISTINCT label.identity->'variant') FROM product_package_readings label
 		WHERE label.account_id=i.account_id AND label.product_id=barcode.id AND label.identity->>'gtin'=i.identity->>'gtin'
 	) END`
@@ -44,12 +47,16 @@ type receiptPackageEvidence struct {
 	labelVariants   []ProductVariant
 }
 
+func (e receiptPackageEvidence) appliesTo(productID string, receipt *ProductIdentity) bool {
+	return e.barcodeIdentity != nil && receipt != nil && (productID == "" || productID == e.barcodeCardID)
+}
+
 func (e receiptPackageEvidence) unresolved(productID, unit string, receipt *ProductIdentity) bool {
-	if e.barcodeIdentity == nil || receipt == nil || productID != "" && productID != e.barcodeCardID {
+	if !e.appliesTo(productID, receipt) {
 		return false
 	}
 	if receipt.Variant == nil {
-		return e.barcodeIdentity.Variant == nil && unit != "piece"
+		return e.barcodeIdentity.Variant == nil && unit != "piece" && len(e.labelVariants) != 0
 	}
 	want := *variantKey(receipt.Variant)
 	if e.barcodeIdentity.Variant != nil {
@@ -70,16 +77,29 @@ func checkReceiptPackageForDebit(ctx context.Context, tx pgx.Tx, account, lotID 
 	var productID, unit string
 	var identity *ProductIdentity
 	var evidence receiptPackageEvidence
-	err := tx.QueryRow(ctx, `SELECT COALESCE(i.product_id::text, ''), l.quantity_unit, i.identity, `+receiptPackageEvidenceColumns+`
+	err := tx.QueryRow(ctx, `SELECT COALESCE(i.product_id::text, ''), l.quantity_unit, i.identity, `+receiptBarcodeCardColumns+`
 		FROM inventory_lots l
 		JOIN food_receipt_items i ON (i.account_id,i.receipt_id,i.position)=(l.account_id,l.receipt_id,l.item_position)
 		`+receiptBarcodeCard+` WHERE l.account_id=$1 AND l.id=$2`, account, lotID).
-		Scan(&productID, &unit, &identity, &evidence.barcodeCardID, &evidence.barcodeIdentity, &evidence.labelVariants)
+		Scan(&productID, &unit, &identity, &evidence.barcodeCardID, &evidence.barcodeIdentity)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if evidence.appliesTo(productID, identity) && evidence.barcodeIdentity.Variant == nil &&
+		(identity.Variant != nil || unit != "piece") {
+		observed, consistent, err := knownPackageReadingVariant(ctx, tx, account, evidence.barcodeCardID, identity.GTIN)
+		if err != nil {
+			return err
+		}
+		if !consistent {
+			return ErrStockProductMismatch
+		}
+		if observed != nil {
+			evidence.labelVariants = []ProductVariant{*observed}
+		}
 	}
 	if evidence.unresolved(productID, unit, identity) {
 		return ErrStockProductMismatch
