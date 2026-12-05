@@ -20,6 +20,7 @@ type CurrentStockResolution struct {
 	HasPurchaseHistory   bool                      `json:"has_purchase_history"`
 	HasMore              bool                      `json:"has_more"`
 	NeedsCheck           bool                      `json:"needs_check"`
+	NeedsPackagePhoto    bool                      `json:"-"`
 }
 
 type CurrentStockProduct struct {
@@ -100,8 +101,9 @@ LEFT JOIN food_products p ON p.account_id = l.account_id AND p.id = COALESCE(i.p
 
 const currentStockLotsQuery = `SELECT ` + stockLotEvidenceColumns + `,
 	l.id::text, l.quantity_unit, l.remaining_quantity_milli,
-	` + stockLotPurchaseTime + `, l.received_at, to_char(l.expires_on, 'YYYY-MM-DD')
+	` + stockLotPurchaseTime + `, l.received_at, to_char(l.expires_on, 'YYYY-MM-DD'), ` + receiptPackageEvidenceColumns + `
 ` + stockLotEvidenceSources + `
+` + receiptBarcodeCard + `
 WHERE l.account_id = $1 AND l.remaining_quantity_milli > 0
 	AND ` + stockLotPurchaseTime + ` <= transaction_timestamp()
 	AND l.received_at <= transaction_timestamp()
@@ -157,6 +159,8 @@ func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, 
 	switch {
 	case result.HasMore || len(result.Candidates) > 1:
 		result.Status = "ambiguous"
+	case result.NeedsPackagePhoto:
+		result.Status = "needs_check"
 	case len(result.Candidates) == 1:
 		result.Status = "matched"
 	case result.NeedsCheck || len(result.ExpiryChecks) != 0:
@@ -210,15 +214,24 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 	}
 	for rows.Next() {
 		var evidence stockProductEvidence
+		var packageEvidence receiptPackageEvidence
 		var lot CurrentStockLot
 		var quantity int64
 		var purchasedAt, receivedAt time.Time
 		p := &evidence.product
 		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity,
-			&lot.LotID, &lot.QuantityUnit, &quantity, &purchasedAt, &receivedAt, &lot.ExpiresOn); err != nil {
+			&lot.LotID, &lot.QuantityUnit, &quantity, &purchasedAt, &receivedAt, &lot.ExpiresOn,
+			&packageEvidence.barcodeCardID, &packageEvidence.barcodeIdentity, &packageEvidence.labelVariants); err != nil {
 			return err
 		}
-		if !evidence.matches(search) {
+		unresolvedPackage := packageEvidence.unresolved(p.ID, lot.QuantityUnit, evidence.receiptIdentity)
+		if unresolvedPackage && evidence.receiptIdentity.Variant == nil {
+			// A total weight line could be relevant to any size of this product.
+			nameOnly := purchasedProductQuery{terms: search.terms}
+			if !evidence.matches(nameOnly) {
+				continue
+			}
+		} else if !evidence.matches(search) {
 			continue
 		}
 		result.HasPurchaseHistory = true
@@ -227,6 +240,14 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 		expired := lot.ExpiryStatus == "expired"
 		if expired {
 			appendStockExpiryCheck(result, evidence, lot)
+		}
+		if unresolvedPackage {
+			exact, possible := stockCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
+			if !expired && !exact && !possible {
+				result.NeedsCheck = true
+				result.NeedsPackagePhoto = true
+			}
+			continue
 		}
 		if p.Identity == nil {
 			result.NeedsCheck = true
@@ -335,7 +356,7 @@ func matchingPurchaseHistory(ctx context.Context, tx pgx.Tx, account string, sea
 		SELECT p.id::text, p.name, p.identity, l.manual_name, NULL::jsonb
 		FROM inventory_lots l
 		JOIN food_products p ON (p.account_id, p.id) = (l.account_id, l.manual_product_id)
-		WHERE l.account_id = $1 AND l.manual_purchased_at <= transaction_timestamp()`, account)
+	WHERE l.account_id = $1 AND l.manual_purchased_at <= transaction_timestamp()`, account)
 	if err != nil {
 		return false, err
 	}
