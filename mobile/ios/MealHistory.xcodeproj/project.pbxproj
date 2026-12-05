@@ -8,6 +8,9 @@
 
 /* Begin PBXBuildFile section */
 		5E34743B8DCE411C894C3763 /* AccountWeightDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD85D688ACC7484381D80E5C /* AccountWeightDemoScreen.swift */; };
+		24F6735219784A3F9670DF8A /* MainSleepCandidates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E476B5E4BC14AD582621778 /* MainSleepCandidates.swift */; };
+		48FBAB03F55C4FF9889E57EB /* MainSleepDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D18BE9D4CAC4A70AFD40482 /* MainSleepDemoScreen.swift */; };
+		D954918859C34AF1A531AE45 /* MainSleepReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75101F443DBF4634B4CC2FCC /* MainSleepReader.swift */; };
 		B1A5C8110A084F18806AAEE2 /* WeightDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */; };
 		CD2786F314EA4F26AE0FA397 /* WellbeingDemoScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */; };
 		0D6D95C006BCCA3676DB42B6 /* DemoHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07996729293CCBE514BFF5B /* DemoHistoryTests.swift */; };
@@ -31,6 +34,9 @@
 
 /* Begin PBXFileReference section */
 		AD85D688ACC7484381D80E5C /* AccountWeightDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AccountWeightDemoScreen.swift; sourceTree = "<group>"; };
+		7E476B5E4BC14AD582621778 /* MainSleepCandidates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainSleepCandidates.swift; sourceTree = "<group>"; };
+		4D18BE9D4CAC4A70AFD40482 /* MainSleepDemoScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainSleepDemoScreen.swift; sourceTree = "<group>"; };
+		75101F443DBF4634B4CC2FCC /* MainSleepReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainSleepReader.swift; sourceTree = "<group>"; };
 		67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WeightDemoScreen.swift; sourceTree = "<group>"; };
 		3FD6E1A5790544D9A9992273 /* Development.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = Development.entitlements; sourceTree = "<group>"; };
 		F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WellbeingDemoScreen.swift; sourceTree = "<group>"; };
@@ -76,6 +82,9 @@
 				F922CA64A93B44DA9B3C73EA /* WellbeingDemoScreen.swift */,
 				67320552D2B04F21B85AEB5D /* WeightDemoScreen.swift */,
 				AD85D688ACC7484381D80E5C /* AccountWeightDemoScreen.swift */,
+				7E476B5E4BC14AD582621778 /* MainSleepCandidates.swift */,
+				4D18BE9D4CAC4A70AFD40482 /* MainSleepDemoScreen.swift */,
+				75101F443DBF4634B4CC2FCC /* MainSleepReader.swift */,
 				3FD6E1A5790544D9A9992273 /* Development.entitlements */,
 				0FF13192D1FEFBD2C8353757 /* DevelopmentInfo.plist */,
 			);
@@ -240,6 +249,9 @@
 				CD2786F314EA4F26AE0FA397 /* WellbeingDemoScreen.swift in Sources */,
 				B1A5C8110A084F18806AAEE2 /* WeightDemoScreen.swift in Sources */,
 				5E34743B8DCE411C894C3763 /* AccountWeightDemoScreen.swift in Sources */,
+				24F6735219784A3F9670DF8A /* MainSleepCandidates.swift in Sources */,
+				48FBAB03F55C4FF9889E57EB /* MainSleepDemoScreen.swift in Sources */,
+				D954918859C34AF1A531AE45 /* MainSleepReader.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -361,7 +373,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = MealHistory/DevelopmentInfo.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Lately;
-				INFOPLIST_KEY_NSHealthShareUsageDescription = "Lately читает замеры веса из приложения «Здоровье», чтобы показать последнее значение и историю.";
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Lately читает замеры веса и записи сна из приложения «Здоровье», чтобы показать вес и дать подтвердить выбранную основную ночь.";
 				"INFOPLIST_KEY_NSLocalNetworkUsageDescription[sdk=iphoneos*]" = "Lately подключается к демонстрационному серверу на Mac, чтобы показать тестовую историю питания.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;

@@ -182,7 +182,8 @@ func variantKey(variant *ProductVariant) *ProductVariant {
 	return &key
 }
 
-func matchReceiptProduct(ctx context.Context, tx pgx.Tx, account string, identity *ProductIdentity) (*string, error) {
+func matchReceiptProduct(ctx context.Context, tx pgx.Tx, account string, item ReceiptItem) (*string, error) {
+	identity := item.Identity
 	if identity == nil {
 		return nil, nil
 	}
@@ -195,7 +196,20 @@ func matchReceiptProduct(ctx context.Context, tx pgx.Tx, account string, identit
 		if err != nil {
 			return nil, err
 		}
-		if provided, saved := variantKey(identity.Variant), variantKey(product.Identity.Variant); provided != nil && saved != nil && *provided != *saved {
+		savedVariant := product.Identity.Variant
+		if savedVariant == nil && (identity.Variant != nil || item.QuantityUnit != "piece") {
+			observed, consistent, err := knownPackageReadingVariant(ctx, tx, account, product.ID, identity.GTIN)
+			if err != nil {
+				return nil, err
+			}
+			// A weighed line can identify a bulk product by barcode. Once a label
+			// identifies a package, total weight alone cannot establish that package.
+			if !consistent || identity.Variant == nil && observed != nil {
+				return nil, nil
+			}
+			savedVariant = observed
+		}
+		if identity.Variant != nil && (savedVariant == nil || *variantKey(identity.Variant) != *variantKey(savedVariant)) {
 			return nil, nil
 		}
 		return &product.ID, nil

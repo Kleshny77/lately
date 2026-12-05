@@ -26,6 +26,11 @@ type getMealInput struct {
 	MealID string `json:"meal_id" jsonschema:"UUID of the meal to read"`
 }
 
+type getMealResult struct {
+	nutrition.Meal
+	ConfirmedProteinSourceURL string `json:"confirmed_protein_source_url,omitempty" jsonschema:"Source of the confirmed protein in the meal's saved composition. Show the full link when asked or in meal details."`
+}
+
 type correctMealPortionInput struct {
 	MealID         string `json:"meal_id" jsonschema:"UUID of the meal to correct"`
 	Grams          int    `json:"grams" jsonschema:"New portion in grams from 1 through 100000"`
@@ -73,6 +78,7 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 		registerMealReadTool(server, store, authorizedAccount)
 		registerDailyProteinChangeTool(server, store, authorizedAccount, webOrigin)
 		registerListMealsForDateTool(server, store, authorizedAccount)
+		registerWakeFoodDayTool(server, store, authorizedAccount)
 	}
 	if canWrite {
 		registerMealWriteTool(server, store, authorizedAccount)
@@ -84,6 +90,7 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 		registerManualPurchaseTool(server, store, authorizedAccount)
 		registerCurrentStockTool(server, store, authorizedAccount)
 		registerExplainCurrentStockTool(server, store, authorizedAccount)
+		registerPreparedBatchRepeatTool(server, store, authorizedAccount)
 		registerStockLotExpiryTool(server, store, authorizedAccount)
 	}
 	if canWrite && canInventoryWrite {
@@ -97,25 +104,29 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 func registerMealReadTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_meal",
-		Description: "Read an existing meal by its ID, including its portion, protein and revision.",
+		Description: "Read an existing meal by its ID, including its portion, protein and revision. Mark protein estimates as estimates. Show the full source link on request or in meal details when available.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input getMealInput) (*mcp.CallToolResult, nutrition.Meal, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input getMealInput) (*mcp.CallToolResult, getMealResult, error) {
 		id, valid := normalizeUUID(input.MealID)
 		if !valid {
-			return nil, nutrition.Meal{}, errors.New("meal_not_found")
+			return nil, getMealResult{}, errors.New("meal_not_found")
 		}
 		account := authorizedAccount(ctx)
 		if account == "" {
-			return nil, nutrition.Meal{}, errors.New("storage_error")
+			return nil, getMealResult{}, errors.New("storage_error")
 		}
 		meal, err := store.Meal(ctx, account, id)
 		if errors.Is(err, nutrition.ErrNotFound) {
-			return nil, nutrition.Meal{}, errors.New("meal_not_found")
+			return nil, getMealResult{}, errors.New("meal_not_found")
 		}
 		if err != nil {
-			return nil, nutrition.Meal{}, errors.New("storage_error")
+			return nil, getMealResult{}, errors.New("storage_error")
 		}
-		return nil, meal, nil
+		sourceURL, err := store.MealConfirmedProteinSource(ctx, account, meal)
+		if err != nil {
+			return nil, getMealResult{}, errors.New("storage_error")
+		}
+		return nil, getMealResult{Meal: meal, ConfirmedProteinSourceURL: sourceURL}, nil
 	})
 }
 

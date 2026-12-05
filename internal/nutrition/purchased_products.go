@@ -40,14 +40,15 @@ func (s *Store) ResolvePurchasedProduct(ctx context.Context, account, query stri
 	// because a product can be described differently in different stores.
 	rows, err := s.db.Query(ctx, `WITH evidence AS (
 			SELECT DISTINCT p.id::text AS product_id, p.name AS product_name,
-				p.identity AS product_identity, i.name AS receipt_name, i.identity AS receipt_identity
+				p.identity AS product_identity, i.name AS receipt_name, i.identity AS receipt_identity, i.quantity_unit,
+				`+receiptPackageEvidenceColumns+`
 			FROM food_receipt_items i
 			JOIN food_receipts r ON r.account_id = i.account_id AND r.id = i.receipt_id
 			JOIN food_products p ON p.account_id = i.account_id AND p.id = i.product_id
+			`+receiptBarcodeCard+`
 			WHERE i.account_id = $1 AND r.purchased_at <= statement_timestamp()
 		)
-		SELECT product_id, product_name, product_identity, receipt_name, receipt_identity
-		FROM evidence ORDER BY product_name, product_id,
+		SELECT * FROM evidence ORDER BY product_name, product_id,
 			(receipt_identity->'variant' IS NOT NULL) DESC, receipt_name, receipt_identity`, account)
 	if err != nil {
 		return PurchasedProductResolution{}, err
@@ -59,9 +60,15 @@ func (s *Store) ResolvePurchasedProduct(ctx context.Context, account, query stri
 	for rows.Next() {
 		var candidate PurchasedProductCandidate
 		var receiptIdentity *ProductIdentity
+		var quantityUnit string
+		var packageEvidence receiptPackageEvidence
 		product := &candidate.Product
-		if err := rows.Scan(&product.ID, &product.Name, &product.Identity, &candidate.ReceiptName, &receiptIdentity); err != nil {
+		if err := rows.Scan(&product.ID, &product.Name, &product.Identity, &candidate.ReceiptName, &receiptIdentity, &quantityUnit,
+			&packageEvidence.barcodeCardID, &packageEvidence.barcodeIdentity, &packageEvidence.labelVariants); err != nil {
 			return PurchasedProductResolution{}, err
+		}
+		if packageEvidence.unresolved(product.ID, quantityUnit, receiptIdentity) {
+			continue
 		}
 		receiptVariant := productVariant(receiptIdentity)
 		if _, matched := seen[product.ID]; matched || !search.matches(*product, candidate.ReceiptName, receiptVariant) {
@@ -101,12 +108,24 @@ type purchasedProductQuery struct {
 }
 
 func parsePurchasedProductQuery(query string) (purchasedProductQuery, error) {
+	return parsePurchasedProductText(query, true)
+}
+
+func parseStockCountName(name string) (purchasedProductQuery, error) {
+	// Changes to search syntax must preserve the interpretation of saved count names.
+	return parsePurchasedProductText(name, false)
+}
+
+func parsePurchasedProductText(query string, allowSentencePunctuation bool) (purchasedProductQuery, error) {
 	if !validProductName(query) {
 		return purchasedProductQuery{}, ErrInvalidPurchasedProductQuery
 	}
 
 	search := purchasedProductQuery{}
 	normalized := strings.Join(strings.Fields(strings.ToLower(query)), " ")
+	if allowSentencePunctuation {
+		normalized = strings.TrimSpace(strings.TrimRight(normalized, "?!"))
+	}
 	if suffix := purchasedPackageSuffix.FindStringSubmatch(normalized); suffix != nil {
 		fraction := strings.TrimRight(suffix[3], "0")
 		if len(fraction) > 3 {

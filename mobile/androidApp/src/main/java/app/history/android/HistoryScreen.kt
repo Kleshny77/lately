@@ -71,6 +71,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     val wellbeing = if (BuildConfig.DEBUG) screen.wellbeing else null
     val weightOpen = BuildConfig.DEBUG && screen.weightOpen
     val accountWeight = if (BuildConfig.DEBUG) screen.accountWeight else null
+    val mainSleepOpen = BuildConfig.DEBUG && screen.mainSleepOpen
     val detailHabit = habits?.detailHabit
     val meals = history?.meals.orEmpty()
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -81,7 +82,8 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
     }
     val selected = meals.firstOrNull { it.id == selectedId }
     val showingHistory = history?.signedIn == true && !renewing
-    val demoOpen = diary != null || habits != null || wellbeing != null || weightOpen || accountWeight != null
+    val demoOpen = diary != null || habits != null || wellbeing != null || weightOpen ||
+        accountWeight != null || mainSleepOpen
     val canGoBack = demoOpen || selected != null || renewing
     val backEnabled = demoOpen || selected != null || (renewing && !screen.busy)
     val back = {
@@ -91,6 +93,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             wellbeing != null -> presenter.backFromWellbeing()
             weightOpen -> presenter.backFromWeight()
             accountWeight != null -> presenter.backFromAccountWeight()
+            mainSleepOpen -> presenter.backFromMainSleep()
             else -> {
                 selectedId = null
                 if (renewing) {
@@ -115,6 +118,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                         wellbeing != null -> stringResource(R.string.wellbeing_title)
                         weightOpen -> stringResource(R.string.weight_title)
                         accountWeight != null -> stringResource(R.string.account_weight_title)
+                        mainSleepOpen -> stringResource(R.string.main_sleep_title)
                         selected != null && showingHistory -> stringResource(R.string.meal_title)
                         showingHistory -> stringResource(R.string.history_title)
                         else -> stringResource(R.string.sign_in_title)
@@ -199,6 +203,7 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
             wellbeing != null -> WellbeingDemoScreen(content, wellbeing, presenter)
             weightOpen -> WeightDemoScreen(content)
             accountWeight != null -> AccountWeightDemoScreen(content, accountWeight, presenter::retryAccountWeight)
+            mainSleepOpen -> MainSleepDemoScreen(content, presenter.mainSleepClient, presenter::mainSleepAuthRequired)
             selected != null -> MealDetails(content, selected)
             else -> HistoryList(
                 modifier = content,
@@ -224,6 +229,11 @@ internal fun HistoryScreen(presenter: HistoryViewModel) {
                 },
                 onOpenAccountWeight = if (BuildConfig.DEBUG && history.status != HistoryStatus.AUTH_REQUIRED) {
                     presenter::openAccountWeight
+                } else {
+                    null
+                },
+                onOpenMainSleep = if (BuildConfig.DEBUG && history.status != HistoryStatus.AUTH_REQUIRED) {
+                    presenter::openMainSleep
                 } else {
                     null
                 },
@@ -313,6 +323,7 @@ private fun HistoryList(
     onOpenWellbeing: (() -> Unit)?,
     onOpenWeight: (() -> Unit)?,
     onOpenAccountWeight: (() -> Unit)?,
+    onOpenMainSleep: (() -> Unit)?,
 ) {
     Column(modifier) {
         if (busy) {
@@ -343,7 +354,9 @@ private fun HistoryList(
                 }
             }
         }
-        if (onOpenHabits != null || onOpenWellbeing != null || onOpenWeight != null || onOpenAccountWeight != null) {
+        if (onOpenHabits != null || onOpenWellbeing != null || onOpenWeight != null ||
+            onOpenAccountWeight != null || onOpenMainSleep != null
+        ) {
             FlowRow(Modifier.padding(horizontal = 16.dp)) {
                 if (onOpenHabits != null) {
                     TextButton(onClick = onOpenHabits, enabled = !busy, modifier = Modifier.testTag("habit_open")) {
@@ -371,6 +384,11 @@ private fun HistoryList(
                         modifier = Modifier.testTag("account_weight_open"),
                     ) {
                         Text(stringResource(R.string.account_weight_title))
+                    }
+                }
+                if (onOpenMainSleep != null) {
+                    TextButton(onClick = onOpenMainSleep, enabled = !busy, modifier = Modifier.testTag("main_sleep_open")) {
+                        Text(stringResource(R.string.main_sleep_title))
                     }
                 }
             }

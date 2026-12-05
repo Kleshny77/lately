@@ -84,11 +84,12 @@ func TestReadOneMealThroughOAuthMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Tools) != 3 || list.Tools[0].Name != dailyProteinChangeTool || list.Tools[1].Name != "get_meal" ||
-		list.Tools[2].Name != listMealsForDateTool ||
+	if len(list.Tools) != 4 || list.Tools[0].Name != dailyProteinChangeTool || list.Tools[1].Name != wakeFoodDayToolName ||
+		list.Tools[2].Name != "get_meal" || list.Tools[3].Name != listMealsForDateTool ||
 		list.Tools[0].Annotations == nil || !list.Tools[0].Annotations.ReadOnlyHint ||
 		list.Tools[1].Annotations == nil || !list.Tools[1].Annotations.ReadOnlyHint ||
-		list.Tools[2].Annotations == nil || !list.Tools[2].Annotations.ReadOnlyHint {
+		list.Tools[2].Annotations == nil || !list.Tools[2].Annotations.ReadOnlyHint ||
+		list.Tools[3].Annotations == nil || !list.Tools[3].Annotations.ReadOnlyHint {
 		t.Fatalf("unexpected tools: %+v", list.Tools)
 	}
 	args := map[string]any{"meal_id": meal.ID}

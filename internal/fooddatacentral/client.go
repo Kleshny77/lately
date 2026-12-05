@@ -63,6 +63,8 @@ func New(apiKey string) (*Client, error) {
 
 func (*Client) Name() string { return sourceName }
 
+func (*Client) ProvidesOfficialLabel() bool { return true }
+
 func (c *Client) Lookup(ctx context.Context, identity nutrition.ProductIdentity) (nutrition.ExternalNutrientResult, error) {
 	result := nutrition.ExternalNutrientResult{Source: c.Name(), Status: "identity_mismatch"}
 	code, valid := nutrition.CanonicalProductGTIN(identity.GTIN)
@@ -120,6 +122,7 @@ func (c *Client) Lookup(ctx context.Context, identity nutrition.ProductIdentity)
 	result.Nutrients = detail.extractNutrients(variant.PackageQuantityMilli)
 	if len(result.Nutrients) != 0 {
 		result.Status = "found"
+		result.OfficialLabel = true
 	}
 	return result, nil
 }

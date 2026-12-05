@@ -81,15 +81,25 @@ func TestNutrientSourceDeferralMigrationPreservesScheduledAttempt(t *testing.T) 
 	}
 	identity := testPackageIdentity()
 	product := createReadingTestProduct(t, f, inventoryOwner, &identity)
-	if _, err := f.store.PrioritizeNutrientSearch(ctx, inventoryOwner, product.ID); err != nil {
+	job, err := f.store.PrioritizeNutrientSearch(ctx, inventoryOwner, product.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	source := testExternalNutrientSource{supported: []string{"fiber"}, lookup: func(context.Context, ProductIdentity) (ExternalNutrientResult, error) {
-		return ExternalNutrientResult{}, &TemporaryNutrientSourceError{RetryAfter: time.Hour}
-	}}
-	requireNutrientPass(t, f.store, true, source)
+	// Recreate the saved v24 state with v24 columns. The current worker
+	// expects new schema columns, which are added by the migration below.
+	legacyResult := ExternalNutrientResult{Source: openFoodFactsSource, Status: "unavailable"}
+	if _, err := pool.Exec(ctx, `WITH attempt AS (
+		INSERT INTO product_nutrient_search_source_attempts
+			(search_id, source, result, automatic_retry_count, next_attempt_at)
+		VALUES ($1, $2, $3::jsonb, 1, statement_timestamp()+interval '1 hour') RETURNING next_attempt_at
+	)
+	UPDATE product_nutrient_searches SET status='no_local_evidence', external_result=$3::jsonb,
+		missing_nutrient_codes=ARRAY['fiber'], next_attempt_at=(SELECT next_attempt_at FROM attempt)
+	WHERE id=$1`, job.ID, openFoodFactsSource, legacyResult); err != nil {
+		t.Fatal(err)
+	}
 	before := requireSearch(t, f.store, inventoryOwner, product.ID, "no_local_evidence")
-	_, err := f.pool.Exec(ctx, `UPDATE product_nutrient_search_source_attempts SET automatic_retry_count=0 WHERE search_id=$1`, before.ID)
+	_, err = f.pool.Exec(ctx, `UPDATE product_nutrient_search_source_attempts SET automatic_retry_count=0 WHERE search_id=$1`, before.ID)
 	var constraint *pgconn.PgError
 	if !errors.As(err, &constraint) || constraint.Code != "23514" || constraint.ConstraintName != "product_nutrient_search_source_attempts_check1" {
 		t.Fatalf("old schema did not reject a first deferred lookup: %v", err)
