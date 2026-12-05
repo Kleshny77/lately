@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	MCPGrantPath                = "/v1/mcp/grant"
-	MCPDiaryGrantPath           = "/v1/mcp/grant/diary"
-	MCPConnectionsPath          = "/v1/mcp/connections"
-	MCPConnectionGrantPath      = "/v1/mcp/connections/grant"
-	MCPConnectionDiaryGrantPath = "/v1/mcp/connections/diary"
+	MCPGrantPath                  = "/v1/mcp/grant"
+	MCPDiaryGrantPath             = "/v1/mcp/grant/diary"
+	MCPConnectionsPath            = "/v1/mcp/connections"
+	MCPConnectionGrantPath        = "/v1/mcp/connections/grant"
+	MCPConnectionDiaryGrantPath   = "/v1/mcp/connections/diary"
+	MCPConnectionCookingGrantPath = "/v1/mcp/connections/cooking"
 )
 
 type MCPGrantManager interface {
@@ -40,6 +41,12 @@ type mcpDiaryGrantAccess struct {
 type mcpConnectionGrantManager interface {
 	MCPGrantManager
 	mcpDiaryGrantManager
+	RepeatCookingAccess(context.Context, string, mcpauth.GrantBinding) (bool, error)
+	SetRepeatCookingAccess(context.Context, string, mcpauth.GrantBinding, bool) error
+}
+
+type mcpCookingGrantAccess struct {
+	Enabled bool `json:"enabled"`
 }
 
 type mcpOwnerAuthorizer interface {
@@ -139,6 +146,32 @@ func NewMCPConnectionManagementHandler(sessions sessions, bindings map[string]mc
 	}))
 	mux.HandleFunc("PUT "+MCPConnectionDiaryGrantPath, withConnection(func(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding) {
 		setMCPDiaryGrant(w, r, account, binding, grants)
+	}))
+	mux.HandleFunc("GET "+MCPConnectionCookingGrantPath, withConnection(func(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding) {
+		if !readEmptyBody(w, r) {
+			return
+		}
+		enabled, err := grants.RepeatCookingAccess(r.Context(), account, binding)
+		if err != nil {
+			writeMCPGrantError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, mcpCookingGrantAccess{Enabled: enabled})
+	}))
+	mux.HandleFunc("PUT "+MCPConnectionCookingGrantPath, withConnection(func(w http.ResponseWriter, r *http.Request, account string, binding mcpauth.GrantBinding) {
+		var enabled *bool
+		if !readGrantField(w, r, "enabled", &enabled) {
+			return
+		}
+		if enabled == nil {
+			invalid(w, "enabled")
+			return
+		}
+		if err := grants.SetRepeatCookingAccess(r.Context(), account, binding, *enabled); err != nil {
+			writeMCPGrantError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, mcpCookingGrantAccess{Enabled: *enabled})
 	}))
 	return noStoreMCPGrantManagement(mux)
 }

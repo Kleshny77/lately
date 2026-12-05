@@ -38,13 +38,19 @@ struct HistoryScreen: View {
             )) {
                 AccountWeightDemoScreen(presenter: presenter)
             }
+            .fullScreenCover(isPresented: Binding(
+                get: { presenter.mainSleep.isPresented },
+                set: { if !$0 { presenter.mainSleep.close() } }
+            )) {
+                MainSleepDemoScreen(presenter: presenter)
+            }
         #endif
     }
 
     private var needsSignIn: Bool {
         #if DEBUG
         presenter.needsSignIn || presenter.diary.needsSignIn || presenter.habitWeek.needsSignIn
-            || presenter.wellbeing.needsSignIn || presenter.accountWeight.needsSignIn
+            || presenter.wellbeing.needsSignIn || presenter.accountWeight.needsSignIn || presenter.mainSleep.needsSignIn
         #else
         presenter.needsSignIn
         #endif
@@ -95,6 +101,8 @@ struct HistoryScreen: View {
                                     .accessibilityIdentifier("accountWeight.open")
                                 Button("Вес с iPhone", systemImage: "iphone") { presenter.weight.open() }
                                     .accessibilityIdentifier("weight.open")
+                                Button("Основная ночь", systemImage: "moon") { presenter.mainSleep.open() }
+                                    .accessibilityIdentifier("mainSleep.open")
                             }
                             #endif
                             Button("Обновить", systemImage: "arrow.clockwise") {

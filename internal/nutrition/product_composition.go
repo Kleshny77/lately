@@ -143,8 +143,10 @@ func saveProductComposition(ctx context.Context, tx pgx.Tx, account string, prod
 	composition.Nutrients = make([]ProductNutrient, 0, len(input.Nutrients))
 	// The header and its observations must become visible together.
 	for _, entry := range input.Nutrients {
-		entry.SourceURL = composition.SourceURL
-		nutrient, err := insertProductNutrient(ctx, tx.QueryRow, account, productUUID, versionID, entry)
+		if entry.SourceURL == "" {
+			entry.SourceURL = composition.SourceURL
+		}
+		nutrient, err := insertProductNutrient(ctx, tx.QueryRow, account, productUUID, versionID, composition.SourceURL, entry)
 		if err != nil {
 			return ProductComposition{}, err
 		}
@@ -180,7 +182,7 @@ func readProductComposition(ctx context.Context, db interface {
 	if err != nil {
 		return ProductComposition{}, err
 	}
-	rows, err := db.Query(ctx, `SELECT `+productNutrientColumns+`, $4::text, nutrient.recorded_at
+	rows, err := db.Query(ctx, `SELECT `+productNutrientColumns+`, COALESCE(nutrient.source_url, $4::text), nutrient.recorded_at
 		FROM food_product_nutrients AS nutrient
 		WHERE nutrient.account_id=$1 AND nutrient.product_id=$2 AND nutrient.composition_version_id=$3
 		ORDER BY nutrient.nutrient_code COLLATE "C"`, account, productUUID, versionUUID, composition.SourceURL)

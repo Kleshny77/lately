@@ -154,7 +154,7 @@ func recordStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, de
 			return err
 		}
 	}
-	if _, err := debitStockLot(ctx, tx, account, debit); err != nil {
+	if _, err := debitStockLotForFood(ctx, tx, account, debit); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO meal_stock_debits (account_id, meal_id, lot_id, quantity_milli)
@@ -181,6 +181,13 @@ func checkStockMealProduct(ctx context.Context, tx pgx.Tx, account, mealID, lotI
 		return ErrStockProductMismatch
 	}
 	return nil
+}
+
+func debitStockLotForFood(ctx context.Context, tx pgx.Tx, account string, debit StockDebit) (int64, error) {
+	if err := checkReceiptPackageForDebit(ctx, tx, account, debit.LotID); err != nil {
+		return 0, err
+	}
+	return debitStockLot(ctx, tx, account, debit)
 }
 
 func debitStockLot(ctx context.Context, tx pgx.Tx, account string, debit StockDebit) (int64, error) {

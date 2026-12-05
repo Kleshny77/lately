@@ -224,7 +224,7 @@ func countMayIncludeExpiredLots(ctx context.Context, tx pgx.Tx, account, key str
 		return false, err
 	}
 	defer rows.Close()
-	query, _ := parsePurchasedProductQuery(count.Name)
+	query, _ := parseStockCountName(count.Name)
 	counts := []stockCountEvidence{{count: count, key: key, query: query}}
 	for rows.Next() {
 		var evidence stockProductEvidence

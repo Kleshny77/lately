@@ -259,7 +259,7 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 }
 
 func recordTimedStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, debit StockDebit, first, last time.Time, countID *string, position string) error {
-	if _, err := debitStockLot(ctx, tx, account, debit); err != nil {
+	if _, err := debitStockLotForFood(ctx, tx, account, debit); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO meal_stock_debits
