@@ -186,9 +186,15 @@ func TestNutrientSearchUsesLatestSourcesAndRequeuesExistingJob(t *testing.T) {
 		t.Fatalf("adding evidence changed the old queued time or priority: %+v", got)
 	}
 	requireSearchProcessed(t, f.store, true)
-	packageOnly := requireSearch(t, f.store, inventoryOwner, product.ID, "found")
-	if packageOnly.CompositionVersionID != nil || packageOnly.PackageReadingID == nil || *packageOnly.PackageReadingID != latestPackage.ID {
-		t.Fatalf("package alone was not distinguished from a composition: %+v", packageOnly)
+	confirmedFromPackage := requireSearch(t, f.store, inventoryOwner, product.ID, "found")
+	if confirmedFromPackage.CompositionVersionID == nil || *confirmedFromPackage.CompositionVersionID == unknownComposition.ID ||
+		confirmedFromPackage.PackageReadingID == nil || *confirmedFromPackage.PackageReadingID != latestPackage.ID {
+		t.Fatalf("the latest exact package did not fill the unknown composition: %+v", confirmedFromPackage)
+	}
+	fromLabel, err := f.store.ProductComposition(ctx, inventoryOwner, product.ID, *confirmedFromPackage.CompositionVersionID)
+	if err != nil || len(fromLabel.Nutrients) != 1 || fromLabel.Nutrients[0].AmountMilli == nil ||
+		*fromLabel.Nutrients[0].AmountMilli != 12_000 || fromLabel.Nutrients[0].SourceURL != latestPackage.Panels[1].SourceURL {
+		t.Fatalf("confirmation without external providers lost the label evidence: %+v, %v", fromLabel, err)
 	}
 	knownRange := prepareProteinComposition(t, f, product, ProductNutrientInput{
 		NutrientCode: "protein", Range: &ProductNutrientRange{MinMilli: 0, MaxMilli: 3000},

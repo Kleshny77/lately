@@ -46,20 +46,22 @@ type ExternalNutrientCandidate struct {
 }
 
 type ExternalNutrientResult struct {
-	Source    string                      `json:"source"`
-	Status    string                      `json:"status"`
-	SourceURL string                      `json:"source_url,omitempty"`
-	Nutrients []ExternalNutrientCandidate `json:"nutrients,omitempty"`
+	Source        string                      `json:"source"`
+	Status        string                      `json:"status"`
+	SourceURL     string                      `json:"source_url,omitempty"`
+	Nutrients     []ExternalNutrientCandidate `json:"nutrients,omitempty"`
+	OfficialLabel bool                        `json:"-"`
 }
 
 const externalNutrientLeaseSeconds = 30
 
 type externalNutrientClaim struct {
-	job      nutrientSearchJob
-	local    localNutrientEvidence
-	identity ProductIdentity
-	token    string
-	attempts map[string]nutrientSourceAttempt
+	job            nutrientSearchJob
+	local          localNutrientEvidence
+	identity       *ProductIdentity
+	token          string
+	attempts       map[string]nutrientSourceAttempt
+	confirmedCodes []string
 }
 
 func externalNutrientIdentity(identity *ProductIdentity) bool {
@@ -144,7 +146,7 @@ func projectExternalNutrients(sourceName string, supported, covered []string, su
 			continue
 		}
 		hasSupportedValue = true
-		if !slices.Contains(covered, candidate.NutrientCode) && !seen[candidate.NutrientCode] {
+		if !slices.Contains(covered, candidate.NutrientCode) && (!seen[candidate.NutrientCode] || supplied.OfficialLabel) {
 			result.Nutrients = append(result.Nutrients, candidate)
 			seen[candidate.NutrientCode] = true
 		}
@@ -160,16 +162,28 @@ func projectExternalNutrients(sourceName string, supported, covered []string, su
 
 func (s *Store) ProcessNextExternalNutrientSearch(ctx context.Context, sources ...ExternalNutrientSource) (bool, error) {
 	configured := configuredNutrientSources(sources)
-	if len(configured) == 0 {
-		return s.ProcessNextNutrientSearch(ctx)
+	claim, err := s.claimNutrientSearch(ctx, configured)
+	if err != nil || claim.token == "" {
+		return false, err
 	}
+	if externalNutrientIdentity(claim.identity) {
+		if err := s.checkpointNutrientSources(ctx, claim, configured); err != nil {
+			if errors.Is(err, errNutrientClaimLost) {
+				return true, nil
+			}
+			return false, err
+		}
+	}
+	return s.finishNutrientClaim(ctx, claim, configured)
+}
+
+func (s *Store) claimNutrientSearch(ctx context.Context, configured []configuredNutrientSource) (externalNutrientClaim, error) {
 	names := make([]string, 0, len(configured))
 	for _, source := range configured {
 		names = append(names, source.name)
 	}
 
 	var claim externalNutrientClaim
-	processed := false
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		job, err := nextNutrientSearch(ctx, tx, names)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -189,15 +203,6 @@ func (s *Store) ProcessNextExternalNutrientSearch(ctx context.Context, sources .
 		if err != nil {
 			return err
 		}
-		processed = true
-		_, covered := projectNutrientSourceAttempts(local, configured, attempts)
-		if !slices.ContainsFunc(configured, func(source configuredNutrientSource) bool {
-			return source.needsLookup(attempts, covered)
-		}) {
-			outcome, cancelled := nutrientSourceOutcome(local, configured, attempts)
-			_, err := finishNutrientSourcePass(ctx, tx, job, local, outcome, cancelled)
-			return err
-		}
 
 		// Evidence writers lock the product before updating the job. Read
 		// without a product lock to avoid reversing that order.
@@ -206,51 +211,58 @@ func (s *Store) ProcessNextExternalNutrientSearch(ctx context.Context, sources .
 			job.account, job.productID).Scan(&identity); err != nil {
 			return err
 		}
-		if !externalNutrientIdentity(identity) {
-			outcome, cancelled := nutrientSourceOutcome(local, configured, attempts)
-			_, err := finishNutrientSourcePass(ctx, tx, job, local, outcome, cancelled)
-			return err
+		confirmedCodes := slices.Clone(local.compositionCodes)
+		if externalNutrientIdentity(identity) && slices.ContainsFunc(configured, func(source configuredNutrientSource) bool {
+			return source.official
+		}) {
+			reading, err := readNutrientSearchPackage(ctx, tx, job, local)
+			if err != nil {
+				return err
+			}
+			for _, nutrient := range confirmedNutrientEvidence(identity, reading, nil) {
+				confirmedCodes = append(confirmedCodes, nutrient.NutrientCode)
+			}
 		}
-		claim = externalNutrientClaim{job: job, local: local, identity: *identity, attempts: attempts}
+		claim = externalNutrientClaim{job: job, local: local, identity: identity, attempts: attempts, confirmedCodes: confirmedCodes}
 		return tx.QueryRow(ctx, `UPDATE product_nutrient_searches
 			SET claim_token=gen_random_uuid(), claim_until=statement_timestamp()+($4::integer * interval '1 second')
 			WHERE account_id=$1 AND product_id=$2 AND id=$3 RETURNING claim_token::text`,
 			job.account, job.productID, job.id, externalNutrientLeaseSeconds).Scan(&claim.token)
 	})
-	if err != nil {
-		return false, err
-	}
-	if claim.token == "" {
-		return processed, nil
-	}
+	return claim, err
+}
 
+func (s *Store) checkpointNutrientSources(ctx context.Context, claim externalNutrientClaim, configured []configuredNutrientSource) error {
 	// Bound the whole external pass, leaving time to checkpoint and finish
 	// before the shared lease expires. The claim commits before any lookup.
 	lookupCtx, cancel := context.WithTimeout(ctx, (externalNutrientLeaseSeconds-5)*time.Second)
 	defer cancel()
 	for _, source := range configured {
 		_, covered := projectNutrientSourceAttempts(claim.local, configured, claim.attempts)
-		if !source.needsLookup(claim.attempts, covered) {
+		if !source.needsLookup(claim.attempts, covered, claim.confirmedCodes) {
 			continue
 		}
 		previous := claim.attempts[source.name]
-		supplied, lookupErr := source.adapter.Lookup(lookupCtx, claim.identity)
+		supplied, lookupErr := source.adapter.Lookup(lookupCtx, *claim.identity)
 		if err := lookupCtx.Err(); err != nil {
-			return false, err
+			return err
 		}
-		result := projectExternalNutrients(source.name, source.supported, claim.local.coveredCodes, supplied, lookupErr)
+		localCovered := claim.local.coveredCodes
+		if source.official {
+			// Compare verified sources before projecting away competing candidates.
+			localCovered = claim.local.compositionCodes
+		}
+		supplied.OfficialLabel = source.official && supplied.OfficialLabel
+		result := projectExternalNutrients(source.name, source.supported, localCovered, supplied, lookupErr)
+		result.OfficialLabel = supplied.OfficialLabel && result.Status == "found"
 		attempt, saved, err := s.recordNutrientSourceAttempt(ctx, claim, result, automaticRetryDelay(lookupErr, previous.automaticRetryCount), !deferredNutrientSource(lookupErr))
-		if err != nil || !saved {
-			return err == nil, err
+		if err != nil {
+			return err
+		}
+		if !saved {
+			return errNutrientClaimLost
 		}
 		claim.attempts[source.name] = attempt
 	}
-
-	outcome, cancelled := nutrientSourceOutcome(claim.local, configured, claim.attempts)
-	outcome.claimToken = &claim.token
-	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		_, err := finishNutrientSourcePass(ctx, tx, claim.job, claim.local, outcome, cancelled)
-		return err
-	})
-	return err == nil, err
+	return nil
 }

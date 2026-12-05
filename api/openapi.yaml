@@ -4871,12 +4871,15 @@ components:
       properties:
         id: {type: string, format: uuid}
         product_id: {type: string, format: uuid}
-        source_url: {type: string, format: uri}
+        source_url:
+          type: string
+          format: uri
+          description: Источник версии по умолчанию для значений без собственной ссылки.
         recorded_at: {type: string, format: date-time}
         nutrients:
           type: array
           items:
-            $ref: '#/components/schemas/ProductCompositionNutrient'
+            $ref: '#/components/schemas/SourcedProductCompositionNutrient'
     ProductCompositionNutrient:
       type: object
       required: [nutrient_code, unit, basis_milli, basis_unit]
@@ -4895,6 +4898,29 @@ components:
           properties:
             min: {type: integer, format: int64, minimum: 0}
             max: {type: integer, format: int64, minimum: 0}
+      not: {required: [amount_milli, range_milli]}
+    SourcedProductCompositionNutrient:
+      type: object
+      required: [nutrient_code, unit, basis_milli, basis_unit]
+      additionalProperties: false
+      description: Значение состава с отдельной ссылкой на источник при необходимости.
+      properties:
+        nutrient_code: {type: string, pattern: '^[a-z][a-z0-9_]{0,63}$'}
+        unit: {type: string, enum: [g, mg, ug, kcal, kj]}
+        basis_milli: {type: integer, format: int64, minimum: 1}
+        basis_unit: {type: string, enum: [g, ml, piece, serving]}
+        amount_milli: {type: integer, format: int64, minimum: 0}
+        range_milli:
+          type: object
+          required: [min, max]
+          additionalProperties: false
+          properties:
+            min: {type: integer, format: int64, minimum: 0}
+            max: {type: integer, format: int64, minimum: 0}
+        source_url:
+          type: string
+          format: uri
+          description: Источник этого значения, если он отличается от источника версии.
       not: {required: [amount_milli, range_milli]}
     PackageLabelPanel:
       type: object
