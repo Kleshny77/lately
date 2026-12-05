@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getFoodDayOverview, SessionRequired } from "../src/api.ts";
+import { getFoodDayOverview, SessionRequired, setFoodDayPreferences } from "../src/api.ts";
 
 const session = { accessToken: "x".repeat(43) };
 const date = "2026-11-24";
@@ -93,4 +93,33 @@ test("rejects inconsistent food day responses and reports session expiry", async
   await assert.rejects(read(), /Invalid food day coverage/);
   await assert.rejects(read(), /Invalid food day coverage/);
   await assert.rejects(read(), SessionRequired);
+});
+
+test("takes the fallback basis and boundary settings from the server", async (t) => {
+  const timed = { ...untimed, recorded_date: previousDate, consumed_at: "2026-11-24T00:00:00Z" };
+  const replies = [
+    { ...fallback, meals: [{ ...timed, basis: "default_boundary" }], preferences: { time_zone: "Europe/Moscow", bedtime: null } },
+    { time_zone: "Europe/Moscow", bedtime: "02:30" },
+    { ...fallback, meals: [{ ...timed, basis: "configured_bedtime" }], preferences: { time_zone: "Europe/Moscow", bedtime: "02:30" } },
+    { ...fallback, meals: [{ ...timed, basis: "configured_bedtime" }], preferences: { time_zone: "Europe/Moscow", bedtime: null } },
+  ];
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(replies.shift()));
+  const { signal } = new AbortController();
+  const defaults = await getFoodDayOverview(session, date, signal);
+  assert.equal(defaults.meals[0].basis, "default_boundary");
+  assert.deepEqual(defaults.preferences, { timeZone: "Europe/Moscow", bedtime: null });
+
+  assert.deepEqual(await setFoodDayPreferences(session, "Europe/Moscow", "02:30", signal), {
+    timeZone: "Europe/Moscow", bedtime: "02:30",
+  });
+  const [path, request] = fetch.mock.calls[1].arguments;
+  assert.equal(path, "/v1/nutrition/food-day-preferences");
+  assert.equal(request.method, "PUT");
+  assert.equal(request.headers.Authorization, "Bearer " + session.accessToken);
+  assert.deepEqual(JSON.parse(request.body), { time_zone: "Europe/Moscow", bedtime: "02:30" });
+
+  const configured = await getFoodDayOverview(session, date, signal);
+  assert.equal(configured.meals[0].basis, "configured_bedtime");
+  assert.equal(configured.preferences.bedtime, "02:30");
+  await assert.rejects(getFoodDayOverview(session, date, signal), /Invalid food day fallback basis/);
 });

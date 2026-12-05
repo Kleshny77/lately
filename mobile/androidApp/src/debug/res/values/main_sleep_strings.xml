@@ -39,6 +39,10 @@
     <string name="food_day_overview_unknown">Нет данных</string>
     <string name="food_day_overview_confirmed">По подъёму</string>
     <string name="food_day_overview_recorded">По дате записи</string>
+    <string name="food_day_overview_configured">По заданной границе</string>
+    <string name="food_day_overview_configured_time">По заданной границе %1$s</string>
+    <string name="food_day_overview_default">По границе 03:00</string>
+    <string name="food_day_overview_time_zone_needed">Чтобы считать пищевой день по запасной границе, укажи часовой пояс в веб-версии, в разделе «Пищевой день».</string>
     <string name="food_day_overview_loading">Загружаю список и итоги</string>
     <string name="food_day_overview_error">Не удалось загрузить пищевой день.</string>
     <string name="food_day_overview_check_write">Обновите пищевой день после проверки отправки.</string>

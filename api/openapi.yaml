@@ -990,7 +990,7 @@ paths:
                 properties:
                   code: {type: string, enum: [product_not_found, composition_version_not_found]}
         '409':
-          description: Известный штрихкод или фасовка не совпадают с данными упаковки, либо ключ уже использован с другими данными.
+          description: Штрихкод или фасовка не совпадают с карточкой, штрихкод закреплён за другой карточкой этого аккаунта или ключ уже использован с другими данными.
           content:
             application/json:
               schema:
@@ -2449,6 +2449,7 @@ paths:
                 revision: 1
                 nutrients:
                   - {nutrient_code: energy, unit: kcal, amount: '102.6'}
+                  - {nutrient_code: vitamin_b12, unit: g, amount: '0.0000004'}
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -3667,8 +3668,12 @@ paths:
       description: |
         Действующие записи и итог читаются из одного снимка аккаунта. Подтверждённая
         основная ночь и соседние подъёмы определяют день, когда данных достаточно.
-        Для остальных записей используется записанная дата. Ответ содержит основание
-        распределения каждой записи и исходную дату. Тело запроса должно быть пустым.
+        При отсутствии подтверждённой границы приёмы с точным временем распределяются
+        по заданному времени окончания дня или по 03:00 в часовом поясе аккаунта.
+        Записанная дата используется для приёмов без часа, при равном расстоянии до
+        границ ночи, при неоднозначной границе и до сохранения часового пояса.
+        Ответ содержит настройки запасной границы, основание распределения и исходную
+        дату каждой записи. Тело запроса должно быть пустым.
       responses:
         '200':
           description: Записи и итог выбранного пищевого дня.
@@ -3683,6 +3688,63 @@ paths:
               schema:
                 $ref: '#/components/schemas/InvalidRequestError'
               example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/nutrition/food-day-preferences:
+    get:
+      operationId: getFoodDayPreferences
+      summary: Получить настройки запасной границы пищевого дня
+      responses:
+        '200':
+          description: Настройки аккаунта. До сохранения часового пояса оба поля пусты.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayPreferences'
+        '400':
+          description: Запрос содержит тело или параметры.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+    put:
+      operationId: setFoodDayPreferences
+      summary: Сохранить настройки запасной границы пищевого дня
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [time_zone, bedtime]
+              additionalProperties: false
+              properties:
+                time_zone:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: Идентификатор часового пояса IANA, например Europe/Moscow.
+                bedtime:
+                  $ref: '#/components/schemas/FoodDayPreferences/properties/bedtime'
+      responses:
+        '200':
+          description: Сохранённые настройки аккаунта.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayPreferences'
+        '400':
+          description: Некорректный часовой пояс, время или формат запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -3715,6 +3777,48 @@ paths:
               schema:
                 $ref: '#/components/schemas/InvalidRequestError'
               example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/nutrition/report/{date}:
+    parameters:
+      - name: date
+        in: path
+        required: true
+        description: Последняя календарная дата отчёта включительно.
+        schema:
+          $ref: '#/components/schemas/CalendarDate'
+      - name: days
+        in: query
+        required: true
+        description: Единственный параметр запроса. Передайте 7 или 30.
+        schema: {type: integer, enum: [7, 30]}
+    get:
+      operationId: getNutrientReport
+      summary: Получить нутриенты по дням за 7 или 30 календарных дат
+      responses:
+        '200':
+          description: Отчёт по действующим записям аккаунта, включая календарные даты без записей.
+          headers:
+            X-Nutrient-Report-Cache:
+              description: hit означает чтение из серверного кэша, miss означает новый расчёт.
+              schema: {type: string, enum: [hit, miss]}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NutrientReport'
+        '400':
+          description: Некорректный период, дата или начало периода раньше 0001-01-01.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+              examples:
+                days:
+                  value: {code: invalid_request, field: days}
+                date:
+                  value: {code: invalid_request, field: date}
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -5327,8 +5431,8 @@ components:
                 description: Ккал для энергии, граммы для остальных нутриентов, включая белок.
               amount:
                 type: string
-                pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$'
-                description: Количество в указанной единице в виде десятичной строки до шести знаков после точки. Концевые нули дробной части опускаются.
+                pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,12})?$'
+                description: Количество в указанной единице. Белок имеет точность до миллиграмма, энергия, жиры и углеводы – до шести знаков после точки, остальные нутриенты – до двенадцати. Концевые нули дробной части опускаются.
     PreparedPortion:
       type: object
       required: [batch_id, fraction]
@@ -5731,11 +5835,27 @@ components:
           oneOf:
             - $ref: '#/components/schemas/HouseholdAmountRange'
             - type: 'null'
-    FoodDayOverview:
+    FoodDayPreferences:
       type: object
-      required: [summary, meals]
+      required: [time_zone, bedtime]
       additionalProperties: false
       properties:
+        time_zone:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 128
+          description: Идентификатор часового пояса IANA. null означает, что пользователь его не настроил.
+        bedtime:
+          type: [string, 'null']
+          pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+          description: Обычное время окончания дня в часовом поясе аккаунта. null означает границу 03:00 при наличии часового пояса.
+    FoodDayOverview:
+      type: object
+      required: [summary, meals, preferences]
+      additionalProperties: false
+      properties:
+        preferences:
+          $ref: '#/components/schemas/FoodDayPreferences'
         summary:
           $ref: '#/components/schemas/NutritionWeekDay'
         meals:
@@ -5765,8 +5885,8 @@ components:
           description: Исходный фактический момент приёма в UTC, если он известен.
         basis:
           type: string
-          enum: [confirmed_wake, recorded_date]
-          description: Подтверждённый расчёт по сну либо записанная дата приёма.
+          enum: [confirmed_wake, recorded_date, configured_bedtime, default_boundary]
+          description: Расчёт по подтверждённому сну, записанная дата, заданное время окончания дня или граница 03:00.
     NutritionWeek:
       type: object
       required: [from, to, days]
@@ -5829,6 +5949,73 @@ components:
         total_protein_mg:
           $ref: '#/components/schemas/HouseholdAmountRange'
           description: Сумма известного белка и оценочных вкладов в миллиграммах.
+    NutrientReport:
+      type: object
+      required: [from, to, days]
+      additionalProperties: false
+      properties:
+        from:
+          $ref: '#/components/schemas/CalendarDate'
+        to:
+          $ref: '#/components/schemas/CalendarDate'
+        days:
+          type: array
+          description: Календарные даты окна в порядке возрастания.
+          oneOf:
+            - {minItems: 7, maxItems: 7}
+            - {minItems: 30, maxItems: 30}
+          items:
+            $ref: '#/components/schemas/NutrientReportDay'
+    NutrientReportDay:
+      type: object
+      required: [date, meal_count, meals_with_energy, known_energy_kcal, meals_with_protein, meals_with_estimated_protein, known_protein_mg, nutrients]
+      additionalProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/date'
+        meal_count:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/meal_count'
+        meals_with_energy:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/meals_with_energy'
+        known_energy_kcal:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/known_energy_kcal'
+        meals_with_protein:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/meals_with_protein'
+        meals_with_estimated_protein:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/meals_with_estimated_protein'
+        known_protein_mg:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/known_protein_mg'
+        estimated_protein_mg:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/estimated_protein_mg'
+        total_protein_mg:
+          $ref: '#/components/schemas/NutritionWeekDay/properties/total_protein_mg'
+        nutrients:
+          type: array
+          description: Дополнительные нутриенты с вычислимым вкладом, в порядке кодов. Пустой массив означает отсутствие таких значений.
+          items:
+            $ref: '#/components/schemas/NutrientReportAmount'
+    NutrientReportAmount:
+      type: object
+      required: [nutrient_code, known_amount_g, meals_with_amount]
+      additionalProperties: false
+      properties:
+        nutrient_code:
+          type: string
+          pattern: '^[a-z][a-z0-9_]{0,63}$'
+          examples: [fiber, iron]
+        known_amount_g:
+          type: string
+          pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,12})?$'
+          description: |
+            Сумма известных вкладов в граммах из закреплённых версий состава и измеренных порций.
+            Жиры и углеводы округляются до шести десятичных знаков на порцию, остальные значения до двенадцати.
+            Строка "0" означает известную нулевую сумму после округления.
+          examples: ['0', '6.5', '0.003']
+        meals_with_amount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Число записей, которые вошли в сумму, включая известный нулевой вклад.
     InvalidRequestError:
       type: object
       required: [code, field]
@@ -5847,6 +6034,7 @@ components:
             - group_by
             - name
             - date
+            - days
             - id
             - start_date
             - parts

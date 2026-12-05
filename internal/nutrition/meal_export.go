@@ -11,16 +11,21 @@ type MealExportEntry struct {
 
 // Keep the serving calculation numeric through rounding. The CSV formats this
 // amount separately, while the weekly summary can sum it without float conversion.
-const mealNutrientPortionsSQL = `
-		-- Give numeric division enough scale even for a very large stored amount.
-		SELECT n.nutrient_code,
-			round(round(n.amount_milli::numeric * meals.grams, 32) / (n.basis_milli::numeric *
-				CASE n.unit WHEN 'mg' THEN 1000 WHEN 'ug' THEN 1000000 WHEN 'kj' THEN 4.184 ELSE 1 END), 6) AS portion
+const mealScaledNutrientSQL = `round(n.amount_milli::numeric * meals.grams, 32) / (n.basis_milli::numeric *
+			CASE n.unit WHEN 'mg' THEN 1000 WHEN 'ug' THEN 1000000 WHEN 'kj' THEN 4.184 ELSE 1 END)`
+
+// Match the version by account and ID because older meals can lack a product ID.
+const mealPinnedMeasuredNutrientsSQL = `
 		FROM food_product_composition_versions v
 		JOIN food_product_nutrients n ON (n.account_id, n.product_id, n.composition_version_id) = (v.account_id, v.product_id, v.id)
 		WHERE (v.account_id, v.id) = (meals.account_id, meals.composition_version_id)
 			AND meals.grams > 0 AND meals.prepared_batch_id IS NULL AND meals.household_portion IS NULL
 			AND n.amount_milli IS NOT NULL AND n.basis_unit = 'g'
+`
+
+const mealNutrientPortionsSQL = `
+		SELECT n.nutrient_code, round(` + mealScaledNutrientSQL + `, 6) AS portion
+` + mealPinnedMeasuredNutrientsSQL + `
 			AND ((n.nutrient_code = 'energy' AND n.unit IN ('kcal', 'kj'))
 				OR (n.nutrient_code IN ('fat', 'carbohydrate') AND n.unit IN ('g', 'mg', 'ug')))
 		UNION ALL
@@ -30,7 +35,6 @@ const mealNutrientPortionsSQL = `
 
 func (s *Store) MealsForExport(ctx context.Context, account, from, to string) ([]MealExportEntry, error) {
 	// The single statement reads meals and their pinned composition in the same snapshot.
-	// Match the version by account and ID because older meals can lack a product ID.
 	rows, err := s.db.Query(ctx, `SELECT `+mealColumns+`,
 		COALESCE(macros.energy, ''), COALESCE(macros.fat, ''), COALESCE(macros.carbohydrate, '')
 		FROM meals

@@ -28,6 +28,10 @@ main {
   align-items: center;
 }
 
+.nutrient-report-fields {
+  align-items: flex-end;
+}
+
 .page-header {
   justify-content: space-between;
   margin-bottom: 1.5rem;

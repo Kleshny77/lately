@@ -412,6 +412,13 @@ struct MainSleepDemoScreen: View {
                 LabeledContent("Калории", value: energy ?? "Нет данных")
                 LabeledContent("Белок", value: protein ?? "Нет данных")
                     .accessibilityIdentifier("foodDayOverview.protein")
+                if overview.preferences.timeZone == nil && overview.meals.contains(where: {
+                    $0.consumedAt != nil && $0.basis == .recordedDate
+                }) {
+                    Text("Чтобы считать пищевой день по запасной границе, укажи часовой пояс в настройках питания в вебе.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
                 ForEach(overview.meals, id: \.id) { meal in
                     VStack(alignment: .leading) {
                         Text(meal.name)
@@ -419,7 +426,7 @@ struct MainSleepDemoScreen: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         let time = meal.consumedAt.map { " · \(sleepLabel($0, in: zone))" } ?? ""
-                        let basis = meal.basis == .confirmedWake ? "По подъёму" : "По дате записи"
+                        let basis = foodDayBasisLabel(meal.basis, bedtime: overview.preferences.bedtime)
                         Text("\(basis) · \(meal.recordedDate)\(time)")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
@@ -427,6 +434,16 @@ struct MainSleepDemoScreen: View {
                     .accessibilityIdentifier("foodDayOverview.meal.\(meal.id)")
                 }
             }
+        }
+    }
+
+    private func foodDayBasisLabel(_ basis: FoodDayMealBasis, bedtime: String?) -> String {
+        switch basis {
+        case .confirmedWake: "По подъёму"
+        case .configuredBedtime:
+            bedtime.map { "По заданной границе \($0)" } ?? "По заданной границе"
+        case .defaultBoundary: "По границе 03:00"
+        default: "По дате записи"
         }
     }
 
