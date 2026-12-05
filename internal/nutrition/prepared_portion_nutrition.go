@@ -91,7 +91,12 @@ func calculatePreparedPortionNutrients(ctx context.Context, tx pgx.Tx, account, 
 			continue
 		}
 		portion := new(big.Rat).Mul(&total.amount, eaten)
-		if code == "protein" {
+		// Match the regular meal report while keeping protein compatible with its saved milligrams.
+		decimalPlaces := 12
+		switch code {
+		case "energy", "fat", "carbohydrate":
+			decimalPlaces = 6
+		case "protein":
 			mg := new(big.Rat).Mul(portion, big.NewRat(1_000, 1))
 			if mg.Cmp(big.NewRat(maxPreparedProteinMg, 1)) > 0 {
 				continue
@@ -99,8 +104,9 @@ func calculatePreparedPortionNutrients(ctx context.Context, tx pgx.Tx, account, 
 			rounded := roundPreparedAmount(mg).Int64()
 			protein = new(int(rounded))
 			portion = big.NewRat(rounded, 1_000)
+			decimalPlaces = 3
 		}
-		nutrients = append(nutrients, PreparedPortionNutrient{NutrientCode: code, Unit: total.unit, Amount: portion.FloatString(6)})
+		nutrients = append(nutrients, PreparedPortionNutrient{NutrientCode: code, Unit: total.unit, Amount: portion.FloatString(decimalPlaces)})
 	}
 	return protein, nutrients, nil
 }

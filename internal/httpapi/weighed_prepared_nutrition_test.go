@@ -19,9 +19,11 @@ const weighedMealDate = "2026-11-24"
 func weighedIngredientComposition(energy, protein int64, second bool) []nutrition.ProductNutrientInput {
 	energyUnit, iodineUnit, iodine := "kcal", "ug", int64(10000)
 	fat, carbohydrates := int64(2000), int64(8000)
+	b12 := int64(200)
 	if second {
 		energyUnit, iodineUnit, iodine = "kj", "mg", 20
 		fat, carbohydrates = 6000, 20000
+		b12 = 0
 	}
 	row := func(code, unit string, amount int64) nutrition.ProductNutrientInput {
 		return nutrition.ProductNutrientInput{
@@ -35,6 +37,7 @@ func weighedIngredientComposition(energy, protein int64, second bool) []nutritio
 		row("carbohydrate", "g", carbohydrates),
 		row("iodine", iodineUnit, iodine),
 		row("fiber", "g", 0),
+		row("vitamin_b12", "ug", b12),
 	}
 	if !second {
 		rows = append(rows, row("iron", "mg", 2000))
@@ -90,7 +93,7 @@ func weighedBatchFixture(t *testing.T, store *nutrition.Store, rest http.Handler
 	return batch, first.ID
 }
 
-func expectPreparedNutrition(t *testing.T, handler http.Handler, meal nutrition.Meal, energy, protein, fat, carbs, iodine string) {
+func expectPreparedNutrition(t *testing.T, handler http.Handler, meal nutrition.Meal, energy, protein, fat, carbs, iodine, b12 string) {
 	t.Helper()
 	path := "/v1/meals/" + meal.ID + "/prepared-nutrients"
 	response := request(handler, http.MethodGet, path, "", "")
@@ -109,7 +112,7 @@ func expectPreparedNutrition(t *testing.T, handler http.Handler, meal nutrition.
 	}
 	want := map[string][2]string{
 		"energy": {energy, "kcal"}, "protein": {protein, "g"}, "fat": {fat, "g"},
-		"carbohydrate": {carbs, "g"}, "iodine": {iodine, "g"}, "fiber": {"0", "g"},
+		"carbohydrate": {carbs, "g"}, "iodine": {iodine, "g"}, "fiber": {"0", "g"}, "vitamin_b12": {b12, "g"},
 	}
 	if overview.MealID != meal.ID || overview.Revision != meal.Revision || len(overview.Nutrients) != len(want) ||
 		!reflect.DeepEqual(got, want) || response.Header().Get("Cache-Control") != "no-store" {
@@ -163,7 +166,7 @@ func TestWeighedPreparedNutritionHTTPAndMCPLifecycle(t *testing.T) {
 		t.Fatalf("weighed portion differs: %+v", created)
 	}
 	expectPreparedBatchFraction(t, rest, batch.ID, 3, 4)
-	expectPreparedNutrition(t, rest, created, "400", "40", "10", "36", "0.00004")
+	expectPreparedNutrition(t, rest, created, "400", "40", "10", "36", "0.00004", "0.0000004")
 	expectWeighedBatchReports(t, rest, created, "400", "40", "10", "36")
 
 	mealPath := "/v1/meals/" + created.ID
@@ -174,10 +177,10 @@ func TestWeighedPreparedNutritionHTTPAndMCPLifecycle(t *testing.T) {
 		t.Fatalf("weighed correction differs: %+v", adjusted)
 	}
 	expectPreparedBatchFraction(t, rest, batch.ID, 7, 8)
-	expectPreparedNutrition(t, rest, adjusted, "200", "20", "5", "18", "0.00002")
+	expectPreparedNutrition(t, rest, adjusted, "200", "20", "5", "18", "0.00002", "0.0000002")
 
 	publishWeighedTestComposition(t, store, product, weighedIngredientComposition(125000, 20000, false))
-	expectPreparedNutrition(t, rest, adjusted, "200", "20", "5", "18", "0.00002")
+	expectPreparedNutrition(t, rest, adjusted, "200", "20", "5", "18", "0.00002", "0.0000002")
 	expectWeighedBatchReports(t, rest, adjusted, "200", "20", "5", "18")
 	server := httptest.NewServer(newMealMCPTransport(store, func(context.Context) string { return owner }, false, true, true, ""))
 	t.Cleanup(server.Close)
@@ -192,7 +195,7 @@ func TestWeighedPreparedNutritionHTTPAndMCPLifecycle(t *testing.T) {
 		refreshed.ProteinMg == nil || *refreshed.ProteinMg != 30000 {
 		t.Fatalf("explicit MCP correction differs: %+v", refreshed)
 	}
-	expectPreparedNutrition(t, rest, refreshed, "225", "30", "5", "18", "0.00002")
+	expectPreparedNutrition(t, rest, refreshed, "225", "30", "5", "18", "0.00002", "0.0000002")
 	expectWeighedBatchReports(t, rest, refreshed, "225", "30", "5", "18")
 
 	createdAgain := decode[nutrition.Meal](t, request(rest, http.MethodPost, path, "weighed-create", createBody), http.StatusCreated)
@@ -245,7 +248,7 @@ func TestWeighedPreparedNutritionPreservesFractionWhenYieldIsUnknown(t *testing.
 	if _, present := wire["grams"]; present || meal.Grams != 0 {
 		t.Fatalf("the unknown serving weight was filled: %s", fraction.Body)
 	}
-	expectPreparedNutrition(t, rest, meal, "400", "40", "10", "36", "0.00004")
+	expectPreparedNutrition(t, rest, meal, "400", "40", "10", "36", "0.00004", "0.0000004")
 	expectWeighedBatchReports(t, rest, meal, "400", "40", "10", "36")
 	expectStockError(t, request(rest, http.MethodPatch, "/v1/meals/"+meal.ID+"/prepared-portion", "unknown-weighed-adjust",
 		`{"revision":1,"grams":100}`), http.StatusConflict, "prepared_batch_yield_unknown", "")
