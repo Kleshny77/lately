@@ -13,11 +13,14 @@ type WakeFoodDayBasis string
 const (
 	WakeFoodDayConfirmedWake WakeFoodDayBasis = "confirmed_wake"
 	WakeFoodDayRecordedDate  WakeFoodDayBasis = "recorded_date"
+	WakeFoodDayBedtime       WakeFoodDayBasis = "configured_bedtime"
+	WakeFoodDayDefault       WakeFoodDayBasis = "default_boundary"
 )
 
 type WakeFoodDayOverview struct {
-	Summary WeekDaySummary    `json:"summary"`
-	Meals   []WakeFoodDayMeal `json:"meals"`
+	Summary     WeekDaySummary     `json:"summary"`
+	Meals       []WakeFoodDayMeal  `json:"meals"`
+	Preferences FoodDayPreferences `json:"preferences"`
 }
 
 type WakeFoodDayMeal struct {
@@ -31,16 +34,26 @@ const wakeFoodDayMealIDs = "meals.id = ANY($2::uuid[])"
 
 // ReadWakeFoodDay uses one database snapshot for the nights, selected meal IDs, and nutrition.
 func (s *Store) ReadWakeFoodDay(ctx context.Context, account, date string) (WakeFoodDayOverview, error) {
-	if _, err := parseFoodDayNightDate(date); err != nil {
+	day, err := parseFoodDayNightDate(date)
+	if err != nil {
 		return WakeFoodDayOverview{}, err
 	}
 	var result WakeFoodDayOverview
-	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		preferences, err := readFoodDayPreferences(ctx, tx, account)
+		if err != nil {
+			return err
+		}
+		result.Preferences = preferences
+		fallback, err := preferences.fallbackRule()
+		if err != nil {
+			return err
+		}
 		windows, err := readWakeFoodDayWindows(ctx, tx, account)
 		if err != nil {
 			return err
 		}
-		ids, projected, err := selectWakeFoodDayMeals(ctx, tx, account, date, windows)
+		ids, projected, err := selectWakeFoodDayMeals(ctx, tx, account, date, day, windows, fallback)
 		if err != nil {
 			return err
 		}
@@ -126,9 +139,9 @@ func readWakeFoodDayWindows(ctx context.Context, db mealRowsQueryer, account str
 	return windows, rows.Err()
 }
 
-func selectWakeFoodDayMeals(ctx context.Context, db mealRowsQueryer, account, date string, windows []confirmedWakeWindow) (
-	[]pgtype.UUID, map[string]WakeFoodDayMeal, error,
-) {
+func selectWakeFoodDayMeals(ctx context.Context, db mealRowsQueryer, account, date string, day time.Time,
+	windows []confirmedWakeWindow, fallback *FoodDayBoundaryRule,
+) ([]pgtype.UUID, map[string]WakeFoodDayMeal, error) {
 	// A resolved meal can reach this date from either adjacent night. Raw-date candidates also
 	// include ties and fallbacks, including meals whose actual time lies far from their raw date.
 	var lower, upper *time.Time
@@ -142,10 +155,23 @@ func selectWakeFoodDayMeals(ctx context.Context, db mealRowsQueryer, account, da
 			}
 		}
 	}
+	var fallbackStart, fallbackEnd *time.Time
+	if fallback != nil {
+		start, _, err := resolveFoodDayBoundary(day, *fallback)
+		if err != nil {
+			return nil, nil, err
+		}
+		end, _, err := resolveFoodDayBoundary(day.AddDate(0, 0, 1), *fallback)
+		if err != nil {
+			return nil, nil, err
+		}
+		fallbackStart, fallbackEnd = &start, &end
+	}
 	rows, err := db.Query(ctx, `SELECT id, to_char(event_date, 'YYYY-MM-DD'), consumed_at
 		FROM meals WHERE account_id=$1 AND deleted_at IS NULL
-			AND (event_date=$2::text::date OR consumed_at BETWEEN $3::timestamptz AND $4::timestamptz)`,
-		account, date, lower, upper)
+			AND (event_date=$2::text::date OR consumed_at BETWEEN $3::timestamptz AND $4::timestamptz
+				OR consumed_at >= $5::timestamptz AND consumed_at < $6::timestamptz)`,
+		account, date, lower, upper, fallbackStart, fallbackEnd)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -161,7 +187,7 @@ func selectWakeFoodDayMeals(ctx context.Context, db mealRowsQueryer, account, da
 		if meal.ConsumedAt != nil {
 			meal.ConsumedAt = new(meal.ConsumedAt.UTC())
 		}
-		mealDate, basis := projectWakeFoodDayMeal(meal, windows)
+		mealDate, basis := projectWakeFoodDayMeal(meal, windows, fallback)
 		if mealDate == date {
 			ids = append(ids, id)
 			projected[id.String()] = WakeFoodDayMeal{RecordedDate: meal.Date, ConsumedAt: meal.ConsumedAt, Basis: basis}
@@ -170,7 +196,7 @@ func selectWakeFoodDayMeals(ctx context.Context, db mealRowsQueryer, account, da
 	return ids, projected, rows.Err()
 }
 
-func projectWakeFoodDayMeal(meal Meal, windows []confirmedWakeWindow) (string, WakeFoodDayBasis) {
+func projectWakeFoodDayMeal(meal Meal, windows []confirmedWakeWindow, fallback *FoodDayBoundaryRule) (string, WakeFoodDayBasis) {
 	if meal.ConsumedAt == nil {
 		return meal.Date, WakeFoodDayRecordedDate
 	}
@@ -205,8 +231,42 @@ func projectWakeFoodDayMeal(meal Meal, windows []confirmedWakeWindow) (string, W
 			selected = date
 		}
 	}
-	if selected == "" {
+	if selected != "" {
+		return selected, WakeFoodDayConfirmedWake
+	}
+	return fallbackWakeFoodDayMeal(meal, fallback)
+}
+
+func fallbackWakeFoodDayMeal(meal Meal, rule *FoodDayBoundaryRule) (string, WakeFoodDayBasis) {
+	if rule == nil {
 		return meal.Date, WakeFoodDayRecordedDate
 	}
-	return selected, WakeFoodDayConfirmedWake
+	at := *meal.ConsumedAt
+	year, month, dayOfMonth := at.In(rule.Location).Date()
+	day := time.Date(year, month, dayOfMonth, 0, 0, 0, 0, time.UTC)
+	start, source, err := resolveFoodDayBoundary(day, *rule)
+	if err != nil {
+		return meal.Date, WakeFoodDayRecordedDate
+	}
+	resolved := day
+	if at.Before(start) {
+		resolved = day.AddDate(0, 0, -1)
+	} else {
+		tomorrow := day.AddDate(0, 0, 1)
+		next, _, err := resolveFoodDayBoundary(tomorrow, *rule)
+		if err != nil {
+			return meal.Date, WakeFoodDayRecordedDate
+		}
+		if !at.Before(next) {
+			resolved = tomorrow
+		}
+	}
+	if resolved.Year() < 1 || resolved.Year() > 9999 {
+		return meal.Date, WakeFoodDayRecordedDate
+	}
+	basis := WakeFoodDayDefault
+	if source == FoodDaySourceBedtime {
+		basis = WakeFoodDayBedtime
+	}
+	return resolved.Format(time.DateOnly), basis
 }

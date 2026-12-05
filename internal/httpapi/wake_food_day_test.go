@@ -151,4 +151,59 @@ func TestWakeFoodDayOverviewRESTAndMCPUseTheSameSnapshotRules(t *testing.T) {
 	if !reflect.DeepEqual(snapshotBefore, snapshotAfter) || !reflect.DeepEqual(calendarBefore, calendarAfter) {
 		t.Fatal("night changes altered the original meal facts or calendar summary")
 	}
+
+	beforeCutoff := add("before-default-cutoff", 100, "02:59")
+	atConfiguredCutoff := add("at-configured-cutoff", 100, "04:00")
+	beforePreferences := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
+	readPreferences := func(handler http.Handler) nutrition.FoodDayPreferences {
+		t.Helper()
+		return decode[nutrition.FoodDayPreferences](t, request(handler, http.MethodGet, foodDayPreferencesPath, "", ""), http.StatusOK)
+	}
+	if got := readPreferences(rest); got.TimeZone != nil || got.Bedtime != nil {
+		t.Fatalf("new account acquired preferences: %+v", got)
+	}
+	for _, body := range []string{
+		`{"time_zone":"Local","bedtime":null}`, `{"time_zone":"Europe/Moscow"}`,
+		`{"time_zone":"Europe/Moscow","bedtime":"24:00"}`, `{"time_zone":"Europe/Moscow","bedtime":null,"account_id":"other"}`,
+	} {
+		expectStatus(t, request(rest, http.MethodPut, foodDayPreferencesPath, "", body), http.StatusBadRequest)
+	}
+	setPreferences := func(bedtime string) nutrition.FoodDayPreferences {
+		t.Helper()
+		body := fmt.Sprintf(`{"time_zone":"Europe/Moscow","bedtime":%s}`, bedtime)
+		return decode[nutrition.FoodDayPreferences](t, request(rest, http.MethodPut, foodDayPreferencesPath, "", body), http.StatusOK)
+	}
+	setPreferences("null")
+	const defaultBasis, configuredBasis = "default_boundary", "configured_bedtime"
+	check(rest, client, previous, new(int64(1000)), new("100"), map[string]string{beforeCutoff.ID: defaultBasis})
+	check(rest, client, today, new(int64(10000)), new("1000"), map[string]string{
+		early.ID: defaultBasis, midpoint.ID: defaultBasis, untimed.ID: recorded, atConfiguredCutoff.ID: defaultBasis,
+	})
+	configured := setPreferences(`"04:00"`)
+	if !reflect.DeepEqual(configured, readPreferences(rest)) || configured.TimeZone == nil || *configured.TimeZone != "Europe/Moscow" ||
+		configured.Bedtime == nil || *configured.Bedtime != "04:00" {
+		t.Fatalf("saved preferences did not round-trip: %+v", configured)
+	}
+	check(rest, client, previous, new(int64(3000)), new("300"), map[string]string{
+		beforeCutoff.ID: configuredBasis, early.ID: configuredBasis,
+	})
+	check(rest, client, today, new(int64(8000)), new("800"), map[string]string{
+		midpoint.ID: configuredBasis, atConfiguredCutoff.ID: configuredBasis, untimed.ID: recorded,
+	})
+	save(today, foodDayNightBody(3, "2026-12-04T02:00:00+03:00", "2026-12-04T07:00:00+03:00", "Europe/Moscow"))
+	check(rest, client, previous, new(int64(4000)), new("400"), map[string]string{
+		beforeCutoff.ID: wake, early.ID: wake, atConfiguredCutoff.ID: wake,
+	})
+	check(rest, client, today, new(int64(7000)), new("700"), map[string]string{midpoint.ID: recorded, untimed.ID: recorded})
+	save(today, `{"revision":4,"starts_at":null,"wakes_at":null,"time_zone":null}`)
+	check(rest, client, previous, new(int64(3000)), new("300"), map[string]string{
+		beforeCutoff.ID: configuredBasis, early.ID: configuredBasis,
+	})
+	check(otherREST, otherClient, today, new(int64(0)), nil, map[string]string{foreign.ID: recorded})
+	if got := readPreferences(otherREST); got.TimeZone != nil || got.Bedtime != nil {
+		t.Fatalf("preferences leaked across accounts: %+v", got)
+	}
+	if got := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK); !reflect.DeepEqual(got, beforePreferences) {
+		t.Fatal("changing the fallback modified original meal facts or the sync cursor")
+	}
 }

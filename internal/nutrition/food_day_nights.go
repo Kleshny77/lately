@@ -125,11 +125,10 @@ func normalizeFoodDayNight(night FoodDayNight) (FoodDayNight, error) {
 	if night.WakesAt == nil {
 		return FoodDayNight{}, InvalidFoodDayNight{Field: "wakes_at"}
 	}
-	if night.TimeZone == nil || len(*night.TimeZone) > 128 || *night.TimeZone == "Local" ||
-		!foodDayNightZonePattern.MatchString(*night.TimeZone) {
+	if night.TimeZone == nil {
 		return FoodDayNight{}, InvalidFoodDayNight{Field: "time_zone"}
 	}
-	location, err := time.LoadLocation(*night.TimeZone)
+	location, err := loadFoodDayLocation(*night.TimeZone)
 	if err != nil {
 		return FoodDayNight{}, InvalidFoodDayNight{Field: "time_zone"}
 	}
@@ -151,4 +150,11 @@ func normalizeFoodDayNight(night FoodDayNight) (FoodDayNight, error) {
 
 func validFoodDayNightTime(at time.Time) bool {
 	return at.Year() >= 1 && at.Year() <= 9999 && !at.IsZero()
+}
+
+func loadFoodDayLocation(zone string) (*time.Location, error) {
+	if len(zone) > 128 || zone == "Local" || !foodDayNightZonePattern.MatchString(zone) {
+		return nil, errors.New("invalid food day time zone")
+	}
+	return time.LoadLocation(zone)
 }

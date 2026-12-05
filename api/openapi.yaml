@@ -3483,8 +3483,12 @@ paths:
       description: |
         Действующие записи и итог читаются из одного снимка аккаунта. Подтверждённая
         основная ночь и соседние подъёмы определяют день, когда данных достаточно.
-        Для остальных записей используется записанная дата. Ответ содержит основание
-        распределения каждой записи и исходную дату. Тело запроса должно быть пустым.
+        При отсутствии подтверждённой границы приёмы с точным временем распределяются
+        по заданному времени окончания дня или по 03:00 в часовом поясе аккаунта.
+        Записанная дата используется для приёмов без часа, при равном расстоянии до
+        границ ночи, при неоднозначной границе и до сохранения часового пояса.
+        Ответ содержит настройки запасной границы, основание распределения и исходную
+        дату каждой записи. Тело запроса должно быть пустым.
       responses:
         '200':
           description: Записи и итог выбранного пищевого дня.
@@ -3499,6 +3503,63 @@ paths:
               schema:
                 $ref: '#/components/schemas/InvalidRequestError'
               example: {code: invalid_request, field: date}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/nutrition/food-day-preferences:
+    get:
+      operationId: getFoodDayPreferences
+      summary: Получить настройки запасной границы пищевого дня
+      responses:
+        '200':
+          description: Настройки аккаунта. До сохранения часового пояса оба поля пусты.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayPreferences'
+        '400':
+          description: Запрос содержит тело или параметры.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
+    put:
+      operationId: setFoodDayPreferences
+      summary: Сохранить настройки запасной границы пищевого дня
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [time_zone, bedtime]
+              additionalProperties: false
+              properties:
+                time_zone:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: Идентификатор часового пояса IANA, например Europe/Moscow.
+                bedtime:
+                  $ref: '#/components/schemas/FoodDayPreferences/properties/bedtime'
+      responses:
+        '200':
+          description: Сохранённые настройки аккаунта.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FoodDayPreferences'
+        '400':
+          description: Некорректный часовой пояс, время или формат запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -5500,11 +5561,27 @@ components:
           oneOf:
             - $ref: '#/components/schemas/HouseholdAmountRange'
             - type: 'null'
-    FoodDayOverview:
+    FoodDayPreferences:
       type: object
-      required: [summary, meals]
+      required: [time_zone, bedtime]
       additionalProperties: false
       properties:
+        time_zone:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 128
+          description: Идентификатор часового пояса IANA. null означает, что пользователь его не настроил.
+        bedtime:
+          type: [string, 'null']
+          pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+          description: Обычное время окончания дня в часовом поясе аккаунта. null означает границу 03:00 при наличии часового пояса.
+    FoodDayOverview:
+      type: object
+      required: [summary, meals, preferences]
+      additionalProperties: false
+      properties:
+        preferences:
+          $ref: '#/components/schemas/FoodDayPreferences'
         summary:
           $ref: '#/components/schemas/NutritionWeekDay'
         meals:
@@ -5534,8 +5611,8 @@ components:
           description: Исходный фактический момент приёма в UTC, если он известен.
         basis:
           type: string
-          enum: [confirmed_wake, recorded_date]
-          description: Подтверждённый расчёт по сну либо записанная дата приёма.
+          enum: [confirmed_wake, recorded_date, configured_bedtime, default_boundary]
+          description: Расчёт по подтверждённому сну, записанная дата, заданное время окончания дня или граница 03:00.
     NutritionWeek:
       type: object
       required: [from, to, days]
