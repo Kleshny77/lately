@@ -162,20 +162,6 @@ func TestNutrientReportUsesActivePreparedPortionRevision(t *testing.T) {
 	store, _ := openStore(t, testDatabase(t))
 	handler := NewHandler(store, testSessions{account: owner})
 	batch, ingredientProductID := weighedBatchFixture(t, store, handler, new(800))
-	secondIngredient, err := store.ResolvePurchasedProduct(t.Context(), owner, "Второй тестовый ингредиент")
-	if err != nil || secondIngredient.ProductID == "" {
-		t.Fatalf("second ingredient: %+v, %v", secondIngredient, err)
-	}
-	addB12 := func(productID string, energy, protein, amount int64, second bool) {
-		t.Helper()
-		rows := append(weighedIngredientComposition(energy, protein, second), nutrition.ProductNutrientInput{
-			NutrientCode: "vitamin_b12", Unit: "ug", BasisUnit: "g", BasisMilli: 100000, AmountMilli: &amount,
-		})
-		publishWeighedTestComposition(t, store, productID, rows)
-	}
-	// 0.2 µg per 100 g of the first ingredient gives 0.4 µg in the 200 g portion.
-	addB12(ingredientProductID, 100000, 10000, 200, false)
-	addB12(secondIngredient.ProductID, 836800, 20000, 0, true)
 	portions := preparedBatchesPath + "/" + batch.ID + "/portions"
 	created := decode[nutrition.Meal](t, request(handler, http.MethodPost, portions, "report-prepared-create",
 		fmt.Sprintf(`{"date":%q,"grams":200}`, weighedMealDate)), http.StatusCreated)
