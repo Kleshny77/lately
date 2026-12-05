@@ -2310,6 +2310,7 @@ paths:
                 revision: 1
                 nutrients:
                   - {nutrient_code: energy, unit: kcal, amount: '102.6'}
+                  - {nutrient_code: vitamin_b12, unit: g, amount: '0.0000004'}
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -5241,8 +5242,8 @@ components:
                 description: Ккал для энергии, граммы для остальных нутриентов, включая белок.
               amount:
                 type: string
-                pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$'
-                description: Количество в указанной единице в виде десятичной строки до шести знаков после точки. Концевые нули дробной части опускаются.
+                pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,12})?$'
+                description: Количество в указанной единице. Белок имеет точность до миллиграмма, энергия, жиры и углеводы – до шести знаков после точки, остальные нутриенты – до двенадцати. Концевые нули дробной части опускаются.
     PreparedPortion:
       type: object
       required: [batch_id, fraction]
