@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -138,11 +140,18 @@ func TestRepeatPreparedBatchHTTPAndOAuthMCP(t *testing.T) {
 		verifier[account] = mcpauth.Principal{Issuer: mcpIssuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: scopes}
 		return binding
 	}
-	binding := makeBinding(owner, []string{mcpauth.ScopeRead, mcpauth.ScopeInventoryWrite})
+	binding := makeBinding(owner, []string{mcpauth.ScopeRead, mcpauth.ScopeWrite, mcpauth.ScopeInventoryWrite})
 	makeBinding(foreign, []string{mcpauth.ScopeInventoryWrite})
 	verifier["meals"] = mcpauth.Principal{Issuer: mcpIssuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: []string{mcpauth.ScopeRead}}
+	verifier["meal-write"] = mcpauth.Principal{Issuer: mcpIssuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: []string{mcpauth.ScopeWrite}}
 	verifier["stock"] = mcpauth.Principal{Issuer: mcpIssuer, Subject: binding.Subject, ClientID: binding.ClientID, Scopes: []string{mcpauth.ScopeInventoryWrite}}
-	mcpHandler, err := NewOAuthMCPHandler(store, mcpAddress, mcpIssuer, verifier, grants)
+	var cookingAllowed atomic.Bool
+	resolver := oauthGrantResolverFunc(func(ctx context.Context, resource string, principal mcpauth.Principal) (mcpauth.Grant, error) {
+		grant, err := grants.Resolve(ctx, resource, principal)
+		grant.CanRepeatCooking = grant.AccountID == owner && cookingAllowed.Load()
+		return grant, err
+	})
+	mcpHandler, err := NewOAuthMCPHandler(store, mcpAddress, mcpIssuer, verifier, resolver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +184,7 @@ func TestRepeatPreparedBatchHTTPAndOAuthMCP(t *testing.T) {
 	idArgs := map[string]any{"source_batch_id": source.ID}
 	expectMCPToolUnavailable(t, connect("meals"), preparedBatchRepeatToolName, nameArgs)
 	expectMCPToolUnavailable(t, stockClient, preparedBatchRepeatToolName, map[string]any{"name": dish, "source_batch_id": source.ID})
+	expectMCPToolUnavailable(t, stockClient, preparedBatchRepeatToolName, map[string]any{"source_batch_id": source.ID, "same_recipe": true})
 	result := decodeStockMealTool[preparedBatchRepeatResult](t, callMCPTool(t, stockClient, preparedBatchRepeatToolName, nameArgs))
 	if result.Sources == nil || !reflect.DeepEqual(*result.Sources, list) || result.Preview != nil {
 		t.Fatalf("MCP lookup should return only source options: %+v", result)
@@ -184,7 +194,32 @@ func TestRepeatPreparedBatchHTTPAndOAuthMCP(t *testing.T) {
 		result.Preview.Ingredients[0].LotID != fresh.ID || result.Preview.Ingredients[0].QuantityMilli != "250000" {
 		t.Fatalf("MCP preview disagrees with REST plan: %+v", result)
 	}
+	sameRecipe := map[string]any{"name": dish, "same_recipe": true}
+	implied := decodeStockMealTool[preparedBatchRepeatResult](t, callMCPTool(t, stockClient, preparedBatchRepeatToolName, sameRecipe))
+	if !reflect.DeepEqual(implied, result) {
+		t.Fatalf("explicit same recipe should preview the single known recipe, got %+v", implied)
+	}
 	expectMCPToolError(t, callMCPTool(t, connect(foreign), preparedBatchRepeatToolName, idArgs), apiError{Code: "prepared_batch_not_found"})
+
+	mcpDebits := []mcpStockDebit{{LotID: result.Preview.Ingredients[0].LotID, QuantityMilli: result.Preview.Ingredients[0].QuantityMilli, QuantityUnit: result.Preview.Ingredients[0].QuantityUnit}}
+	confirmArgs := map[string]any{"source_batch_id": source.ID, "confirmed": true, "ingredients": mcpDebits, "idempotency_key": "new-cook"}
+	expectMCPToolUnavailable(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs)
+	cookingAllowed.Store(true)
+	expectMCPToolUnavailable(t, connect("meals"), confirmPreparedBatchRepeatToolName, confirmArgs)
+	expectMCPToolUnavailable(t, connect("meal-write"), confirmPreparedBatchRepeatToolName, confirmArgs)
+	expectMCPToolUnavailable(t, connect(foreign), confirmPreparedBatchRepeatToolName, confirmArgs)
+	confirmArgs["confirmed"] = false
+	expectMCPToolError(t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs),
+		apiError{Code: "invalid_request", Field: "confirmed"})
+	confirmArgs["confirmed"] = true
+	confirmArgs["source_batch_id"] = foreignSource.ID
+	expectMCPToolError(t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs),
+		apiError{Code: "prepared_batch_not_found"})
+	confirmArgs["source_batch_id"] = source.ID
+	confirmArgs["ingredients"] = []mcpStockDebit{{LotID: fresh.ID, QuantityMilli: "249000", QuantityUnit: "g"}}
+	expectMCPToolError(t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs),
+		apiError{Code: "prepared_batch_plan_changed"})
+	confirmArgs["ingredients"] = mcpDebits
 
 	body, err := json.Marshal(nutrition.RepeatPreparedBatch{Ingredients: []nutrition.StockDebit{debit(fresh)}})
 	if err != nil {
@@ -201,6 +236,8 @@ func TestRepeatPreparedBatchHTTPAndOAuthMCP(t *testing.T) {
 	}
 	expectStockError(t, request(ownerREST, http.MethodPost, repeatPath, "new-cook", string(body)),
 		http.StatusConflict, "prepared_batch_plan_changed", "")
+	expectMCPToolError(t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs),
+		apiError{Code: "prepared_batch_plan_changed"})
 	expectStockBalance(t, ownerREST, fresh.ID, 300000)
 	expectStockBalance(t, ownerREST, another.ID, qty/2)
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
@@ -208,9 +245,17 @@ func TestRepeatPreparedBatchHTTPAndOAuthMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	receipt := decodeStockMealTool[confirmedPreparedBatchRepeat](t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs))
+	if receipt.ID == source.ID || receipt.Name != dish || receipt.YieldGrams != nil ||
+		receipt.RemainingFraction != (nutrition.PreparedBatchFraction{Numerator: 1, Denominator: 1}) || !reflect.DeepEqual(receipt.Ingredients, mcpDebits) {
+		t.Fatalf("unexpected MCP receipt: %+v", receipt)
+	}
+	if repeated := decodeStockMealTool[confirmedPreparedBatchRepeat](t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs)); !reflect.DeepEqual(repeated, receipt) {
+		t.Fatalf("MCP retry changed receipt: %+v", repeated)
+	}
 	write := request(ownerREST, http.MethodPost, repeatPath, "new-cook", string(body))
 	batch := decode[nutrition.PreparedBatch](t, write, http.StatusCreated)
-	if batch.ID == source.ID || batch.Name != source.Name || batch.YieldGrams != nil ||
+	if batch.ID != receipt.ID || batch.Name != source.Name || batch.YieldGrams != nil ||
 		batch.RemainingFraction != (nutrition.PreparedBatchFraction{Numerator: 1, Denominator: 1}) ||
 		!reflect.DeepEqual(batch.Ingredients, []nutrition.StockDebit{debit(fresh)}) ||
 		write.Header().Get("Location") != preparedBatchesPath+"/"+batch.ID {
@@ -232,6 +277,16 @@ func TestRepeatPreparedBatchHTTPAndOAuthMCP(t *testing.T) {
 	after := decode[[]nutrition.PreparedBatchSource](t, request(ownerREST, http.MethodGet, listPath, "", ""), http.StatusOK)
 	if len(after) != 2 || after[0].ID != batch.ID || after[1].ID != source.ID {
 		t.Fatalf("expected exactly one new preparation: %+v", after)
+	}
+	implied = decodeStockMealTool[preparedBatchRepeatResult](t, callMCPTool(t, stockClient, preparedBatchRepeatToolName, sameRecipe))
+	if implied.Sources != nil || implied.Preview == nil || implied.Preview.Source.ID != batch.ID {
+		t.Fatalf("explicit same recipe should reuse proven identical history: %+v", implied)
+	}
+	cookingAllowed.Store(false)
+	expectMCPToolUnavailable(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs)
+	readAfterRevocation := decodeStockMealTool[preparedBatchRepeatResult](t, callMCPTool(t, stockClient, preparedBatchRepeatToolName, nameArgs))
+	if readAfterRevocation.Sources == nil || len(*readAfterRevocation.Sources) != 2 {
+		t.Fatalf("removing permission to cook should leave preview available: %+v", readAfterRevocation)
 	}
 	if _, err := grants.Set(ctx, owner, binding, []string{mcpauth.ScopeRead}); err != nil {
 		t.Fatal(err)
