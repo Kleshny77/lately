@@ -134,6 +134,7 @@ func TestLookupUsesOnlyCurrentExactBrandedProductAndDeclaredGrams(t *testing.T) 
 	}
 	want := nutrition.ExternalNutrientResult{
 		Source: "usda_food_data_central", Status: "found", SourceURL: "https://fdc.nal.usda.gov/food-details/70001/nutrients",
+		OfficialLabel: true,
 		Nutrients: []nutrition.ExternalNutrientCandidate{
 			amount("energy", 500_000, "kcal"), amount("protein", 14_290, "g"), amount("fat", 0, "g"),
 			amount("potassium", 571_000, "mg"), amount("iodine", 3450, "ug"),
@@ -141,6 +142,9 @@ func TestLookupUsesOnlyCurrentExactBrandedProductAndDeclaredGrams(t *testing.T) 
 	}
 	if err != nil || !reflect.DeepEqual(result, want) || requests.Load() != 2 {
 		t.Fatalf("lookup = %+v, %v (%d requests), want %+v", result, err, requests.Load(), want)
+	}
+	if !client.ProvidesOfficialLabel() {
+		t.Fatal("the verified branded-label lookup must advertise its evidence capability")
 	}
 	if slices.Contains(client.SupportedNutrients(), "carbohydrate") {
 		t.Fatal("USDA's total carbohydrate includes fiber and cannot fill the available carbohydrate field")
@@ -207,7 +211,7 @@ func TestLookupRejectsAmbiguousOrUnmatchedResults(t *testing.T) {
 				writeJSON(t, w, detail)
 			})
 			result, err := client.Lookup(t.Context(), testIdentity())
-			if err != nil || result.Status != test.status || len(result.Nutrients) != 0 || calls.Load() != test.calls {
+			if err != nil || result.Status != test.status || result.OfficialLabel || len(result.Nutrients) != 0 || calls.Load() != test.calls {
 				t.Fatalf("lookup = %+v, %v (%d requests), want %q and %d requests", result, err, calls.Load(), test.status, test.calls)
 			}
 		})

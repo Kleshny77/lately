@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getHistory, getNutritionDayMeals, getNutritionWeek, nutritionWeekStart, SessionRequired } from "../src/api.ts";
+import {
+  getHistory, getNutrientReport, getNutritionDayMeals, getNutritionWeek, nutritionReportStart, nutritionWeekStart, SessionRequired,
+} from "../src/api.ts";
 
 const session = { accessToken: "x".repeat(43) };
 const dates = ["2024-12-29", "2024-12-30", "2024-12-31", "2025-01-01", "2025-01-02", "2025-01-03", "2025-01-04"];
@@ -24,6 +26,18 @@ function weekResponse() {
   });
   days[2].meal_count = 1;
   return { from, to, days };
+}
+
+function nutrientReportResponse(length = 7) {
+  const week = weekResponse();
+  const days = week.days.map((day) => ({ ...day, nutrients: [] }));
+  days[0].nutrients.push({ nutrient_code: "iodine", known_amount_g: "0.0000003125", meals_with_amount: 1 });
+  days[1].nutrients.push({ nutrient_code: "iron", known_amount_g: "0", meals_with_amount: 1 });
+  if (length === 7) return { ...week, days };
+  const earlier = Array.from({ length: 23 }, (_, offset) => ({
+    ...days[3], date: "2024-12-" + String(offset + 6).padStart(2, "0"),
+  }));
+  return { from: "2024-12-06", to, days: [...earlier, ...days] };
 }
 
 test("reads exact calorie strings, independent coverage, and distinct unknown, empty and zero values", async (t) => {
@@ -70,6 +84,77 @@ test("rejects unsupported dates, displaced week days and inconsistent coverage",
   await assert.rejects(getNutritionWeek(session, to, signal), /Invalid nutrition week date/);
   await assert.rejects(getNutritionWeek(session, to, signal), /Invalid protein coverage/);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("reads either report window with the same coverage and exact decimal strings", async (t) => {
+  const calls = [];
+  const replies = [nutrientReportResponse(), nutrientReportResponse(30)];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push([path, init]);
+    return Response.json(replies.shift());
+  });
+
+  const { signal } = new AbortController();
+  const week = await getNutrientReport(session, to, 7, signal);
+  const month = await getNutrientReport(session, to, 30, signal);
+  assert.equal(week.from, from);
+  assert.equal(month.from, "2024-12-06");
+  assert.equal(month.days.length, 30);
+  assert.deepEqual(month.days.slice(-7), week.days);
+  assert.equal(week.days[0].proteinEstimated, true);
+  assert.deepEqual(week.days[0].nutrients, [{ code: "iodine", amountG: "0.0000003125", mealsWithAmount: 1 }]);
+  assert.deepEqual(week.days[1].nutrients, [{ code: "iron", amountG: "0", mealsWithAmount: 1 }]);
+  assert.equal(week.days[2].mealCount, 1);
+  assert.deepEqual(week.days[2].nutrients, []);
+  assert.equal(week.days[3].mealCount, 0);
+  assert.deepEqual(week.days[3].nutrients, []);
+  const request = { cache: "no-store", credentials: "omit", redirect: "error", signal,
+    headers: { Authorization: "Bearer " + session.accessToken } };
+  assert.deepEqual(calls, [
+    ["/v1/nutrition/report/" + to + "?days=7", request],
+    ["/v1/nutrition/report/" + to + "?days=30", request],
+  ]);
+});
+
+test("rejects invalid report periods before making a request", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(nutrientReportResponse()));
+  const { signal } = new AbortController();
+  assert.equal(nutritionReportStart("2024-03-01", 7), "2024-02-24");
+  assert.equal(nutritionReportStart("2024-03-01", 30), "2024-02-01");
+  assert.equal(nutritionReportStart("0001-01-30", 30), "0001-01-01");
+  for (const [endDate, days] of [["0001-01-29", 30], ["2025-02-29", 7], [to, 14]]) {
+    assert.equal(nutritionReportStart(endDate, days), null);
+    await assert.rejects(getNutrientReport(session, endDate, days, signal), /Invalid nutrient report period/);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("rejects malformed report dates, amounts and coverage and propagates session expiry", async (t) => {
+  const { signal } = new AbortController();
+  const mutationCases = [
+    ["wrong window start", (report) => { report.from = to; }, /Invalid nutrient report response/],
+    ["wrong window length", (report) => { report.days.pop(); }, /Invalid nutrient report response/],
+    ["repeated date", (report) => { report.days[1].date = from; }, /Invalid nutrition week date/],
+    ["missing nutrients", (report) => { delete report.days[0].nutrients; }, /Invalid nutrient report amounts/],
+    ["duplicate nutrient", (report) => { report.days[0].nutrients.push(report.days[0].nutrients[0]); },
+      /Invalid nutrient report amount/],
+    ...[
+      { nutrient_code: "Iron" }, { nutrient_code: "protein" }, { known_amount_g: 0 }, { known_amount_g: "1e-7" },
+      { known_amount_g: "0.0000000000001" }, { meals_with_amount: 0 }, { meals_with_amount: 3 },
+    ].map((invalid) => [JSON.stringify(invalid), (report) => Object.assign(report.days[0].nutrients[0], invalid),
+      /Invalid nutrient report amount/]),
+  ];
+  const replies = mutationCases.map(([, mutate]) => {
+    const report = nutrientReportResponse();
+    mutate(report);
+    return Response.json(report);
+  });
+  replies.push(new Response(null, { status: 401 }));
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  for (const [problem, , error] of mutationCases) {
+    await assert.rejects(getNutrientReport(session, to, 7, signal), error, problem);
+  }
+  await assert.rejects(getNutrientReport(session, to, 7, signal), SessionRequired);
 });
 
 test("reads contributions for the requested day and distinguishes empty lists from session expiry", async (t) => {

@@ -32,24 +32,6 @@ data class HistoryState(
 )
 
 @Serializable
-data class NutritionDaySummary(
-    val date: String,
-    @SerialName("meal_count") val mealCount: Long,
-    @SerialName("meals_with_protein") val mealsWithProtein: Long,
-    @SerialName("known_protein_mg") val knownProteinMg: Long?,
-    @SerialName("estimated_protein_mg") val estimatedProteinMg: AmountRange? = null,
-    @SerialName("total_protein_mg") val totalProteinMg: AmountRange? = null,
-)
-
-sealed class NutritionDaySummaryResult {
-    data class Loaded(val summary: NutritionDaySummary) : NutritionDaySummaryResult()
-    data object AuthRequired : NutritionDaySummaryResult()
-    data object InvalidRequest : NutritionDaySummaryResult()
-    data object Offline : NutritionDaySummaryResult()
-    data object Error : NutritionDaySummaryResult()
-}
-
-@Serializable
 data class DiaryDayListItem(val date: String, val title: String? = null)
 
 @Serializable

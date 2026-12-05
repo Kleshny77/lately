@@ -119,11 +119,12 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		"/v1/products/"+north.ID+"/composition-versions", "stock-meal-label", confirmationBody), http.StatusCreated)
 
 	const operation = "record-confirmed-package"
+	const consumedAt, consumedUTC = "2025-02-02T01:20:00+03:00", "2025-02-01T22:20:00Z"
 	wireDebit := func(lot string) map[string]any {
 		return map[string]any{"lot_id": strings.ToUpper(lot), "quantity_milli": "1000", "quantity_unit": "piece"}
 	}
 	args := map[string]any{"idempotency_key": operation, "name": "  " + north.Name + " ", "date": day,
-		"grams": 180, "product_id": strings.ToUpper(north.ID), "stock_debit": wireDebit(northLot.ID)}
+		"consumed_at": consumedAt, "grams": 180, "product_id": strings.ToUpper(north.ID), "stock_debit": wireDebit(northLot.ID)}
 	expectError := func(tool string, arguments map[string]any, code, field string) {
 		t.Helper()
 		expectMCPToolError(t, callMCPTool(t, both, tool, arguments), apiError{Code: code, Field: field})
@@ -229,6 +230,7 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("the exact retry and lookup returned different original results: %+v, %+v", recorded, result)
 	}
 	if !reflect.DeepEqual(recorded.Meal, committed.Meals[0]) || recorded.Meal.Date != day || recorded.Meal.RecordedAt.IsZero() ||
+		recorded.Meal.ConsumedAt == nil || recorded.Meal.ConsumedAt.Format(time.RFC3339) != consumedUTC ||
 		recorded.Meal.Grams != 180 || recorded.Meal.Revision != 1 || recorded.Meal.ProductID == nil || *recorded.Meal.ProductID != north.ID ||
 		recorded.Meal.ProteinMg == nil || *recorded.Meal.ProteinMg != 21600 ||
 		!reflect.DeepEqual(recorded.StockDebit, mcpStockDebitState{Status: "completed", Debit: &mcpStockDebit{
@@ -237,8 +239,15 @@ func TestRecordAndCompleteStockMealThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("unexpected original meal receipt: %+v", recorded)
 	}
 	expectStockBalance(t, rest, northLot.ID, 0)
-	body := fmt.Sprintf(`{"name":%q,"date":%q,"grams":180,"product_id":%q,"stock_debit":%s}`,
-		north.Name, day, north.ID, completeDebitBody(northLot.ID, 1000, "piece"))
+	batchReplayArgs := copyMCPArguments(args)
+	batchReplayArgs["consumed_at"] = consumedUTC
+	batchReplay := decodeStockMealTool[recordMealItemsResult](t, callMCPTool(t, reconnected, "record_meal_items",
+		map[string]any{"items": []map[string]any{{"recording": batchReplayArgs}}}))
+	if len(batchReplay.Items) != 1 || batchReplay.Items[0].Status != "recorded" || !reflect.DeepEqual(batchReplay.Items[0].Recording, &recorded) {
+		t.Fatalf("batch replay of the original stock recording changed the receipt: %+v", batchReplay)
+	}
+	body := fmt.Sprintf(`{"name":%q,"date":%q,"consumed_at":%q,"grams":180,"product_id":%q,"stock_debit":%s}`,
+		north.Name, day, consumedUTC, north.ID, completeDebitBody(northLot.ID, 1000, "piece"))
 	restReplay := decode[nutrition.Meal](t, request(rest, http.MethodPost, "/v1/meals", operation, body), http.StatusCreated)
 	if !reflect.DeepEqual(restReplay, recorded.Meal) {
 		t.Fatalf("MCP and REST did not share the operation: %+v", restReplay)

@@ -13,6 +13,7 @@
     <string name="refresh">Обновить</string>
     <string name="weight_title">Вес с устройства</string>
     <string name="account_weight_title">Вес аккаунта</string>
+    <string name="main_sleep_title">Основная ночь</string>
     <string name="no_history">Пока нет записей</string>
     <string name="offline_history">Нет связи с сервером. Открыта сохранённая история.</string>
     <string name="offline_empty">Нет связи с сервером. Сохранённых записей пока нет.</string>

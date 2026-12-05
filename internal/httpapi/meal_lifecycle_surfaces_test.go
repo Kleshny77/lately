@@ -24,6 +24,7 @@ func TestMealLifecycleAcrossRESTAndOAuthMCP(t *testing.T) {
 		correctKey    = "correct-lifecycle-meal"
 		deleteKey     = "delete-lifecycle-meal"
 		dailyPath     = "/v1/nutrition/days/" + day
+		foodDayPath   = "/v1/nutrition/food-days/" + day + "/overview"
 		proteinPer100 = 10000
 	)
 	store, pool := openStore(t, testDatabase(t))
@@ -133,6 +134,22 @@ func TestMealLifecycleAcrossRESTAndOAuthMCP(t *testing.T) {
 			week.To != day || len(week.Days) != 7 || !reflect.DeepEqual(week.Days[6].Summary, wantSummary) {
 			t.Fatalf("daily, weekly or MCP summary disagrees: daily %+v, week %+v, MCP %+v, want %+v",
 				daily, week, mcpSummary.CurrentSummary, wantSummary)
+		}
+
+		// With no consumption times the mobile projection uses the recorded date.
+		overview := decode[nutrition.WakeFoodDayOverview](t, send(http.MethodGet, foodDayPath, "", ""), http.StatusOK)
+		mcpOverview := decodeStockMealTool[nutrition.WakeFoodDayOverview](t,
+			callMCPTool(t, client, wakeFoodDayToolName, map[string]any{"date": day}))
+		wantProjected := make([]nutrition.WakeFoodDayMeal, 0, len(dayMeals.Meals))
+		for _, portion := range dayMeals.Meals {
+			wantProjected = append(wantProjected, nutrition.WakeFoodDayMeal{
+				DayMealPortion: portion, RecordedDate: day, Basis: nutrition.WakeFoodDayRecordedDate,
+			})
+		}
+		if !reflect.DeepEqual(overview.Summary, nutrition.WeekDaySummary{Summary: wantSummary}) ||
+			!reflect.DeepEqual(overview.Meals, wantProjected) || !reflect.DeepEqual(mcpOverview, overview) {
+			t.Fatalf("food-day projection disagrees at cursor %d: REST %+v, MCP %+v, want summary %+v and meals %+v",
+				cursor, overview, mcpOverview, wantSummary, wantProjected)
 		}
 	}
 

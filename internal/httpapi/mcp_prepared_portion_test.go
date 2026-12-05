@@ -61,8 +61,11 @@ func TestCorrectPreparedMealPortionMCPSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	basis := schema.Properties["basis"]
-	if basis == nil || !reflect.DeepEqual(basis.Enum, []any{"whole"}) || !slices.Contains(schema.Required, "basis") {
-		t.Fatalf("the whole batch basis is not required: %s", rawSchema)
+	if basis == nil || !reflect.DeepEqual(basis.Enum, []any{"whole"}) ||
+		slices.Contains(schema.Required, "basis") || slices.Contains(schema.Required, "fraction") || slices.Contains(schema.Required, "grams") ||
+		len(schema.OneOf) != 2 || !slices.Equal(schema.OneOf[0].Required, []string{"basis", "fraction"}) ||
+		!slices.Equal(schema.OneOf[1].Required, []string{"grams"}) {
+		t.Fatalf("the tool must accept either whole batch fraction or grams: %s", rawSchema)
 	}
 	fraction := schema.Properties["fraction"]
 	for _, test := range []struct {
@@ -71,6 +74,7 @@ func TestCorrectPreparedMealPortionMCPSchema(t *testing.T) {
 		max    float64
 	}{
 		{"revision", schema.Properties["revision"], maxMCPSafeInteger - 1},
+		{"grams", schema.Properties["grams"], 100000},
 		{"numerator", fraction.Properties["numerator"], maxMCPSafeInteger},
 		{"denominator", fraction.Properties["denominator"], maxMCPSafeInteger},
 	} {
@@ -91,7 +95,7 @@ func TestCorrectPreparedMealPortionMCPSchema(t *testing.T) {
 		{"fraction of remaining stock", "basis", "remaining"},
 		{"missing explicit basis", "basis", nil},
 		{"unsafe revision", "revision", maxMCPSafeInteger},
-		{"unknown argument", "grams", 10},
+		{"mixed grams and fraction", "grams", 10},
 		{"unsafe denominator", "fraction", map[string]any{"numerator": 1, "denominator": maxMCPSafeInteger + 1}},
 		{"unknown fraction key", "fraction", map[string]any{"numerator": 1, "denominator": 3, "basis": "whole"}},
 	} {

@@ -16,11 +16,26 @@ type configuredNutrientSource struct {
 	adapter   ExternalNutrientSource
 	name      string
 	supported []string
+	official  bool
 }
 
-func (source configuredNutrientSource) needsLookup(attempts map[string]nutrientSourceAttempt, covered []string) bool {
+func (source configuredNutrientSource) missingNutrients(covered, confirmed []string) []string {
+	if !source.official {
+		return missingNutrientCodes(source.supported, covered)
+	}
+	// A suggestion from another catalogue does not replace official evidence.
+	var verified []string
+	for _, code := range covered {
+		if !isAutoConfirmNutrient(code) || slices.Contains(confirmed, code) {
+			verified = append(verified, code)
+		}
+	}
+	return missingNutrientCodes(source.supported, verified)
+}
+
+func (source configuredNutrientSource) needsLookup(attempts map[string]nutrientSourceAttempt, covered, confirmed []string) bool {
 	attempt, tried := attempts[source.name]
-	return (!tried || attempt.due) && len(missingNutrientCodes(source.supported, covered)) > 0
+	return (!tried || attempt.due) && len(source.missingNutrients(covered, confirmed)) > 0
 }
 
 func configuredNutrientSources(sources []ExternalNutrientSource) []configuredNutrientSource {
@@ -35,7 +50,10 @@ func configuredNutrientSources(sources []ExternalNutrientSource) []configuredNut
 			continue
 		}
 		seen[name] = true
-		configured = append(configured, configuredNutrientSource{adapter: adapter, name: name, supported: supported})
+		official, hasOfficialFlag := adapter.(interface{ ProvidesOfficialLabel() bool })
+		configured = append(configured, configuredNutrientSource{
+			adapter: adapter, name: name, supported: supported, official: hasOfficialFlag && official.ProvidesOfficialLabel(),
+		})
 	}
 	return configured
 }
@@ -48,7 +66,7 @@ type nutrientSourceAttempt struct {
 }
 
 func readNutrientSourceAttempts(ctx context.Context, tx pgx.Tx, jobID string) (map[string]nutrientSourceAttempt, error) {
-	rows, err := tx.Query(ctx, `SELECT source, result, automatic_retry_count, next_attempt_at,
+	rows, err := tx.Query(ctx, `SELECT source, result, automatic_retry_count, next_attempt_at, official_label,
 		COALESCE(next_attempt_at <= statement_timestamp(), false)
 		FROM product_nutrient_search_source_attempts WHERE search_id=$1`, jobID)
 	if err != nil {
@@ -59,7 +77,7 @@ func readNutrientSourceAttempts(ctx context.Context, tx pgx.Tx, jobID string) (m
 	for rows.Next() {
 		var name string
 		var attempt nutrientSourceAttempt
-		if err := rows.Scan(&name, &attempt.result, &attempt.automaticRetryCount, &attempt.nextAttemptAt, &attempt.due); err != nil {
+		if err := rows.Scan(&name, &attempt.result, &attempt.automaticRetryCount, &attempt.nextAttemptAt, &attempt.result.OfficialLabel, &attempt.due); err != nil {
 			return nil, err
 		}
 		attempts[name] = attempt
@@ -84,14 +102,14 @@ func (s *Store) recordNutrientSourceAttempt(ctx context.Context, claim externalN
 			AND claim_until > statement_timestamp() FOR UPDATE
 	)
 	INSERT INTO product_nutrient_search_source_attempts AS old
-		(search_id, source, result, automatic_retry_count, next_attempt_at)
+		(search_id, source, result, automatic_retry_count, next_attempt_at, official_label)
 	SELECT id, $3, $4::jsonb, CASE WHEN $5::interval IS NULL OR NOT $6 THEN 0 ELSE 1 END,
-		statement_timestamp()+$5::interval FROM leased_search
+		statement_timestamp()+$5::interval, $7 FROM leased_search
 	ON CONFLICT (search_id, source) DO UPDATE SET result=EXCLUDED.result,
 		automatic_retry_count=old.automatic_retry_count+EXCLUDED.automatic_retry_count,
-		next_attempt_at=EXCLUDED.next_attempt_at
+		next_attempt_at=EXCLUDED.next_attempt_at, official_label=EXCLUDED.official_label
 	RETURNING automatic_retry_count, next_attempt_at`,
-		claim.job.id, claim.token, result.Source, result, interval, consumeRetry).
+		claim.job.id, claim.token, result.Source, result, interval, consumeRetry, result.OfficialLabel).
 		Scan(&attempt.automaticRetryCount, &attempt.nextAttemptAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nutrientSourceAttempt{}, false, nil
@@ -154,15 +172,15 @@ func nutrientSourceOutcome(local localNutrientEvidence, configured []configuredN
 	if len(configured) > 1 || len(results) > 1 || (len(results) == 1 && outcome.external == nil) {
 		outcome.externalResults = results
 	}
-	var supported, cancelled []string
+	var missing, cancelled []string
 	for _, source := range configured {
-		supported = append(supported, source.supported...)
-		attempt := attempts[source.name]
-		if attempt.nextAttemptAt != nil && len(missingNutrientCodes(source.supported, covered)) == 0 {
+		remaining := source.missingNutrients(covered, local.compositionCodes)
+		missing = append(missing, remaining...)
+		if attempts[source.name].nextAttemptAt != nil && len(remaining) == 0 {
 			cancelled = append(cancelled, source.name)
 		}
 	}
-	outcome.missingCodes = missingNutrientCodes(supported, covered)
+	outcome.missingCodes = missingNutrientCodes(missing, nil)
 	for name, attempt := range attempts {
 		if !slices.Contains(cancelled, name) && attempt.nextAttemptAt != nil &&
 			(outcome.nextAttemptAt == nil || attempt.nextAttemptAt.Before(*outcome.nextAttemptAt)) {

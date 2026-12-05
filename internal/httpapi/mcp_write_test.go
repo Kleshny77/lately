@@ -34,7 +34,7 @@ func TestMealMCPCredentialScope(t *testing.T) {
 				tools   []string
 				allowed bool
 			}{
-				{readKey, []string{dailyProteinChangeTool, "get_meal", listMealsForDateTool}, config.readHash != nil},
+				{readKey, []string{dailyProteinChangeTool, wakeFoodDayToolName, "get_meal", listMealsForDateTool}, config.readHash != nil},
 				{writeKey, []string{"correct_meal_portion"}, config.writeHash != nil},
 			} {
 				client, err := mealMCPClient(t.Context(), server.URL, credential.key)

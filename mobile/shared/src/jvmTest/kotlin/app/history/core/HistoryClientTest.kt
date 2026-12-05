@@ -36,9 +36,11 @@ import kotlin.test.assertTrue
 
 class HistoryClientTest {
     @Test
-    fun readsServerNutritionTotalAfterCreatingCorrectingAndDeletingAMeal() = runTest {
+    fun readsFoodDayOverviewAfterCreatingCorrectingAndDeletingAMeal() = runTest {
         withDatabase { path ->
-            val control = original.copy(grams = 100, proteinMgPer100g = 10_000, proteinMg = 10_000)
+            val control = original.copy(
+                id = "46e01181-382a-429c-8e2b-08b752ba0d85", grams = 100, proteinMgPer100g = 10_000, proteinMg = 10_000,
+            )
             val created = control.copy(
                 id = correctionMealId, recordedAt = "2026-11-24T12:00:00Z", grams = 50, proteinMg = 5_000,
             )
@@ -47,6 +49,22 @@ class HistoryClientTest {
             val emptyDate = "2026-11-23"
             val estimateDate = "2026-11-25"
             val knownZeroDate = "2026-11-26"
+            val estimate = AmountRange(1_500, 2_000)
+            fun contribution(meal: MealEntry) = FoodDayMeal(
+                meal.id, meal.name, null, meal.proteinMg?.toLong(), null, meal.date, null, FoodDayMealBasis.RECORDED_DATE,
+            )
+            fun overviewPayload(
+                date: String, meals: List<FoodDayMeal>, knownProtein: Long?, estimatedProtein: AmountRange? = null,
+            ): String = historyJson.encodeToString(FoodDayOverview(
+                summary = FoodDayOverviewSummary(
+                    date = date, mealCount = meals.size.toLong(), mealsWithEnergy = 0, knownEnergyKcal = null,
+                    mealsWithProtein = meals.count { it.proteinMg != null }.toLong(),
+                    mealsWithEstimatedProtein = meals.count { it.estimatedProteinMg != null }.toLong(),
+                    knownProteinMg = knownProtein, estimatedProteinMg = estimatedProtein,
+                    totalProteinMg = knownProtein?.let { AmountRange(it, it) } ?: estimatedProtein,
+                ),
+                meals = meals,
+            ))
             var serverCursor = "1"
             withHttp(MockEngine { request ->
                 val route = request.url.encodedPath
@@ -69,52 +87,68 @@ class HistoryClientTest {
                         serverCursor = page.cursor
                         respond(historyJson.encodeToString(page))
                     }
-                    "/v1/nutrition/days/$date" -> {
-                        val (count, protein) = when (serverCursor) {
-                            "1", "4" -> 1 to 10_000
-                            "2" -> 2 to 15_000
-                            "3" -> 2 to 17_500
+                    "/v1/nutrition/food-days/$date/overview" -> {
+                        assertEquals("no-cache, no-store", request.headers[HttpHeaders.CacheControl])
+                        val (meals, protein) = when (serverCursor) {
+                            "1", "4" -> listOf(control) to 10_000L
+                            "2" -> listOf(control, created) to 15_000L
+                            "3" -> listOf(control, corrected) to 17_500L
                             else -> error("Unexpected cursor: $serverCursor")
                         }
-                        respond("""
-                            {"date":"$date","meal_count":$count,"meals_with_protein":$count,
-                             "known_protein_mg":$protein,"total_protein_mg":{"min":$protein,"max":$protein}}
-                        """.trimIndent())
+                        respond(overviewPayload(date, meals.map(::contribution), protein))
                     }
-                    "/v1/nutrition/days/$emptyDate" -> respond(
-                        """{"date":"$emptyDate","meal_count":0,"meals_with_protein":0,"known_protein_mg":null}""",
+                    "/v1/nutrition/food-days/$emptyDate/overview" -> respond(overviewPayload(emptyDate, emptyList(), null))
+                    "/v1/nutrition/food-days/$estimateDate/overview" -> respond(
+                        overviewPayload(estimateDate, listOf(contribution(control).copy(
+                            recordedDate = estimateDate, proteinMg = null, estimatedProteinMg = estimate,
+                        )), null, estimate),
                     )
-                    "/v1/nutrition/days/$estimateDate" -> respond("""
-                        {"date":"$estimateDate","meal_count":1,"meals_with_protein":0,"known_protein_mg":null,
-                         "estimated_protein_mg":{"min":1500,"max":2000},"total_protein_mg":{"min":1500,"max":2000}}
-                    """.trimIndent())
-                    "/v1/nutrition/days/$knownZeroDate" -> respond("""
-                        {"date":"$knownZeroDate","meal_count":1,"meals_with_protein":1,"known_protein_mg":0,
-                         "total_protein_mg":{"min":0,"max":0}}
-                    """.trimIndent())
+                    "/v1/nutrition/food-days/$knownZeroDate/overview" -> respond(
+                        overviewPayload(knownZeroDate, listOf(contribution(control).copy(recordedDate = knownZeroDate, proteinMg = 0)), 0),
+                    )
                     else -> error("Unexpected request: $route")
                 }
             }) { http ->
                 val client = historyClient(http, path, TestVault(), allowLocalHttp = true)
                 val controlState = HistoryState(true, listOf(control), HistoryStatus.READY)
-                val initial = NutritionDaySummary(date, 1, 1, 10_000, totalProteinMg = AmountRange(10_000, 10_000))
-                suspend fun assertSummary(expected: NutritionDaySummary) {
-                    assertEquals(NutritionDaySummaryResult.Loaded(expected), client.nutritionDaySummary(expected.date))
+                suspend fun readOverview(requestedDate: String): FoodDayOverview =
+                    assertIs<FoodDayOverviewResult.Loaded>(client.loadFoodDayOverview(requestedDate)).overview
+                suspend fun assertOverview(protein: Long, vararg meals: MealEntry) {
+                    val overview = readOverview(date)
+                    assertEquals(date, overview.summary.date)
+                    assertEquals(meals.size.toLong(), overview.summary.mealCount)
+                    assertEquals(meals.size.toLong(), overview.summary.mealsWithProtein)
+                    assertEquals(protein, overview.summary.knownProteinMg)
+                    assertEquals(AmountRange(protein, protein), overview.summary.totalProteinMg)
+                    assertEquals(meals.map(::contribution), overview.meals)
                 }
                 assertEquals(controlState, client.signIn(origin, "fixture"))
-                assertSummary(initial)
+                assertOverview(10_000, control)
                 assertEquals(HistoryState(true, listOf(created, control), HistoryStatus.READY), client.refresh())
-                assertSummary(NutritionDaySummary(date, 2, 2, 15_000, totalProteinMg = AmountRange(15_000, 15_000)))
+                assertOverview(15_000, control, created)
                 assertEquals(HistoryState(true, listOf(corrected, control), HistoryStatus.READY), client.refresh())
-                assertSummary(NutritionDaySummary(date, 2, 2, 17_500, totalProteinMg = AmountRange(17_500, 17_500)))
+                assertOverview(17_500, control, corrected)
                 assertEquals(controlState, client.refresh())
-                assertSummary(initial)
+                assertOverview(10_000, control)
                 assertEquals(controlState, client.refresh())
-                assertSummary(initial)
-                assertSummary(NutritionDaySummary(emptyDate, 0, 0, null))
-                val estimate = AmountRange(1_500, 2_000)
-                assertSummary(NutritionDaySummary(estimateDate, 1, 0, null, estimate, estimate))
-                assertSummary(NutritionDaySummary(knownZeroDate, 1, 1, 0, totalProteinMg = AmountRange(0, 0)))
+                assertOverview(10_000, control)
+                val empty = readOverview(emptyDate)
+                assertTrue(empty.meals.isEmpty())
+                assertEquals(0L, empty.summary.mealCount)
+                assertNull(empty.summary.knownProteinMg)
+                assertNull(empty.summary.totalProteinMg)
+                val estimation = readOverview(estimateDate)
+                assertEquals(0L, estimation.summary.mealsWithProtein)
+                assertEquals(1L, estimation.summary.mealsWithEstimatedProtein)
+                assertNull(estimation.summary.knownProteinMg)
+                assertEquals(estimate, estimation.summary.estimatedProteinMg)
+                assertEquals(estimate, estimation.summary.totalProteinMg)
+                assertEquals(estimate, estimation.meals.single().estimatedProteinMg)
+                val zero = readOverview(knownZeroDate)
+                assertEquals(1L, zero.summary.mealsWithProtein)
+                assertEquals(0L, zero.summary.knownProteinMg)
+                assertEquals(AmountRange(0, 0), zero.summary.totalProteinMg)
+                assertEquals(0L, zero.meals.single().proteinMg)
             }
         }
     }
