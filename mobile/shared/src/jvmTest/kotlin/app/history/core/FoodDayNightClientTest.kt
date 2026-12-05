@@ -111,6 +111,31 @@ class FoodDayNightClientTest {
     }
 
     @Test
+    fun acceptsFallbackBasesOnlyWithMatchingAccountPreferences() = runTest {
+        val current = overview(date, 1)
+        val originalTimedMeal = current.meals.first()
+        var payload = current.copy(
+            meals = listOf(originalTimedMeal.copy(basis = FoodDayMealBasis.DEFAULT_BOUNDARY), current.meals.last()),
+            preferences = FoodDayPreferences(timeZone = "Europe/Moscow"),
+        )
+        val engine = MockEngine { respond(historyJson.encodeToString(payload)) }
+        withClient(engine) { client, vault ->
+            vault.signIn()
+            val loaded = assertIs<FoodDayOverviewResult.Loaded>(client.loadFoodDayOverview(date)).overview
+            assertEquals(payload, loaded)
+            payload = payload.copy(
+                meals = listOf(originalTimedMeal.copy(basis = FoodDayMealBasis.CONFIGURED_BEDTIME), current.meals.last()),
+                preferences = FoodDayPreferences(timeZone = "Europe/Moscow", bedtime = "04:00"),
+            )
+            assertEquals(payload, assertIs<FoodDayOverviewResult.Loaded>(client.loadFoodDayOverview(date)).overview)
+            payload = payload.copy(preferences = FoodDayPreferences(timeZone = "Europe/Moscow"))
+            assertEquals(FoodDayOverviewResult.Error, client.loadFoodDayOverview(date))
+            payload = payload.copy(preferences = FoodDayPreferences(timeZone = "Europe/Moscow", bedtime = "24:00"))
+            assertEquals(FoodDayOverviewResult.Error, client.loadFoodDayOverview(date))
+        }
+    }
+
+    @Test
     fun confirmsCorrectsAndWithdrawsWithExplicitNulls() = runTest {
         var storedRevision = 0L
         var storedInterval: FoodDayNightInterval? = null

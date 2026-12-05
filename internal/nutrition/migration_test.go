@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 36
+const latestNutritionTestSchema = 37
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -69,7 +69,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, replaceMealStockDebitSchema,
-		mcpHabitsGrantSchema, mcpWeightGrantSchema,
+		mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -1690,4 +1690,39 @@ func TestUpgradeStockMealTimingFromVersionTwentyNine(t *testing.T) {
 		t.Fatalf("legacy pending state changed: %+v: %v", state, err)
 	}
 	f.expectInventory(name, "piece", "calculated", 2000, 3000, &count)
+}
+
+func TestUpgradeFoodDayPreferencesFromVersionThirtySix(t *testing.T) {
+	ctx := t.Context()
+	store := NewStore(openNutritionTestPoolAtVersion(t, 36))
+	const account, date = "historical-preferences-owner", "2026-12-04"
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	meal, err := store.Create(ctx, account, "historical-meal", CreateMeal{Name: "Дата без времени", Date: date, Grams: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	night, err := store.SetFoodDayNight(ctx, account, FoodDayNight{
+		Date: date, StartsAt: new(foodDayTestTime(t, "2026-12-04T02:00:00Z")),
+		WakesAt: new(foodDayTestTime(t, "2026-12-04T07:00:00Z")), TimeZone: new("UTC"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preferences, err := store.GetFoodDayPreferences(ctx, account)
+	if err != nil || preferences.TimeZone != nil || preferences.Bedtime != nil {
+		t.Fatalf("migration chose preferences for an existing account: %+v, %v", preferences, err)
+	}
+	if got, err := store.GetFoodDayNight(ctx, account, date); err != nil || !reflect.DeepEqual(got, night) {
+		t.Fatalf("migration changed confirmed night: %+v, %v", got, err)
+	}
+	if got, err := store.Meal(ctx, account, meal.ID); err != nil || !reflect.DeepEqual(got, meal) {
+		t.Fatalf("migration changed recorded meal: %+v, %v", got, err)
+	}
 }

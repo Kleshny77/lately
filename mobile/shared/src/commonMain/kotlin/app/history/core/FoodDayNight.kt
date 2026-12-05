@@ -87,9 +87,12 @@ internal fun normalizeFoodDayNightInterval(interval: FoodDayNightInterval, canon
     val start = foodDayNightInstant(interval.startsAt, canonical) ?: return null
     val wake = foodDayNightInstant(interval.wakesAt, canonical) ?: return null
     val zone = interval.timeZone
-    if (start >= wake || zone.length > 128 || zone == "Local" || !nightZonePattern.matches(zone)) return null
+    if (start >= wake || !validFoodDayTimeZone(zone)) return null
     return FoodDayNightInterval(start.toString(), wake.toString(), zone)
 }
+
+internal fun validFoodDayTimeZone(zone: String): Boolean =
+    zone.length <= 128 && zone != "Local" && nightZonePattern.matches(zone)
 
 private fun foodDayNightInstant(value: String, canonical: Boolean): Instant? {
     if (!nightTimePattern.matches(value)) return null

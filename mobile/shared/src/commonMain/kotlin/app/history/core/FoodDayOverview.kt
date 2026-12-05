@@ -4,10 +4,20 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
+private val foodDayBedtimePattern = Regex("^([01][0-9]|2[0-3]):[0-5][0-9]$")
+
 @Serializable
-data class FoodDayOverview(val summary: FoodDayOverviewSummary, val meals: List<FoodDayMeal>) {
+data class FoodDayOverview(
+    val summary: FoodDayOverviewSummary,
+    val meals: List<FoodDayMeal>,
+    val preferences: FoodDayPreferences = FoodDayPreferences(),
+) {
     internal fun validatedFor(date: String): FoodDayOverview {
         check(summary.date == date && summary.mealCount == meals.size.toLong())
+        val zone = preferences.timeZone
+        val bedtime = preferences.bedtime
+        check(zone == null || validFoodDayTimeZone(zone))
+        check(bedtime == null || zone != null && foodDayBedtimePattern.matches(bedtime))
         val ids = mutableSetOf<String>()
         for (meal in meals) {
             check(canonicalUuid(meal.id) == meal.id && ids.add(meal.id))
@@ -16,11 +26,21 @@ data class FoodDayOverview(val summary: FoodDayOverviewSummary, val meals: List<
             check(when (meal.basis) {
                 FoodDayMealBasis.CONFIRMED_WAKE -> meal.consumedAt != null
                 FoodDayMealBasis.RECORDED_DATE -> meal.recordedDate == date
+                FoodDayMealBasis.CONFIGURED_BEDTIME ->
+                    meal.consumedAt != null && zone != null && bedtime != null
+                FoodDayMealBasis.DEFAULT_BOUNDARY ->
+                    meal.consumedAt != null && zone != null && bedtime == null
             })
         }
         return this
     }
 }
+
+@Serializable
+data class FoodDayPreferences(
+    @SerialName("time_zone") val timeZone: String? = null,
+    val bedtime: String? = null,
+)
 
 @Serializable
 data class FoodDayOverviewSummary(
@@ -51,6 +71,8 @@ data class FoodDayMeal(
 enum class FoodDayMealBasis {
     @SerialName("confirmed_wake") CONFIRMED_WAKE,
     @SerialName("recorded_date") RECORDED_DATE,
+    @SerialName("configured_bedtime") CONFIGURED_BEDTIME,
+    @SerialName("default_boundary") DEFAULT_BOUNDARY,
 }
 
 sealed class FoodDayOverviewResult {

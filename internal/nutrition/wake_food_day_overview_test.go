@@ -144,3 +144,17 @@ func expectWakeFoodDayMeals(t *testing.T, store *Store, date string, want map[st
 	}
 	return result
 }
+
+func TestWakeFoodDayFallbackUsesLocalHalfOpenWindows(t *testing.T) {
+	store := openInventoryFixture(t).store
+	const first, second = "2026-04-04", "2026-04-05"
+	before := addWakeFoodDayTestMeal(t, store, "before-evening-boundary", second, "2026-04-04T22:29:59.999999+03:00")
+	at := addWakeFoodDayTestMeal(t, store, "at-evening-boundary", first, "2026-04-04T22:30:00+03:00")
+	if _, err := store.SetFoodDayPreferences(t.Context(), inventoryOwner, FoodDayPreferences{
+		TimeZone: new("Europe/Moscow"), Bedtime: new("22:30"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expectWakeFoodDayMeals(t, store, first, map[string]WakeFoodDayBasis{before.ID: WakeFoodDayBedtime})
+	expectWakeFoodDayMeals(t, store, second, map[string]WakeFoodDayBasis{at.ID: WakeFoodDayBedtime})
+}
