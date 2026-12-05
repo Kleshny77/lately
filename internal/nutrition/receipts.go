@@ -119,6 +119,14 @@ func (s *Store) CreateReceipt(ctx context.Context, account string, input CreateR
 	var receipt Receipt
 	created := false
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if slices.ContainsFunc(input.Items, func(item ReceiptItem) bool {
+			return item.Identity != nil && item.Identity.GTIN != "" && item.Identity.Variant != nil
+		}) {
+			// See either the accepted label or a pending receipt when the label queues reconciliation.
+			if err := lockAccountWrites(ctx, tx, account); err != nil {
+				return err
+			}
+		}
 		var err error
 		receipt, created, err = saveReceipt(ctx, tx, account, input)
 		if err != nil || !created {
@@ -159,7 +167,7 @@ func saveReceipt(ctx context.Context, tx pgx.Tx, account string, input CreateRec
 	receipt.StoreName = input.StoreName
 	receipt.Items = make([]SavedReceiptItem, 0, len(input.Items))
 	for i, item := range input.Items {
-		productID, err := matchReceiptProduct(ctx, tx, account, item.Identity)
+		productID, err := matchReceiptProduct(ctx, tx, account, item)
 		if err != nil {
 			return Receipt{}, false, err
 		}

@@ -185,8 +185,9 @@ type Summary struct {
 }
 
 type Store struct {
-	db            *pgxpool.Pool
-	stockLocation *time.Location
+	db                  *pgxpool.Pool
+	stockLocation       *time.Location
+	nutrientReportCache nutrientReportCache
 }
 
 func NewStore(db *pgxpool.Pool) *Store { return NewStoreWithStockLocation(db, time.UTC) }

@@ -10,7 +10,7 @@ const calendarDate = "[0-9]{4}-[0-9]{2}-[0-9]{2}";
 const historyApiRoutes = "^/v1/(?:auth/sessions?|sync/snapshot|mcp/grant/(?:diary|habits|weight)|meals/" + mealId +
   "(?:/portion)?|meals/export\\.csv(?:\\?.*)?)$";
 const nutritionReadRoutes = "^/v1/nutrition/(?:weeks/" + calendarDate + "|days/" + calendarDate + "/meals|" +
-  "food-days/" + calendarDate + "/overview)$";
+  "food-days/" + calendarDate + "/overview|report/" + calendarDate + "\\?days=(?:7|30))$";
 
 export default defineConfig({
   server: {

@@ -2,7 +2,8 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  correctPortion, getDiaryAccess, getHistory, getLatestWeight, getMCPConnectionIds, getMeal, mealIdFromFragment, revokeSession,
+  correctPortion, forgetPendingPortionCorrection, getDiaryAccess, getHistory, getLatestWeight, getMCPConnectionIds, getMeal,
+  mealIdFromFragment, mostRecentMeal, readPendingPortionCorrection, rememberPendingPortionCorrection, revokeSession,
   SessionRequired, setDiaryAccess, signIn, validCorrectionRevision, validPortionGrams,
 } from "./api";
 import type { DiaryAccess, Meal, PortionCorrection, Session, WeightMeasurement } from "./api";
@@ -54,7 +55,7 @@ const weightTimeoutMs = 20_000;
 const pageTitles: Partial<Record<Screen["kind"], string>> = {
   connections: "Подключения",
   weight: "Вес",
-  "nutrition-week": "Питание за неделю",
+  "nutrition-week": "Аналитика питания",
 };
 const weightNumberFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
 const weightTimeFormat = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" });
@@ -129,7 +130,12 @@ function App() {
       } else {
         const meal = await getMeal(session, mealId, signal);
         if (!signal.aborted) {
-          setScreen({ kind: "detail", session, meal, draft: meal.grams?.toString() ?? "", correction: { kind: "idle" } });
+          const pending = readPendingPortionCorrection(session.accountId, meal.id);
+          setScreen({
+            kind: "detail", session, meal,
+            draft: (pending?.grams ?? meal.grams)?.toString() ?? "",
+            correction: pending === null ? { kind: "idle" } : { kind: "unconfirmed", command: pending },
+          });
         }
       }
     } catch (error) {
@@ -164,6 +170,11 @@ function App() {
 
   async function submitCorrection(detail: DetailScreen, command: PortionCorrection) {
     if (activeCorrection.current?.aborted === false) return;
+    const pending = rememberPendingPortionCorrection(detail.session.accountId, command);
+    if (pending !== command) {
+      setScreen({ ...detail, draft: pending.grams.toString(), correction: { kind: "unconfirmed", command: pending } });
+      return;
+    }
 
     const signal = startRequest();
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(correctionTimeoutMs)]);
@@ -172,14 +183,15 @@ function App() {
     try {
       const outcome = await correctPortion(detail.session, command, requestSignal);
       requestSignal.throwIfAborted();
+      forgetPendingPortionCorrection(detail.session.accountId, command);
       switch (outcome.kind) {
-        case "accepted":
-          setScreen({
-            ...detail, meal: outcome.meal, draft: command.grams.toString(), correction: { kind: "saved" },
-          });
+        case "accepted": {
+          const meal = mostRecentMeal(detail.meal, outcome.meal);
+          setScreen({ ...detail, meal, draft: meal.grams?.toString() ?? "", correction: { kind: "saved" } });
           break;
+        }
         case "conflict":
-          setScreen({ ...detail, meal: outcome.current, correction: { kind: "conflict" } });
+          setScreen({ ...detail, meal: mostRecentMeal(detail.meal, outcome.current), correction: { kind: "conflict" } });
           break;
         case "rejected":
           setScreen({
@@ -555,7 +567,7 @@ function MealDetails({ detail: { meal, draft, correction }, onChange, onSubmit, 
         <dt>Версия</dt>
         <dd>{meal.revision}</dd>
       </dl>
-      {canEdit && (
+      {(canEdit || saving || correction.kind === "unconfirmed") && (
         <form onSubmit={onSubmit} aria-busy={saving}>
           <label htmlFor="portion-grams">Новая масса, г</label>
           <div className="portion-fields">
