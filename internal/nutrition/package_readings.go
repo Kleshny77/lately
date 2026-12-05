@@ -182,6 +182,27 @@ func (s *Store) RecordPackageReading(ctx context.Context, account, operation, pr
 		if !matchesPackageIdentity(product.Identity, input.Identity) {
 			return ErrPackageIdentityMismatch
 		}
+		if product.Identity.Variant == nil {
+			observed, consistent, err := knownPackageReadingVariant(ctx, tx, account, productID, input.Identity.GTIN)
+			if err != nil {
+				return err
+			}
+			if !consistent || observed != nil && *variantKey(observed) != *variantKey(input.Identity.Variant) {
+				return ErrPackageIdentityMismatch
+			}
+		}
+		if product.Identity.GTIN == "" && input.Identity.GTIN != "" {
+			// A matching variant cannot override a barcode already owned by another card.
+			var otherCard bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_products
+				WHERE account_id=$1 AND identity->>'gtin'=$2 AND id<>$3)`,
+				account, input.Identity.GTIN, productID).Scan(&otherCard); err != nil {
+				return err
+			}
+			if otherCard {
+				return ErrPackageIdentityMismatch
+			}
+		}
 		if input.CompositionVersionID != nil {
 			var exists bool
 			err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_product_composition_versions
@@ -204,7 +225,13 @@ func (s *Store) RecordPackageReading(ctx context.Context, account, operation, pr
 		if err != nil {
 			return err
 		}
-		return requeueNutrientSearch(ctx, tx, account, productID)
+		if err := requeueNutrientSearch(ctx, tx, account, productID); err != nil {
+			return err
+		}
+		if product.Identity.Variant != nil {
+			return nil
+		}
+		return queueReceiptPackageEvidence(ctx, tx, account, productID, input.Identity.GTIN)
 	})
 	if err != nil {
 		return PackageReading{}, err

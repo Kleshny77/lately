@@ -143,8 +143,10 @@ func saveProductComposition(ctx context.Context, tx pgx.Tx, account string, prod
 	composition.Nutrients = make([]ProductNutrient, 0, len(input.Nutrients))
 	// The header and its observations must become visible together.
 	for _, entry := range input.Nutrients {
-		entry.SourceURL = composition.SourceURL
-		nutrient, err := insertProductNutrient(ctx, tx.QueryRow, account, productUUID, versionID, entry)
+		if entry.SourceURL == "" {
+			entry.SourceURL = composition.SourceURL
+		}
+		nutrient, err := insertProductNutrient(ctx, tx.QueryRow, account, productUUID, versionID, composition.SourceURL, entry)
 		if err != nil {
 			return ProductComposition{}, err
 		}
@@ -180,7 +182,7 @@ func readProductComposition(ctx context.Context, db interface {
 	if err != nil {
 		return ProductComposition{}, err
 	}
-	rows, err := db.Query(ctx, `SELECT `+productNutrientColumns+`, $4::text, nutrient.recorded_at
+	rows, err := db.Query(ctx, `SELECT `+productNutrientColumns+`, COALESCE(nutrient.source_url, $4::text), nutrient.recorded_at
 		FROM food_product_nutrients AS nutrient
 		WHERE nutrient.account_id=$1 AND nutrient.product_id=$2 AND nutrient.composition_version_id=$3
 		ORDER BY nutrient.nutrient_code COLLATE "C"`, account, productUUID, versionUUID, composition.SourceURL)
@@ -198,24 +200,53 @@ func readProductComposition(ctx context.Context, db interface {
 }
 
 func mealCompositionProtein(ctx context.Context, tx pgx.Tx, account string, versionID pgtype.UUID) (*int, error) {
+	density, _, err := readCompositionProtein(ctx, tx, account, versionID)
+	return density, err
+}
+
+// MealConfirmedProteinSource reads provenance for a meal already loaded from this account.
+func (s *Store) MealConfirmedProteinSource(ctx context.Context, account string, meal Meal) (string, error) {
+	if meal.CompositionVersionID == nil || meal.ProteinMgPer100g == nil || meal.ProteinEstimate != nil {
+		return "", nil
+	}
+	var versionID pgtype.UUID
+	if err := versionID.Scan(*meal.CompositionVersionID); err != nil {
+		return "", nil
+	}
+	density, sourceURL, err := readCompositionProtein(ctx, s.db, account, versionID)
+	if errors.Is(err, ErrProductCompositionNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if density == nil || *density != *meal.ProteinMgPer100g || !validProductNutrientSource(sourceURL) {
+		return "", nil
+	}
+	return sourceURL, nil
+}
+
+func readCompositionProtein(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, account string, versionID pgtype.UUID) (*int, string, error) {
 	var amountMilli *int64
-	var unit string
+	var unit, sourceURL string
 	// The version can be valid even when it contains no usable point value for protein.
-	err := tx.QueryRow(ctx, `SELECT nutrient.amount_milli, COALESCE(nutrient.unit, '')
+	err := db.QueryRow(ctx, `SELECT nutrient.amount_milli, COALESCE(nutrient.unit, ''), COALESCE(nutrient.source_url, version.source_url)
 		FROM food_product_composition_versions AS version
 		LEFT JOIN food_product_nutrients AS nutrient
 			ON (nutrient.account_id, nutrient.product_id, nutrient.composition_version_id) = (version.account_id, version.product_id, version.id)
 			AND nutrient.nutrient_code='protein' AND nutrient.basis_unit='g' AND nutrient.basis_milli=$3
 			AND nutrient.unit IN ('g', 'mg')
 		WHERE version.account_id=$1 AND version.id=$2`, account, versionID, proteinBasisMilliGrams).
-		Scan(&amountMilli, &unit)
+		Scan(&amountMilli, &unit, &sourceURL)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrProductCompositionNotFound
+		return nil, "", ErrProductCompositionNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return pointProteinPer100g(amountMilli, unit, proteinBasisMilliGrams, "g"), nil
+	return pointProteinPer100g(amountMilli, unit, proteinBasisMilliGrams, "g"), sourceURL, nil
 }
 
 func pointProteinPer100g(amount *int64, unit string, basis int64, basisUnit string) *int {

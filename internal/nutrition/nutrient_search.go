@@ -129,13 +129,14 @@ func prioritizeNutrientSearch(ctx context.Context, tx pgx.Tx, account string, pr
 		}
 		_, covered := projectNutrientSourceAttempts(local, configured, attempts)
 		for _, source := range configured {
-			if len(missingNutrientCodes(source.supported, covered)) == 0 {
+			if len(source.missingNutrients(covered, local.compositionCodes)) == 0 {
 				continue
 			}
 			attempt, tried := attempts[source.name]
 			if !tried {
 				expanding = true
-			} else if attempt.result.Status == "unavailable" {
+			} else if attempt.result.Status == "unavailable" ||
+				source.official && attempt.result.Status == "found" && !attempt.result.OfficialLabel {
 				resetSources = append(resetSources, source.name)
 			}
 		}
@@ -217,11 +218,13 @@ const localNutrientEvidenceQuery = `WITH latest_composition AS (
 SELECT
 	(SELECT id::text FROM latest_composition WHERE EXISTS (SELECT 1 FROM composition_codes)),
 	(SELECT id::text FROM latest_reading WHERE EXISTS (SELECT 1 FROM package_codes)),
-	ARRAY(SELECT nutrient_code FROM composition_codes UNION SELECT nutrient_code FROM package_codes)`
+	ARRAY(SELECT nutrient_code FROM composition_codes UNION SELECT nutrient_code FROM package_codes),
+	(SELECT id::text FROM latest_composition),
+	ARRAY(SELECT nutrient_code FROM composition_codes)`
 
 type localNutrientEvidence struct {
-	compositionVersionID, packageReadingID *string
-	coveredCodes                           []string
+	compositionVersionID, packageReadingID, latestCompositionVersionID *string
+	coveredCodes, compositionCodes                                     []string
 }
 
 type nutrientSearchJob struct {
@@ -245,7 +248,8 @@ func nextNutrientSearch(ctx context.Context, tx pgx.Tx, configuredSources []stri
 func readLocalNutrientEvidence(ctx context.Context, tx pgx.Tx, job nutrientSearchJob) (localNutrientEvidence, error) {
 	var evidence localNutrientEvidence
 	err := tx.QueryRow(ctx, localNutrientEvidenceQuery, job.account, job.productID).
-		Scan(&evidence.compositionVersionID, &evidence.packageReadingID, &evidence.coveredCodes)
+		Scan(&evidence.compositionVersionID, &evidence.packageReadingID, &evidence.coveredCodes,
+			&evidence.latestCompositionVersionID, &evidence.compositionCodes)
 	return evidence, err
 }
 
@@ -276,27 +280,5 @@ func finishNutrientSearch(ctx context.Context, tx pgx.Tx, job nutrientSearchJob,
 }
 
 func (s *Store) ProcessNextNutrientSearch(ctx context.Context) (bool, error) {
-	processed := false
-	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		job, err := nextNutrientSearch(ctx, tx, nil)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-
-		local, err := readLocalNutrientEvidence(ctx, tx, job)
-		if err != nil {
-			return err
-		}
-		attempts, err := readNutrientSourceAttempts(ctx, tx, job.id)
-		if err != nil {
-			return err
-		}
-		outcome, _ := nutrientSourceOutcome(local, nil, attempts)
-		processed, err = finishNutrientSearch(ctx, tx, job, local, outcome)
-		return err
-	})
-	return processed && err == nil, err
+	return s.ProcessNextExternalNutrientSearch(ctx)
 }

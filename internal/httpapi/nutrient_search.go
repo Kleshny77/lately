@@ -59,6 +59,7 @@ type productNutrientResponse struct {
 	BasisUnit   string                 `json:"basis_unit"`
 	AmountMilli *int64                 `json:"amount_milli,omitempty"`
 	RangeMilli  *nutrition.AmountRange `json:"range_milli,omitempty"`
+	SourceURL   string                 `json:"source_url,omitempty"`
 }
 
 type productCompositionRequest struct {
@@ -147,6 +148,9 @@ func compositionResponse(composition nutrition.ProductComposition) productCompos
 		}
 		if bounds := nutrient.Range; bounds != nil {
 			item.RangeMilli = &nutrition.AmountRange{Min: bounds.MinMilli, Max: bounds.MaxMilli}
+		}
+		if nutrient.SourceURL != composition.SourceURL {
+			item.SourceURL = nutrient.SourceURL
 		}
 		response.Nutrients = append(response.Nutrients, item)
 	}

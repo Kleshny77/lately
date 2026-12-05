@@ -59,11 +59,11 @@ func (s *Store) RecordProductNutrient(ctx context.Context, account, productID st
 	if err := productUUID.Scan(productID); err != nil {
 		return ProductNutrient{}, ErrProductNotFound
 	}
-	return insertProductNutrient(ctx, s.db.QueryRow, account, productUUID, pgtype.UUID{}, input)
+	return insertProductNutrient(ctx, s.db.QueryRow, account, productUUID, pgtype.UUID{}, "", input)
 }
 
 func insertProductNutrient(ctx context.Context, queryRow func(context.Context, string, ...any) pgx.Row,
-	account string, productID, versionID pgtype.UUID, input ProductNutrientInput,
+	account string, productID, versionID pgtype.UUID, versionSource string, input ProductNutrientInput,
 ) (ProductNutrient, error) {
 	var minMilli, maxMilli *int64
 	if bounds := input.Range; bounds != nil {
@@ -75,11 +75,11 @@ func insertProductNutrient(ctx context.Context, queryRow func(context.Context, s
 		(account_id, product_id, nutrient_code, amount_milli, min_milli, max_milli, unit, basis_milli, basis_unit,
 			source_url, composition_version_id)
 		SELECT account_id, id, $3, $4, $5, $6, $7, $8, $9,
-			CASE WHEN $11::uuid IS NULL THEN $10::text END, $11::uuid
+			NULLIF($10::text, $12::text), $11::uuid
 		FROM food_products WHERE account_id=$1 AND id=$2
 		RETURNING `+productNutrientColumns+`, $10::text, nutrient.recorded_at`,
 		account, productID, input.NutrientCode, input.AmountMilli, minMilli, maxMilli,
-		input.Unit, input.BasisMilli, input.BasisUnit, input.SourceURL, versionID))
+		input.Unit, input.BasisMilli, input.BasisUnit, input.SourceURL, versionID, versionSource))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProductNutrient{}, ErrProductNotFound
 	}

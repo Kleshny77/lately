@@ -72,6 +72,7 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 	mux.HandleFunc("DELETE /v1/meals/{id}", api.withSession(api.deleteMeal))
 	mux.HandleFunc("PATCH /v1/meals/{id}/portion", api.withSession(api.correctPortion))
 	mux.HandleFunc("PATCH /v1/meals/{id}/prepared-portion", api.withSession(api.correctPreparedPortion))
+	mux.HandleFunc("GET /v1/meals/{id}/prepared-nutrients", api.withSession(api.getPreparedPortionNutrients))
 	mux.HandleFunc("GET /v1/meals/{id}/revisions", api.withSession(api.getHistory))
 	mux.HandleFunc("GET /v1/meals/{id}/stock-debit", api.withSession(api.getMealStockDebit))
 	mux.HandleFunc("PUT /v1/meals/{id}/stock-debit", api.withSession(api.completeMealStockDebit))
@@ -96,11 +97,20 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 	mux.HandleFunc("GET "+stockCountsPath, api.withSession(api.getLatestStockCount))
 	mux.HandleFunc("GET "+stockCountsPath+"/{id}", api.withSession(api.getStockCount))
 	mux.HandleFunc("POST "+preparedBatchesPath, api.withSession(api.createPreparedBatch))
+	mux.HandleFunc("GET "+preparedBatchesPath, api.withSession(api.findPreparedBatchSources))
 	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}", api.withSession(api.getPreparedBatch))
+	mux.HandleFunc("GET "+preparedBatchesPath+"/{id}/repeat-preview", api.withSession(api.previewPreparedBatchRepeat))
+	mux.HandleFunc("POST "+preparedBatchesPath+"/{id}/repeat", api.withSession(api.repeatPreparedBatch))
 	mux.HandleFunc("POST "+preparedBatchesPath+"/{id}/portions", api.withSession(api.createPreparedPortion))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}", api.withSession(api.getSummary))
 	mux.HandleFunc("GET /v1/nutrition/days/{date}/meals", api.withSession(api.getDayMeals))
+	mux.HandleFunc("GET "+wakeFoodDayOverviewPath, api.withSession(api.getWakeFoodDayOverview))
+	mux.HandleFunc("GET "+foodDayPreferencesPath, api.withSession(api.getFoodDayPreferences))
+	mux.HandleFunc("PUT "+foodDayPreferencesPath, api.withSession(api.setFoodDayPreferences))
 	mux.HandleFunc("GET /v1/nutrition/weeks/{date}", api.withSession(api.getWeekSummary))
+	mux.HandleFunc("GET "+foodDayNightPath, api.withSession(api.getFoodDayNight))
+	mux.HandleFunc("PUT "+foodDayNightPath, api.withSession(api.setFoodDayNight))
+	mux.HandleFunc("GET /v1/nutrition/report/{date}", api.withSession(api.getNutrientReport))
 	if habitStore != nil {
 		mux.HandleFunc("GET /v1/habits", api.withSession(api.listHabits))
 		mux.HandleFunc("PUT /v1/habits/{id}", api.withSession(api.createSimpleHabit))
@@ -197,6 +207,10 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusNotFound, apiError{Code: "stock_count_not_found"}
 	case errors.Is(err, nutrition.ErrPreparedBatchNotFound):
 		return http.StatusNotFound, apiError{Code: "prepared_batch_not_found"}
+	case errors.Is(err, nutrition.ErrPreparedBatchPlanChanged):
+		return http.StatusConflict, apiError{Code: "prepared_batch_plan_changed"}
+	case errors.Is(err, nutrition.ErrPreparedBatchYieldUnknown):
+		return http.StatusConflict, apiError{Code: "prepared_batch_yield_unknown"}
 	case errors.Is(err, nutrition.ErrInsufficientPreparedBatch):
 		return http.StatusConflict, apiError{Code: "insufficient_prepared_batch"}
 	case errors.Is(err, nutrition.ErrPreparedFractionLimit):
@@ -309,6 +323,18 @@ func validDate(raw string) bool {
 
 func validGrams(grams int) bool { return grams > 0 && grams <= 100000 }
 
+func parseMealConsumedAt(raw *string) (*time.Time, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	// Go accepts non-RFC 3339 offsets and fractions when decoding time.Time.
+	consumedAt, err := time.Parse(time.RFC3339Nano, *raw)
+	if err != nil || !consumedAtPattern.MatchString(*raw) {
+		return nil, false
+	}
+	return &consumedAt, true
+}
+
 func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) {
 	var body struct {
 		nutrition.CreateMeal
@@ -318,17 +344,13 @@ func (a api) createMeal(w http.ResponseWriter, r *http.Request, account string) 
 	if !ok || !readJSON(w, r, &body, mealBodyLimitBytes) {
 		return
 	}
-	input := body.CreateMeal
-	if body.ConsumedAt != nil {
-		// Go accepts non-RFC 3339 offsets and fractions when decoding time.Time.
-		rawTime := *body.ConsumedAt
-		consumedAt, err := time.Parse(time.RFC3339Nano, rawTime)
-		if err != nil || !consumedAtPattern.MatchString(rawTime) {
-			invalid(w, "consumed_at")
-			return
-		}
-		input.ConsumedAt = &consumedAt
+	consumedAt, valid := parseMealConsumedAt(body.ConsumedAt)
+	if !valid {
+		invalid(w, "consumed_at")
+		return
 	}
+	input := body.CreateMeal
+	input.ConsumedAt = consumedAt
 	if field := normalizeCreateMeal(&input); field != "" {
 		invalid(w, field)
 		return

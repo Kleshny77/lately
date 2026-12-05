@@ -73,7 +73,7 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	stock, meals, other := connect("stock-only"), connect("meal-read-only"), connect(foreign)
 	both := connect(owner)
 	stockTools, err := stock.ListTools(ctx, nil)
-	if err != nil || len(stockTools.Tools) != 4 || !slices.ContainsFunc(stockTools.Tools, func(item *mcp.Tool) bool {
+	if err != nil || len(stockTools.Tools) != 5 || !slices.ContainsFunc(stockTools.Tools, func(item *mcp.Tool) bool {
 		return item.Name == tool && item.Annotations != nil && item.Annotations.ReadOnlyHint
 	}) {
 		t.Fatalf("inventory-only discovery = %+v, %v", stockTools, err)
@@ -307,8 +307,8 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	narrowed, err := both.ListTools(ctx, nil)
-	if err != nil || len(narrowed.Tools) != 3 || narrowed.Tools[0].Name != dailyProteinChangeTool ||
-		narrowed.Tools[1].Name != "get_meal" || narrowed.Tools[2].Name != listMealsForDateTool {
+	if err != nil || len(narrowed.Tools) != 4 || narrowed.Tools[0].Name != dailyProteinChangeTool ||
+		narrowed.Tools[1].Name != wakeFoodDayToolName || narrowed.Tools[2].Name != "get_meal" || narrowed.Tools[3].Name != listMealsForDateTool {
 		t.Fatalf("tools after scope withdrawal: %+v, %v", narrowed, err)
 	}
 	expectMCPToolUnavailable(t, both, tool, args)

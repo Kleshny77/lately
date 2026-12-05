@@ -58,6 +58,7 @@ internal data class HistoryScreenState(
     val wellbeing: WellbeingDemoState? = null,
     val weightOpen: Boolean = false,
     val accountWeight: AccountWeightState? = null,
+    val mainSleepOpen: Boolean = false,
 )
 
 internal sealed interface AccountWeightState {
@@ -411,6 +412,20 @@ internal class HistoryViewModel(
         if (canOpenDemo()) loadAccountWeight()
     }
 
+    val mainSleepClient: HistoryClient get() = client
+
+    fun openMainSleep() {
+        if (canOpenDemo()) mutableState.value = mutableState.value.copy(mainSleepOpen = true)
+    }
+
+    fun backFromMainSleep() {
+        mutableState.value = mutableState.value.copy(mainSleepOpen = false)
+    }
+
+    fun mainSleepAuthRequired() {
+        if (mutableState.value.mainSleepOpen) demoAuthRequired()
+    }
+
     fun retryAccountWeight() {
         val weight = mutableState.value.accountWeight
         if (weight == AccountWeightState.Offline || weight == AccountWeightState.Failed) loadAccountWeight()
@@ -452,7 +467,8 @@ internal class HistoryViewModel(
         val screen = mutableState.value
         val history = screen.history ?: return false
         return BuildConfig.DEBUG && !screen.busy && screen.diary == null && screen.habits == null &&
-            screen.wellbeing == null && !screen.weightOpen && screen.accountWeight == null && history.signedIn &&
+            screen.wellbeing == null && !screen.weightOpen && screen.accountWeight == null &&
+            !screen.mainSleepOpen && history.signedIn &&
             history.status != HistoryStatus.AUTH_REQUIRED
     }
 
@@ -1773,6 +1789,7 @@ internal class HistoryViewModel(
             wellbeing = null,
             weightOpen = false,
             accountWeight = null,
+            mainSleepOpen = false,
         )
     }
 
@@ -1792,6 +1809,7 @@ internal class HistoryViewModel(
             wellbeing = null,
             weightOpen = false,
             accountWeight = null,
+            mainSleepOpen = false,
         )
         viewModelScope.launch {
             val history = operation()
