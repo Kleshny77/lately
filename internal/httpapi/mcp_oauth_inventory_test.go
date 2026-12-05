@@ -72,7 +72,7 @@ func TestManualPurchaseThroughOAuthMCP(t *testing.T) {
 		}
 		want := []string{}
 		if slices.Contains(principal.Scopes, mcpauth.ScopeRead) {
-			want = append(want, dailyProteinChangeTool, "get_meal", listMealsForDateTool)
+			want = append(want, dailyProteinChangeTool, "get_meal", listMealsForDateTool, wakeFoodDayToolName)
 		}
 		if slices.Contains(principal.Scopes, mcpauth.ScopeWrite) {
 			want = append(want, "correct_meal_portion")
@@ -81,7 +81,7 @@ func TestManualPurchaseThroughOAuthMCP(t *testing.T) {
 			want = append(want, repeatMealTool)
 		}
 		if slices.Contains(principal.Scopes, mcpauth.ScopeInventoryWrite) {
-			want = append(want, tool, "explain_current_stock", "resolve_current_stock", "set_stock_lot_expiry")
+			want = append(want, tool, "explain_current_stock", "resolve_current_stock", preparedBatchRepeatToolName, "set_stock_lot_expiry")
 			if slices.Contains(principal.Scopes, mcpauth.ScopeWrite) {
 				want = append(want, "check_stock_meal_recording", "complete_meal_stock_debit", "correct_prepared_meal_portion", "record_meal_items", "record_stock_meal", "refine_stock_meal")
 			}

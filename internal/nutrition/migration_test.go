@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 35
+const latestNutritionTestSchema = 39
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -69,7 +69,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		manualStockPurchasesSchema, nutrientSearchRetriesSchema, nutrientSourceAttemptsSchema, mealProteinEstimatesSchema,
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, replaceMealStockDebitSchema,
-		mcpHabitsGrantSchema,
+		mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema, preparedPortionNutrientsSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -86,6 +86,144 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	return pool
+}
+
+func TestUpgradePreparedPortionNutrients(t *testing.T) {
+	for _, version := range []int{36, 37} {
+		t.Run(fmt.Sprintf("from version %d", version), func(t *testing.T) {
+			testUpgradePreparedPortionNutrients(t, version)
+		})
+	}
+}
+
+func testUpgradePreparedPortionNutrients(t *testing.T, version int) {
+	t.Helper()
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, version)
+	store := NewStore(pool)
+	const account = "historical-prepared-owner"
+	const operation = "historical-prepared-portion"
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	var preferences FoodDayPreferences
+	if version == 37 {
+		preferences = FoodDayPreferences{TimeZone: new("Europe/Moscow"), Bedtime: new("04:00")}
+		if _, err := store.SetFoodDayPreferences(ctx, account, preferences); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var batch string
+	if err := pool.QueryRow(ctx, `INSERT INTO prepared_batches
+		(account_id, operation_id, fingerprint, name, yield_grams, remaining_numerator, remaining_denominator)
+		VALUES ($1, 'historical-batch', $2, 'Historical batch', 100, 3, 4) RETURNING id::text`,
+		account, make([]byte, sha256.Size)).Scan(&batch); err != nil {
+		t.Fatal(err)
+	}
+	// Use the original write shape and serialization to prove replay compatibility.
+	legacy := struct {
+		Date     string                `json:"date"`
+		Basis    string                `json:"basis"`
+		Fraction PreparedBatchFraction `json:"fraction"`
+	}{"2026-12-04", "whole", PreparedBatchFraction{Numerator: 1, Denominator: 4}}
+	before, err := store.apply(ctx, account, operation, "create_prepared_portion/"+batch, legacy, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
+			(account_id, name, event_date, grams, prepared_batch_id, prepared_fraction_numerator,
+			 prepared_fraction_denominator, prepared_protein_mg)
+			VALUES ($1, 'Historical batch', $2::text::date, 25, $3, 1, 4, 1251) RETURNING `+newPreparedMealColumns,
+			account, legacy.Date, batch))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetFoodDayPreferences(ctx, account); err != nil || !reflect.DeepEqual(got, preferences) {
+		t.Fatalf("migrated food day preferences = %+v, want %+v, error=%v", got, preferences, err)
+	}
+
+	got, err := store.PreparedPortionNutrients(ctx, account, before.ID)
+	want := PreparedPortionNutrition{MealID: before.ID, Revision: before.Revision, Nutrients: []PreparedPortionNutrient{
+		{NutrientCode: "protein", Unit: "g", Amount: "1.251"},
+	}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("migrated portion nutrition = %+v, want %+v, error=%v", got, want, err)
+	}
+	after, err := store.CreatePreparedPortion(ctx, account, operation, batch, CreatePreparedPortion{
+		Date: legacy.Date, Basis: legacy.Basis, Fraction: legacy.Fraction,
+	})
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatalf("historical portion replay = %+v, want %+v, error=%v", after, before, err)
+	}
+	var revision, rows, cursor int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
+		(SELECT count(*) FROM prepared_portion_nutrients), sync_cursor
+		FROM accounts WHERE id=$1`, account).Scan(&revision, &rows, &cursor); err != nil ||
+		revision != latestNutritionTestSchema || rows != 0 || cursor != 1 {
+		t.Fatalf("migration changed saved write: schema=%d nutrient rows=%d cursor=%d error=%v", revision, rows, cursor, err)
+	}
+}
+
+func TestUpgradeFoodDayNightsFromVersionThirtyFive(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 35)
+	store := NewStore(pool)
+	const account = "historical-owner"
+	const foodDate = "2026-12-04"
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	input := CreateMeal{Name: "Date-only test meal", Date: foodDate, Grams: 100}
+	before, err := store.Create(ctx, account, "before-night-schema", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeVersion int
+	var noNightTable bool
+	if err := pool.QueryRow(ctx, `SELECT max(version), to_regclass('food_day_nights') IS NULL
+		FROM schema_migrations`).Scan(&beforeVersion, &noNightTable); err != nil || beforeVersion != 35 || !noNightTable {
+		t.Fatalf("historical version=%d, absent night table=%v, error=%v", beforeVersion, noNightTable, err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var version int
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != latestNutritionTestSchema {
+		t.Fatalf("migrated version=%d, error=%v", version, err)
+	}
+	replayed, err := store.Create(ctx, account, "before-night-schema", input)
+	if err != nil || !reflect.DeepEqual(replayed, before) {
+		t.Fatalf("meal replay after migration = %+v, error=%v", replayed, err)
+	}
+	empty, err := store.GetFoodDayNight(ctx, account, foodDate)
+	if err != nil || empty != (FoodDayNight{Date: foodDate}) {
+		t.Fatalf("night after migration = %+v, error=%v", empty, err)
+	}
+
+	start := time.Date(2026, 12, 4, 2, 0, 0, 0, time.UTC)
+	wake := start.Add(5 * time.Hour)
+	zone := "UTC"
+	for _, invalidTuple := range [][3]any{
+		{start, nil, nil}, {nil, wake, nil}, {nil, nil, zone},
+		{start, wake, nil}, {start, nil, zone}, {nil, wake, zone},
+	} {
+		_, err := pool.Exec(ctx, `INSERT INTO food_day_nights
+			(account_id, food_date, revision, starts_at, wakes_at, time_zone)
+			VALUES ($1, $2::text::date, 1, $3, $4, $5)`, account, foodDate, invalidTuple[0], invalidTuple[1], invalidTuple[2])
+		var sqlErr *pgconn.PgError
+		if !errors.As(err, &sqlErr) || sqlErr.Code != "23514" {
+			t.Fatalf("partial night tuple was not rejected by CHECK: %v, error=%v", invalidTuple, err)
+		}
+	}
+	written, err := store.SetFoodDayNight(ctx, account, FoodDayNight{
+		Date: foodDate, StartsAt: &start, WakesAt: &wake, TimeZone: &zone,
+	})
+	if err != nil || written.Revision != 1 {
+		t.Fatalf("first confirmation after migration = %+v, error=%v", written, err)
+	}
 }
 
 func TestUpgradeMealConsumedAtPreservesOldOperations(t *testing.T) {
@@ -168,7 +306,7 @@ func TestUpgradeMCPWeightGrantFromVersionThirtyFour(t *testing.T) {
 	var defaultOff bool
 	var version int
 	err := pool.QueryRow(ctx, `
-		SELECT jsonb_agg(to_jsonb(g) - 'can_read_weight' ORDER BY client_id)::text, bool_and(NOT can_read_weight),
+		SELECT jsonb_agg(to_jsonb(g) - 'can_read_weight' - 'can_repeat_cooking' ORDER BY client_id)::text, bool_and(NOT can_read_weight),
 		       (SELECT max(version) FROM schema_migrations)
 		FROM mcp_grants g`).Scan(&after, &defaultOff, &version)
 	if err != nil || after != before || !defaultOff || version != latestNutritionTestSchema {
@@ -199,11 +337,42 @@ func TestUpgradeMCPHabitsGrantFromVersionThirtyThree(t *testing.T) {
 	var defaultOff bool
 	var version int
 	err := pool.QueryRow(ctx, `
-		SELECT jsonb_agg(to_jsonb(g) - 'can_read_habits' - 'can_read_weight' ORDER BY client_id)::text, bool_and(NOT can_read_habits),
+		SELECT jsonb_agg(to_jsonb(g) - 'can_read_habits' - 'can_read_weight' - 'can_repeat_cooking' ORDER BY client_id)::text, bool_and(NOT can_read_habits),
 		       (SELECT max(version) FROM schema_migrations)
 		FROM mcp_grants g`).Scan(&after, &defaultOff, &version)
 	if err != nil || after != before || !defaultOff || version != latestNutritionTestSchema {
 		t.Fatalf("migrated grant columns changed or habits access enabled (version=%d, error=%v)", version, err)
+	}
+}
+
+func TestUpgradeMCPRepeatCookingGrantFromVersionThirtyEight(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 38)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO accounts (id) VALUES ('existing-account');
+		INSERT INTO account_identities (issuer, subject, account_id) VALUES ('issuer','subject','existing-account');
+		INSERT INTO mcp_grants (issuer, client_id, subject, account_id, resource, can_read, can_write,
+			can_inventory_write, diary_access, can_read_habits, can_read_weight, revoked_at)
+		VALUES ('issuer','active','subject','existing-account','resource',true,false,true,'events',true,true,NULL),
+		       ('issuer','revoked','subject','existing-account','resource',false,true,false,'off',false,false,clock_timestamp())`); err != nil {
+		t.Fatal(err)
+	}
+	var before string
+	if err := pool.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(g) ORDER BY client_id)::text FROM mcp_grants g`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewStore(pool).Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var after string
+	var defaultOff bool
+	var version int
+	err := pool.QueryRow(ctx, `
+		SELECT jsonb_agg(to_jsonb(g) - 'can_repeat_cooking' ORDER BY client_id)::text, bool_and(NOT can_repeat_cooking),
+		       (SELECT max(version) FROM schema_migrations)
+		FROM mcp_grants g`).Scan(&after, &defaultOff, &version)
+	if err != nil || after != before || !defaultOff || version != latestNutritionTestSchema {
+		t.Fatalf("migrated grant changed or repeat cooking enabled (version=%d, error=%v)", version, err)
 	}
 }
 
@@ -230,7 +399,7 @@ func TestUpgradeMCPDiaryGrantFromVersionTwentyEight(t *testing.T) {
 	var defaultOff bool
 	var version int
 	err := pool.QueryRow(ctx, `
-		SELECT jsonb_agg(to_jsonb(g) - 'diary_access' - 'can_read_habits' - 'can_read_weight' ORDER BY client_id)::text, bool_and(diary_access = 'off'),
+		SELECT jsonb_agg(to_jsonb(g) - 'diary_access' - 'can_read_habits' - 'can_read_weight' - 'can_repeat_cooking' ORDER BY client_id)::text, bool_and(diary_access = 'off'),
 		       (SELECT max(version) FROM schema_migrations)
 		FROM mcp_grants g`).Scan(&after, &defaultOff, &version)
 	if err != nil || after != before || !defaultOff || version != latestNutritionTestSchema {
@@ -1629,4 +1798,39 @@ func TestUpgradeStockMealTimingFromVersionTwentyNine(t *testing.T) {
 		t.Fatalf("legacy pending state changed: %+v: %v", state, err)
 	}
 	f.expectInventory(name, "piece", "calculated", 2000, 3000, &count)
+}
+
+func TestUpgradeFoodDayPreferencesFromVersionThirtySix(t *testing.T) {
+	ctx := t.Context()
+	store := NewStore(openNutritionTestPoolAtVersion(t, 36))
+	const account, date = "historical-preferences-owner", "2026-12-04"
+	if err := store.EnsureAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	meal, err := store.Create(ctx, account, "historical-meal", CreateMeal{Name: "Дата без времени", Date: date, Grams: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	night, err := store.SetFoodDayNight(ctx, account, FoodDayNight{
+		Date: date, StartsAt: new(foodDayTestTime(t, "2026-12-04T02:00:00Z")),
+		WakesAt: new(foodDayTestTime(t, "2026-12-04T07:00:00Z")), TimeZone: new("UTC"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preferences, err := store.GetFoodDayPreferences(ctx, account)
+	if err != nil || preferences.TimeZone != nil || preferences.Bedtime != nil {
+		t.Fatalf("migration chose preferences for an existing account: %+v, %v", preferences, err)
+	}
+	if got, err := store.GetFoodDayNight(ctx, account, date); err != nil || !reflect.DeepEqual(got, night) {
+		t.Fatalf("migration changed confirmed night: %+v, %v", got, err)
+	}
+	if got, err := store.Meal(ctx, account, meal.ID); err != nil || !reflect.DeepEqual(got, meal) {
+		t.Fatalf("migration changed recorded meal: %+v, %v", got, err)
+	}
 }

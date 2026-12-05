@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,6 +21,9 @@ func TestRecordMealItemsThroughOAuthMCP(t *testing.T) {
 	const tool = "record_meal_items"
 	const day = "2025-02-02"
 	const cheeseDay = "2025-02-01"
+	const eggsTime, eggsUTC = "2025-02-02T01:05:00+03:00", "2025-02-01T22:05:00Z"
+	const yogurtTime, yogurtUTC = "2025-02-02T02:05:00+03:00", "2025-02-01T23:05:00Z"
+	const cheeseTime = "2025-02-01T12:05:00+03:00"
 	binding := mcpauth.GrantBinding{Issuer: issuer, Subject: owner, ClientID: "meal-items-client", Resource: resource}
 	if _, err := pool.Exec(ctx, "INSERT INTO account_identities (issuer, subject, account_id) VALUES ($1,$2,$2)", issuer, owner); err != nil {
 		t.Fatal(err)
@@ -80,32 +84,48 @@ func TestRecordMealItemsThroughOAuthMCP(t *testing.T) {
 	}
 	wrapRecording := func(recording map[string]any) map[string]any { return map[string]any{"recording": recording} }
 	needsGrams := func(key, name, date string) map[string]any {
-		return map[string]any{"needs_grams": map[string]any{"idempotency_key": key, "name": name, "date": date}}
+		return map[string]any{"idempotency_key": key, "name": name, "date": date}
 	}
+	wrapNeedsGrams := func(item map[string]any) map[string]any { return map[string]any{"needs_grams": item} }
 	batch := func(items ...map[string]any) map[string]any { return map[string]any{"items": items} }
 	stockYogurt := func(key, quantity string) map[string]any {
 		item := recording(key, product.Name, 180)
 		item["product_id"] = product.ID
 		item["stock_debit"] = map[string]any{"lot_id": lot.ID, "quantity_milli": quantity, "quantity_unit": "piece"}
-		return wrapRecording(item)
+		return item
 	}
 	call := func(args map[string]any) []mealItemResult {
 		t.Helper()
 		return decodeStockMealTool[recordMealItemsResult](t, callMCPTool(t, client, tool, args)).Items
 	}
 
-	eggs := wrapRecording(recording("eggs", "Два яйца", 100))
-	original := batch(stockYogurt("yogurt", "1000"), eggs, needsGrams("cheese", "Сыр", cheeseDay))
+	eggs := recording("eggs", "Два яйца", 100)
+	eggs["consumed_at"] = eggsTime
+	yogurt := stockYogurt("yogurt", "1000")
+	yogurt["consumed_at"] = yogurtTime
+	cheeseDraft := needsGrams("cheese", "Сыр", cheeseDay)
+	cheeseDraft["consumed_at"] = cheeseTime
+	original := batch(wrapRecording(yogurt), wrapRecording(eggs), wrapNeedsGrams(cheeseDraft))
 	for _, token := range []string{"meals", "stock"} {
 		expectMCPToolUnavailable(t, connect(token), tool, original)
 	}
 
-	duplicate := batch(stockYogurt("duplicate-key", "1000"), needsGrams("duplicate-key", "Сыр", cheeseDay))
+	duplicate := batch(wrapRecording(stockYogurt("duplicate-key", "1000")), wrapNeedsGrams(needsGrams("duplicate-key", "Сыр", cheeseDay)))
 	if result := callMCPTool(t, client, tool, duplicate); !result.IsError {
 		t.Fatalf("duplicate item keys should reject the batch: %+v", result)
 	}
-	invalidDate := batch(stockYogurt("valid-first", "1000"), needsGrams("invalid-date", "Сыр", "2025-02-30"))
+	invalidDate := batch(wrapRecording(stockYogurt("valid-first", "1000")), wrapNeedsGrams(needsGrams("invalid-date", "Сыр", "2025-02-30")))
 	expectMCPToolError(t, callMCPTool(t, client, tool, invalidDate), apiError{Code: "invalid_request", Field: "items[1].needs_grams.date"})
+	invalidTime := copyMCPArguments(eggs)
+	invalidTime["consumed_at"] = "2025-02-02T01:05:00"
+	expectMCPToolError(t, callMCPTool(t, client, tool, batch(wrapRecording(yogurt), wrapRecording(invalidTime))),
+		apiError{Code: "invalid_request", Field: "consumed_at"})
+	for _, invalid := range []string{"2025-02-01T12:05:00", "0000-01-01T12:05:00Z"} {
+		invalidPreview := copyMCPArguments(cheeseDraft)
+		invalidPreview["consumed_at"] = invalid
+		expectMCPToolError(t, callMCPTool(t, client, tool, batch(wrapRecording(yogurt), wrapNeedsGrams(invalidPreview))),
+			apiError{Code: "invalid_request", Field: "items[1].needs_grams.consumed_at"})
+	}
 	expectMealCount(0, 0)
 	expectStockBalance(t, rest, lot.ID, 2000)
 
@@ -114,14 +134,61 @@ func TestRecordMealItemsThroughOAuthMCP(t *testing.T) {
 		initial[0].Recording == nil || initial[0].Recording.Meal.Grams != 180 || initial[0].Recording.StockDebit.Status != "completed" ||
 		initial[1].IdempotencyKey != "eggs" || initial[1].Status != "recorded" || initial[1].Recording == nil ||
 		initial[1].Recording.Meal.Grams != 100 || initial[1].Recording.StockDebit.Status != "not_requested" ||
-		initial[2] != (mealItemResult{IdempotencyKey: "cheese", Name: "Сыр", Date: cheeseDay, Status: "needs_grams"}) {
+		!reflect.DeepEqual(initial[2], mealItemResult{
+			IdempotencyKey: "cheese", Name: "Сыр", Date: cheeseDay, ConsumedAt: new(cheeseTime), Status: "needs_grams",
+		}) {
 		t.Fatalf("unexpected result for the original items: %+v", initial)
+	}
+	expectMealCount(2, 0)
+	expectStockBalance(t, rest, lot.ID, 1000)
+
+	assertTime := func(meal nutrition.Meal, date, wantUTC string) {
+		t.Helper()
+		if meal.Date != date || meal.ConsumedAt == nil || meal.ConsumedAt.Format(time.RFC3339) != wantUTC || !meal.RecordedAt.After(*meal.ConsumedAt) {
+			t.Fatalf("meal date or actual time changed: %+v, want %s and %s", meal, date, wantUTC)
+		}
+	}
+	assertTime(initial[0].Recording.Meal, day, yogurtUTC)
+	assertTime(initial[1].Recording.Meal, day, eggsUTC)
+	eggID := initial[1].Recording.Meal.ID
+	readEggs := decode[nutrition.Meal](t, request(rest, http.MethodGet, "/v1/meals/"+eggID, "", ""), http.StatusOK)
+	assertTime(readEggs, day, eggsUTC)
+	eggSnapshot := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
+	if !slices.ContainsFunc(eggSnapshot.Meals, func(meal nutrition.Meal) bool { return reflect.DeepEqual(meal, readEggs) }) {
+		t.Fatalf("the synchronized meal differs from the original: %+v", eggSnapshot)
+	}
+	equivalentEgg := copyMCPArguments(eggs)
+	equivalentEgg["consumed_at"] = eggsUTC
+	if replay := call(batch(wrapRecording(equivalentEgg))); !reflect.DeepEqual(replay, initial[1:2]) {
+		t.Fatalf("same instant in UTC changed the receipt: %+v", replay)
+	}
+	const restReplayBody = `{"name":"Два яйца","date":"` + day + `","grams":100,"consumed_at":"` + eggsUTC + `"}`
+	restReplay := decode[nutrition.Meal](t, request(rest, http.MethodPost, "/v1/meals", "eggs", restReplayBody), http.StatusCreated)
+	if !reflect.DeepEqual(restReplay, readEggs) {
+		t.Fatalf("MCP and REST returned different receipts for the same instant: %+v, %+v", initial[1], restReplay)
+	}
+	differentEgg := copyMCPArguments(eggs)
+	differentEgg["consumed_at"] = "2025-02-02T01:06:00+03:00"
+	if conflict := call(batch(wrapRecording(differentEgg))); len(conflict) != 1 ||
+		conflict[0].Status != "rejected" || conflict[0].Error == nil || conflict[0].Error.Code != "operation_id_reused" {
+		t.Fatalf("a different instant with the same key should conflict: %+v", conflict)
+	}
+	equivalentYogurt := copyMCPArguments(yogurt)
+	equivalentYogurt["consumed_at"] = yogurtUTC
+	check := decodeStockMealTool[checkedStockMealRecording](t, callMCPTool(t, client, "check_stock_meal_recording", equivalentYogurt))
+	if check.Status != "confirmed" || !reflect.DeepEqual(check.Recording, initial[0].Recording) {
+		t.Fatalf("stock receipt check changed at equivalent UTC time: %+v", check)
+	}
+	replayedStock := decodeStockMealTool[recordedStockMeal](t, callMCPTool(t, client, "record_stock_meal", equivalentYogurt))
+	if !reflect.DeepEqual(replayedStock, *initial[0].Recording) {
+		t.Fatalf("stock recording changed on replay at equivalent UTC time: %+v", replayedStock)
 	}
 	expectMealCount(2, 0)
 	expectStockBalance(t, rest, lot.ID, 1000)
 
 	clarifiedItem := recording(initial[2].IdempotencyKey, initial[2].Name, 30)
 	clarifiedItem["date"] = initial[2].Date
+	clarifiedItem["consumed_at"] = *initial[2].ConsumedAt
 	clarification := batch(wrapRecording(clarifiedItem))
 	cheese := call(clarification)
 	if len(cheese) != 1 || cheese[0].IdempotencyKey != "cheese" || cheese[0].Status != "recorded" ||
@@ -129,6 +196,7 @@ func TestRecordMealItemsThroughOAuthMCP(t *testing.T) {
 		cheese[0].Recording.Meal.Grams != 30 || cheese[0].Recording.Meal.Date != cheeseDay {
 		t.Fatalf("expected just the clarified cheese: %+v", cheese)
 	}
+	assertTime(cheese[0].Recording.Meal, cheeseDay, "2025-02-01T09:05:00Z")
 	if replay := call(original); len(replay) != 3 || !reflect.DeepEqual(replay[:2], initial[:2]) {
 		t.Fatalf("the original entries changed on replay: %+v", replay)
 	}
@@ -138,14 +206,18 @@ func TestRecordMealItemsThroughOAuthMCP(t *testing.T) {
 	expectMealCount(2, 1)
 	expectStockBalance(t, rest, lot.ID, 1000)
 
-	partial := call(batch(stockYogurt("too-much-yogurt", "2000"), wrapRecording(recording("more-eggs", "Два яйца", 100))))
-	if len(partial) != 2 || partial[0].IdempotencyKey != "too-much-yogurt" || partial[0].Status != "rejected" ||
+	withoutTime := recording("with-no-time", "Груша", 180)
+	nullTime := recording("more-eggs", "Два яйца", 100)
+	nullTime["consumed_at"] = nil
+	partial := call(batch(wrapRecording(stockYogurt("too-much-yogurt", "2000")), wrapRecording(nullTime), wrapRecording(withoutTime)))
+	if len(partial) != 3 || partial[0].IdempotencyKey != "too-much-yogurt" || partial[0].Status != "rejected" ||
 		partial[0].Recording != nil || partial[0].Error == nil || partial[0].Error.Code != "insufficient_stock" ||
 		partial[1].IdempotencyKey != "more-eggs" || partial[1].Status != "recorded" || partial[1].Recording == nil ||
-		partial[1].Recording.Meal.ID == initial[1].Recording.Meal.ID {
+		partial[1].Recording.Meal.ID == initial[1].Recording.Meal.ID || partial[1].Recording.Meal.ConsumedAt != nil ||
+		partial[2].Status != "recorded" || partial[2].Recording == nil || partial[2].Recording.Meal.ConsumedAt != nil {
 		t.Fatalf("the rejected item must leave the next independently keyed meal intact: %+v", partial)
 	}
-	expectMealCount(3, 1)
+	expectMealCount(4, 1)
 	expectStockBalance(t, rest, lot.ID, 1000)
 
 	// Force a database error outside normal domain validation in this fixture.
@@ -157,7 +229,7 @@ func TestRecordMealItemsThroughOAuthMCP(t *testing.T) {
 		failed[0].Error == nil || failed[0].Error.Code != "storage_error" {
 		t.Fatalf("storage error should leave the item unconfirmed: %+v", failed)
 	}
-	expectMealCount(3, 1)
+	expectMealCount(4, 1)
 
 	if err := grants.Revoke(ctx, owner, binding); err != nil {
 		t.Fatal(err)

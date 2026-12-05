@@ -16,9 +16,10 @@ import (
 const maxMealItems = 12
 
 type mealItemNeedsGrams struct {
-	IdempotencyKey string `json:"idempotency_key" jsonschema:"Stable key for this item. Reuse it when submitting the confirmed grams."`
-	Name           string `json:"name" jsonschema:"Name of the food whose eaten mass needs clarification."`
-	Date           string `json:"date" jsonschema:"Confirmed calendar date of the meal, written YYYY-MM-DD. Keep it when submitting the confirmed grams."`
+	IdempotencyKey string  `json:"idempotency_key" jsonschema:"Stable key for this item. Reuse it when submitting the confirmed grams."`
+	Name           string  `json:"name" jsonschema:"Name of the food whose eaten mass needs clarification."`
+	Date           string  `json:"date" jsonschema:"Confirmed calendar date of the meal, written YYYY-MM-DD. Keep it when submitting the confirmed grams."`
+	ConsumedAt     *string `json:"consumed_at,omitempty" jsonschema:"Confirmed exact time of eating in RFC 3339 with an explicit UTC offset or Z. Include only if already known and keep it when submitting the confirmed grams."`
 }
 
 type recordMealItemInput struct {
@@ -34,6 +35,7 @@ type mealItemResult struct {
 	IdempotencyKey string             `json:"idempotency_key"`
 	Name           string             `json:"name"`
 	Date           string             `json:"date"`
+	ConsumedAt     *string            `json:"consumed_at,omitempty" jsonschema:"Known time of eating returned for an item still waiting for grams."`
 	Status         string             `json:"status" jsonschema:"recorded, needs_grams, rejected, or unconfirmed."`
 	Recording      *recordedStockMeal `json:"recording,omitempty"`
 	Error          *apiError          `json:"error,omitempty"`
@@ -44,10 +46,11 @@ type recordMealItemsResult struct {
 }
 
 type preparedMealItem struct {
-	key     string
-	name    string
-	date    string
-	command *nutrition.CreateMeal
+	key        string
+	name       string
+	date       string
+	consumedAt *string
+	command    *nutrition.CreateMeal
 }
 
 func registerMealItemsTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
@@ -72,7 +75,7 @@ func registerMealItemsTool(server *mcp.Server, store *nutrition.Store, authorize
 			"Use a distinct stable idempotency key for each item. Use recording only when the date and actual eaten grams are confirmed, even for foods reported by count. " +
 			"Omit the stock fields for food without a stock debit. A recording with a pending stock debit still saves the food. " +
 			"Use only an explicitly identified lot and the confirmed stock quantity in its original unit. " +
-			"Use needs_grams when only the grams are missing. That item has no write. Ask for the missing grams and submit only the clarified item with the key and date returned for that item, even if the answer arrives on a later day. " +
+			"Use needs_grams when only the grams are missing. That item has no write. Ask for the missing grams and submit only the clarified item with the key, date, and any consumed_at returned for that item, even if the answer arrives on a later day. " +
 			"Report recorded items and explain rejected or unconfirmed items separately. Do not retry a rejected item automatically. " +
 			"After an interruption or an unconfirmed result, retry only on the same verified Lately account with the exact original item arguments and keys. " +
 			"A needs_grams result describes the supplied item. Do not repeat the question for an item already clarified.",
@@ -121,7 +124,10 @@ func prepareMealItems(args json.RawMessage) ([]preparedMealItem, error) {
 			}
 			item = preparedMealItem{key: row.Recording.IdempotencyKey, name: command.Name, date: command.Date, command: &command}
 		default:
-			item = preparedMealItem{key: row.NeedsGrams.IdempotencyKey, name: strings.TrimSpace(row.NeedsGrams.Name), date: row.NeedsGrams.Date}
+			item = preparedMealItem{
+				key: row.NeedsGrams.IdempotencyKey, name: strings.TrimSpace(row.NeedsGrams.Name),
+				date: row.NeedsGrams.Date, consumedAt: row.NeedsGrams.ConsumedAt,
+			}
 			if !operationPattern.MatchString(item.key) {
 				return nil, mcpInvalidField(fmt.Sprintf("items[%d].needs_grams.idempotency_key", index))
 			}
@@ -130,6 +136,10 @@ func prepareMealItems(args json.RawMessage) ([]preparedMealItem, error) {
 			}
 			if !validDate(item.date) {
 				return nil, mcpInvalidField(fmt.Sprintf("items[%d].needs_grams.date", index))
+			}
+			consumedAt, valid := parseMealConsumedAt(item.consumedAt)
+			if _, err := nutrition.NormalizeMealConsumedAt(consumedAt); !valid || err != nil {
+				return nil, mcpInvalidField(fmt.Sprintf("items[%d].needs_grams.consumed_at", index))
 			}
 		}
 		if _, duplicate := keys[item.key]; duplicate {
@@ -144,6 +154,7 @@ func prepareMealItems(args json.RawMessage) ([]preparedMealItem, error) {
 func recordMealItem(ctx context.Context, store *nutrition.Store, account string, item preparedMealItem) mealItemResult {
 	result := mealItemResult{IdempotencyKey: item.key, Name: item.name, Date: item.date, Status: "needs_grams"}
 	if item.command == nil {
+		result.ConsumedAt = item.consumedAt
 		return result
 	}
 

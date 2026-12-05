@@ -43,28 +43,38 @@ const (
 
 func normalizePreparedBatch(input CreatePreparedBatch) (CreatePreparedBatch, error) {
 	input.Name = strings.TrimSpace(input.Name)
-	switch {
-	case !validProductName(input.Name):
+	if !validProductName(input.Name) {
 		return CreatePreparedBatch{}, InvalidStockInput{Field: "name"}
-	case input.YieldGrams != nil && (*input.YieldGrams < 1 || *input.YieldGrams > maxPreparedBatchYieldGrams):
-		return CreatePreparedBatch{}, InvalidStockInput{Field: "yield_grams"}
-	case len(input.Ingredients) < 1 || len(input.Ingredients) > maxPreparedBatchIngredients:
-		return CreatePreparedBatch{}, InvalidStockInput{Field: "ingredients"}
 	}
-	input.Ingredients = slices.Clone(input.Ingredients)
-	seen := make(map[string]struct{}, len(input.Ingredients))
-	for index, ingredient := range input.Ingredients {
+	ingredients, err := normalizePreparedBatchIngredients(input.YieldGrams, input.Ingredients)
+	if err != nil {
+		return CreatePreparedBatch{}, err
+	}
+	input.Ingredients = ingredients
+	return input, nil
+}
+
+func normalizePreparedBatchIngredients(yieldGrams *int, ingredients []StockDebit) ([]StockDebit, error) {
+	switch {
+	case yieldGrams != nil && (*yieldGrams < 1 || *yieldGrams > maxPreparedBatchYieldGrams):
+		return nil, InvalidStockInput{Field: "yield_grams"}
+	case len(ingredients) < 1 || len(ingredients) > maxPreparedBatchIngredients:
+		return nil, InvalidStockInput{Field: "ingredients"}
+	}
+	ingredients = slices.Clone(ingredients)
+	seen := make(map[string]struct{}, len(ingredients))
+	for index, ingredient := range ingredients {
 		id, valid := canonicalUUID(ingredient.LotID)
 		if !valid || ingredient.validate("") != nil {
-			return CreatePreparedBatch{}, InvalidStockInput{Field: "ingredients"}
+			return nil, InvalidStockInput{Field: "ingredients"}
 		}
 		if _, duplicate := seen[id]; duplicate {
-			return CreatePreparedBatch{}, InvalidStockInput{Field: "ingredients"}
+			return nil, InvalidStockInput{Field: "ingredients"}
 		}
 		seen[id] = struct{}{}
-		input.Ingredients[index].LotID = id
+		ingredients[index].LotID = id
 	}
-	return input, nil
+	return ingredients, nil
 }
 
 func canonicalUUID(raw string) (string, bool) {
@@ -141,10 +151,16 @@ func (s *Store) CreatePreparedBatch(ctx context.Context, account, operation stri
 	if err != nil {
 		return PreparedBatch{}, err
 	}
-	fingerprint := sha256.Sum256(encoded)
-	var batch PreparedBatch
+	return s.createPreparedBatchOperation(ctx, account, operation, sha256.Sum256(encoded), func(pgx.Tx) (CreatePreparedBatch, error) {
+		return input, nil
+	})
+}
 
-	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+func (s *Store) createPreparedBatchOperation(ctx context.Context, account, operation string, fingerprint [32]byte,
+	prepare func(pgx.Tx) (CreatePreparedBatch, error),
+) (PreparedBatch, error) {
+	var batch PreparedBatch
+	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if err := lockAccountWrites(ctx, tx, account); err != nil {
 			return err
 		}
@@ -164,6 +180,10 @@ func (s *Store) CreatePreparedBatch(ctx context.Context, account, operation stri
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		input, err := prepare(tx)
+		if err != nil {
+			return err
+		}
 		batch, err = readPreparedBatch(tx.QueryRow(ctx, `INSERT INTO prepared_batches (account_id, operation_id, fingerprint, name, yield_grams)
 			VALUES ($1,$2,$3,$4,$5) RETURNING `+preparedBatchColumns,
 			account, operation, fingerprint[:], input.Name, input.YieldGrams))
@@ -172,7 +192,7 @@ func (s *Store) CreatePreparedBatch(ctx context.Context, account, operation stri
 		}
 
 		for index, ingredient := range input.Ingredients {
-			if _, err := debitStockLot(ctx, tx, account, ingredient); err != nil {
+			if _, err := debitStockLotForFood(ctx, tx, account, ingredient); err != nil {
 				return err
 			}
 			_, err := tx.Exec(ctx, `INSERT INTO prepared_batch_ingredients
