@@ -50,58 +50,66 @@ def target_id(receipt):
     return identifier
 
 
-def verify_checkpoint(receiver, checkpoint, original, original_target, results, hidden, history):
-    current = receiver.snapshot(deepcopy(results), deepcopy(hidden), deepcopy(history))
-    require_same(checkpoint, current, "Состояние получателя на контрольной точке изменилось.")
-    if receiver.read_original(original, original_target) is not None:
+def read_checkpoint(receiver, plan, first, hidden):
+    current = deepcopy(receiver.snapshot([deepcopy(first)], deepcopy(hidden), deepcopy(plan["history"])))
+    if receiver.read_original(plan["original"], target_id(first["meal"])) is not None:
         raise RehearsalError("Оригинал появился на контрольной точке до записи файла.")
+    return current
+
+
+def start_rehearsal(receiver, plan):
+    first = deepcopy(receiver.apply_chain(deepcopy(plan["chains"][0])))
+    first_id = target_id(first.get("meal") if isinstance(first, dict) else None)
+    hidden = deepcopy(receiver.apply_history(deepcopy(plan["history"])))
+    if first_id == target_id(hidden):
+        raise RehearsalError("Складской приём и скрытая история получили один UUID.")
+    return first, hidden, read_checkpoint(receiver, plan, first, hidden)
+
+
+def finish_rehearsal(receiver, plan, first, hidden, checkpoint, prepare):
+    chains, history, original = (plan[key] for key in ("chains", "history", "original"))
+    first_id = target_id(first["meal"])
+    hidden_id = target_id(hidden)
+
+    require_same(first, receiver.apply_chain(deepcopy(chains[0]), prior=deepcopy(first)),
+                 "Повтор первой цепочки изменил квитанцию.")
+    require_same(hidden, receiver.apply_history(deepcopy(history)), "Повтор изменил скрытую историю.")
+    require_same(checkpoint, read_checkpoint(receiver, plan, first, hidden),
+                 "Состояние получателя на контрольной точке изменилось.")
+
+    second = deepcopy(receiver.apply_chain(deepcopy(chains[1])))
+    second_id = target_id(second.get("meal") if isinstance(second, dict) else None)
+    if second_id in (first_id, hidden_id):
+        raise RehearsalError("Две исходные записи получили один UUID.")
+    results = [first, second]
+    stored = deepcopy(receiver.store_original(original, first_id))
+    if not isinstance(stored, dict) or not stored:
+        raise RehearsalError("Получатель не подтвердил запись оригинала.")
+    require_same(stored, receiver.read_original(original, first_id), "Записанный оригинал не совпал при чтении.")
+    final = deepcopy(receiver.snapshot(deepcopy(results), deepcopy(hidden), deepcopy(history)))
+
+    require_same(plan, prepare(), "Перед полным повтором подготовлен другой общий план.")
+    require_same(first, receiver.apply_chain(deepcopy(chains[0]), prior=deepcopy(first)),
+                 "Полный повтор изменил квитанцию первой цепочки.")
+    require_same(hidden, receiver.apply_history(deepcopy(history)), "Полный повтор изменил скрытую историю.")
+    require_same(second, receiver.apply_chain(deepcopy(chains[1]), prior=deepcopy(second)),
+                 "Полный повтор изменил квитанцию второй цепочки.")
+    require_same(stored, receiver.store_original(original, first_id), "Полный повтор изменил запись оригинала.")
+    require_same(stored, receiver.read_original(original, first_id), "После повтора оригинал изменился при чтении.")
+    require_same(final, receiver.snapshot(deepcopy(results), deepcopy(hidden), deepcopy(history)),
+                 "Полный повтор изменил итоговое состояние получателя.")
+    return {"checkpoint": checkpoint, "final": final, "chains": results, "history": hidden, "original": stored}
 
 
 def rehearse(prepare, open_receiver):
     """Prepare before opening the receiver, then check restart and exact replay."""
     plan = deepcopy(prepare())
     validate_plan(plan)
-    chains, history, original = (plan[key] for key in ("chains", "history", "original"))
 
     with open_receiver(deepcopy(plan)) as receiver:
-        first = deepcopy(receiver.apply_chain(deepcopy(chains[0])))
-        first_id = target_id(first.get("meal") if isinstance(first, dict) else None)
-        hidden = deepcopy(receiver.apply_history(deepcopy(history)))
-        hidden_id = target_id(hidden)
-        if first_id == hidden_id:
-            raise RehearsalError("Складской приём и скрытая история получили один UUID.")
-        checkpoint = deepcopy(receiver.snapshot([deepcopy(first)], deepcopy(hidden), deepcopy(history)))
-        if receiver.read_original(original, first_id) is not None:
-            raise RehearsalError("Оригинал появился на контрольной точке до записи файла.")
-
+        first, hidden, checkpoint = start_rehearsal(receiver, plan)
         receiver.restart()
-        verify_checkpoint(receiver, checkpoint, original, first_id, [first], hidden, history)
+        require_same(checkpoint, read_checkpoint(receiver, plan, first, hidden),
+                     "Состояние получателя на контрольной точке изменилось.")
         require_same(plan, prepare(), "После перезапуска подготовлен другой общий план.")
-        require_same(first, receiver.apply_chain(deepcopy(chains[0]), prior=deepcopy(first)),
-                     "Повтор первой цепочки изменил квитанцию.")
-        require_same(hidden, receiver.apply_history(deepcopy(history)), "Повтор изменил скрытую историю.")
-        verify_checkpoint(receiver, checkpoint, original, first_id, [first], hidden, history)
-
-        second = deepcopy(receiver.apply_chain(deepcopy(chains[1])))
-        second_id = target_id(second.get("meal") if isinstance(second, dict) else None)
-        if second_id in (first_id, hidden_id):
-            raise RehearsalError("Две исходные записи получили один UUID.")
-        results = [first, second]
-        stored = deepcopy(receiver.store_original(original, first_id))
-        if not isinstance(stored, dict) or not stored:
-            raise RehearsalError("Получатель не подтвердил запись оригинала.")
-        require_same(stored, receiver.read_original(original, first_id), "Записанный оригинал не совпал при чтении.")
-        final = deepcopy(receiver.snapshot(deepcopy(results), deepcopy(hidden), deepcopy(history)))
-
-        require_same(plan, prepare(), "Перед полным повтором подготовлен другой общий план.")
-        require_same(first, receiver.apply_chain(deepcopy(chains[0]), prior=deepcopy(first)),
-                     "Полный повтор изменил квитанцию первой цепочки.")
-        require_same(hidden, receiver.apply_history(deepcopy(history)), "Полный повтор изменил скрытую историю.")
-        require_same(second, receiver.apply_chain(deepcopy(chains[1]), prior=deepcopy(second)),
-                     "Полный повтор изменил квитанцию второй цепочки.")
-        require_same(stored, receiver.store_original(original, first_id), "Полный повтор изменил запись оригинала.")
-        require_same(stored, receiver.read_original(original, first_id), "После повтора оригинал изменился при чтении.")
-        require_same(final, receiver.snapshot(deepcopy(results), deepcopy(hidden), deepcopy(history)),
-                     "Полный повтор изменил итоговое состояние получателя.")
-
-    return {"checkpoint": checkpoint, "final": final, "chains": results, "history": hidden, "original": stored}
+        return finish_rehearsal(receiver, plan, first, hidden, checkpoint, prepare)
