@@ -70,7 +70,7 @@ const correctionErrors = {
   "invalid-request": "Сервер отклонил правку. Проверьте введённую массу.",
   "not-found": "Запись больше недоступна.",
   "operation-key-reused": "Этот ключ уже использован. Откройте запись заново.",
-  "prepared-portion": "Для этой записи можно изменить только долю готового блюда.",
+  "prepared-portion": "Правка готовой порции через этот экран пока недоступна.",
 };
 
 function updateMealFragment(mealId: string | null) {
