@@ -8,15 +8,20 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock
 from uuid import UUID
 
 from audit_prime_meals import AuditError, read_export
-from plan_meal_return import MAX_CURSOR, plan
+from plan_meal_return import MAX_CURSOR, UnsupportedMealTimeError, plan
+from rehearse_meal_return import RehearsalError, apply_return
 
 
 DAY = "2026-11-07"
 NEW_ID = "12345678-1234-4abc-8def-123456789abc"
 PRIVATE = "synthetic-private-name"
+LOCAL_INSTANT = DAY + "T01:05:00.654321+03:00"
+UTC_INSTANT = "2026-11-06T22:05:00.654321Z"
+DESTINATION_ID = "43215678-1234-4abc-8def-123456789abc"
 
 
 def packet():
@@ -37,6 +42,13 @@ def packet():
 
 def plan_document(source):
     return plan(read_export(StringIO(json.dumps(source))))
+
+
+def timed_packet():
+    source = packet()
+    source["create_request"]["consumed_at"] = LOCAL_INSTANT
+    source["after"]["meals"][0]["consumed_at"] = UTC_INSTANT
+    return source
 
 
 class MealReturnPlanTests(unittest.TestCase):
@@ -188,3 +200,88 @@ class MealReturnPlanTests(unittest.TestCase):
             self.assertEqual((result.returncode, result.stdout), (1, ""))
             self.assertTrue(result.stderr)
             self.assertNotIn(PRIVATE, result.stderr)
+
+
+class TimedMealReturnTests(unittest.TestCase):
+    def test_exact_timestamp_and_calendar_date_are_independent(self):
+        source = timed_packet()
+        original = deepcopy(source)
+        report, command = plan(source, recipient="lately")
+        self.assertEqual(source, original)
+        self.assertEqual(command["body"], {
+            "name": PRIVATE, "date": DAY, "grams": 135,
+            "protein_mg_per_100g": 2537, "consumed_at": UTC_INSTANT,
+        })
+        source["create_request"]["consumed_at"] = UTC_INSTANT
+        self.assertEqual(plan(source, recipient="lately"), (report, command))
+
+    def test_cli_requires_explicit_recipient_and_prints_no_private_fields(self):
+        script = Path(__file__).with_name("plan_meal_return.py")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "timed.json"
+            source = timed_packet()
+            path.write_text(json.dumps(source), encoding="utf-8")
+            command = [sys.executable, script, path]
+            refused = subprocess.run(command, capture_output=True, text=True, timeout=5)
+            self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+            self.assertIn("Архивный получатель", refused.stderr)
+            checked = subprocess.run([*command, "--recipient", "lately"], capture_output=True, text=True, timeout=5)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertEqual(json.loads(checked.stdout), plan(source, recipient="lately")[0])
+            for value in (PRIVATE, UTC_INSTANT, LOCAL_INSTANT, NEW_ID):
+                self.assertNotIn(value, refused.stderr + checked.stdout + checked.stderr)
+
+    def test_archive_has_no_write_path_for_exact_time(self):
+        for field in (None, "create_request", "snapshot"):
+            source = timed_packet()
+            if field == "create_request":
+                del source["create_request"]["consumed_at"]
+            elif field == "snapshot":
+                del source["after"]["meals"][0]["consumed_at"]
+            post = Mock()
+            with self.subTest(field=field), self.assertRaises(UnsupportedMealTimeError):
+                apply_return(source, post)
+            post.assert_not_called()
+
+    def test_incomplete_or_conflicting_source_stops_before_transport(self):
+        for changes in (
+            {"consumed_at": "2026-11-06T22:05:00.654322Z"},
+            {"consumed_at": "2026-11-06T22:05:00.6543219Z"},
+            {"consumed_at": "2026-11-06T22:05:00.654321"},
+            {"consumed_at": None},
+            {"date": "2026-11-06"},
+            {"stock_debit": None},
+        ):
+            source = timed_packet()
+            source["create_request"].update(changes)
+            post = Mock()
+            with self.subTest(changes=changes), self.assertRaises(AuditError):
+                apply_return(source, post, recipient="lately")
+            post.assert_not_called()
+        post = Mock()
+        with self.assertRaises(AuditError):
+            apply_return(timed_packet(), post, recipient="unknown")
+        post.assert_not_called()
+
+    def test_retry_uses_the_same_command_and_accepts_destination_id(self):
+        source = timed_packet()
+        _, command = plan(source, recipient="lately")
+        meal = {**source["after"]["meals"][0], "id": DESTINATION_ID, "recorded_at": DAY + "T18:00:00Z"}
+        post = Mock(side_effect=[TimeoutError("lost response"), (201, meal)])
+        with self.assertRaises(RehearsalError):
+            apply_return(source, post, recipient="lately")
+        self.assertEqual(apply_return(source, post, recipient="lately"), meal)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+        post.assert_called_with("/v1/meals", command["body"], command["idempotency_key"])
+
+    def test_response_must_confirm_exact_creation(self):
+        source = timed_packet()
+        for changes in (
+            {"consumed_at": "2026-11-06T22:05:00Z"}, {"consumed_at": None},
+            {"date": "2026-11-06"}, {"id": "invalid"}, {"revision": 2},
+            {"protein_mg": 0}, {"product_id": NEW_ID},
+        ):
+            meal = {**source["after"]["meals"][0], **changes}
+            with self.subTest(changes=changes), self.assertRaises(RehearsalError):
+                apply_return(source, Mock(return_value=(201, meal)), recipient="lately")

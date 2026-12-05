@@ -14,6 +14,7 @@ if __name__ == "__main__":
 
 from audit_prime_meals import AuditError, read_export_file
 from plan_prime_meals import MAX_GRAMS, MAX_PROTEIN_DENSITY, api_name
+from plan_stock_lot import parse_timestamp
 
 
 MAX_CURSOR = 2**63 - 1
@@ -22,8 +23,14 @@ MEAL_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 RECORDED_AT = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]{1,9})?Z")
 CREATE_FIELDS = {"name", "date", "grams"}
 SIMPLE_MEAL_FIELDS = CREATE_FIELDS | {"id", "recorded_at", "revision", "protein_mg_per_100g", "protein_mg"}
+ARCHIVE_RECIPIENT = "archive"
+LATELY_RECIPIENT = "lately"
 # UUIDv5 of urn:lately:meal-return:v1 in the standard URL namespace.
 RETURN_NAMESPACE = UUID("fea72c11-d78a-5694-bd5e-908a46c47a8d")
+
+
+class UnsupportedMealTimeError(AuditError):
+    """The archive cannot store an exact consumption instant for a simple meal."""
 
 
 def snapshot(value):
@@ -102,11 +109,13 @@ def validate_meal_id(identifier):
         raise AuditError("Нужен канонический UUID созданной записи.")
 
 
-def match_create_command(command, current, identifier):
-    if (not isinstance(command, dict) or not CREATE_FIELDS <= command.keys()
-            or command.keys() - CREATE_FIELDS - {"protein_mg_per_100g"}):
+def match_create_command(command, current, identifier, *, timed=False):
+    required = CREATE_FIELDS | {"consumed_at"} if timed else CREATE_FIELDS
+    fields = SIMPLE_MEAL_FIELDS | {"consumed_at"} if timed else SIMPLE_MEAL_FIELDS
+    if (not isinstance(command, dict) or not required <= command.keys()
+            or command.keys() - required - {"protein_mg_per_100g"}):
         raise AuditError("Для возврата нужна команда создания простой записи питания.")
-    if current.keys() != SIMPLE_MEAL_FIELDS:
+    if current.keys() != fields:
         raise AuditError("Снимок должен содержать простую запись с измеренной порцией.")
     name = api_name(command["name"])
     if name is None or name.strip() != name:
@@ -118,29 +127,41 @@ def match_create_command(command, current, identifier):
     density = command.get("protein_mg_per_100g")
     protein_mg = protein_from_density(grams, density)
     validate_recorded_at(current["recorded_at"])
-    expected = {
-        "id": identifier, "name": name, "date": day, "grams": grams, "revision": 1,
-        "recorded_at": current["recorded_at"], "protein_mg_per_100g": density, "protein_mg": protein_mg,
-    }
+    body = {"name": name, "date": day, "grams": grams, "protein_mg_per_100g": density}
+    expected = {**body, "id": identifier, "revision": 1, "recorded_at": current["recorded_at"], "protein_mg": protein_mg}
+    if timed:
+        stored_time = current["consumed_at"]
+        stored = parse_timestamp(stored_time, "Время приёма в сохранённой записи")
+        requested = parse_timestamp(command["consumed_at"], "Время приёма в команде")
+        if not stored_time.endswith("Z") or requested != stored:
+            raise AuditError("Точный момент в команде расходится со снимком в UTC.")
+        expected["consumed_at"] = stored_time
+        body["consumed_at"] = stored.isoformat().replace("+00:00", "Z")
     if not same_json(current, expected):
         raise AuditError("Команда создания, расчёт белка или первая ревизия расходятся со снимком.")
-    return name, day, grams, protein_mg
+    return body, protein_mg
 
 
-def plan_creation(identifier, current, command, stock_state):
+def plan_creation(identifier, current, command, stock_state, *, recipient=ARCHIVE_RECIPIENT):
+    if recipient not in (ARCHIVE_RECIPIENT, LATELY_RECIPIENT):
+        raise AuditError("Неизвестный получатель возврата записи.")
     if stock_state != {"status": "not_requested"}:
         raise AuditError("Для простой записи нужно подтверждение отсутствия складского списания.")
-    name, day, grams, protein_mg = match_create_command(command, current, identifier)
-    fields = {"food": name, "portion": f"{grams} г"}
-    if protein_mg is not None:
-        fields["protein_g"] = protein_mg / 1000
-    return grams, protein_mg, {
-        "body": {"date": day, "fields": fields},
-        "idempotency_key": str(uuid5(RETURN_NAMESPACE, identifier)),
-    }
+    timed = recipient == LATELY_RECIPIENT
+    has_requested_time = isinstance(command, dict) and "consumed_at" in command
+    if not timed and ("consumed_at" in current or has_requested_time):
+        raise UnsupportedMealTimeError("Архивный получатель не сохраняет точное время простого приёма.")
+    body, protein_mg = match_create_command(command, current, identifier, timed=timed)
+    grams = body["grams"]
+    if not timed:
+        fields = {"food": body["name"], "portion": f"{grams} г"}
+        if protein_mg is not None:
+            fields["protein_g"] = protein_mg / 1000
+        body = {"date": body["date"], "fields": fields}
+    return grams, protein_mg, {"body": body, "idempotency_key": str(uuid5(RETURN_NAMESPACE, identifier))}
 
 
-def plan(packet):
+def plan(packet, *, recipient=ARCHIVE_RECIPIENT):
     if not isinstance(packet, dict):
         raise AuditError("Нужен JSON-объект со снимками, командой и состоянием списания.")
     identifier = packet.get("created_meal_id")
@@ -155,6 +176,7 @@ def plan(packet):
         raise AuditError("Между снимками изменилась ранее сохранённая запись.")
     grams, protein_mg, command = plan_creation(
         identifier, after[identifier], packet.get("create_request"), packet.get("stock_state"),
+        recipient=recipient,
     )
     return {
         "schema_version": 1, "cursor_advance": 1, "unchanged_meals": len(before), "new_meals": 1,
@@ -165,9 +187,11 @@ def plan(packet):
 def main():
     parser = argparse.ArgumentParser(description="Проверить план возврата одной записи питания")
     parser.add_argument("path", type=Path, help="JSON-файл со снимками и командой создания")
+    parser.add_argument("--recipient", choices=(ARCHIVE_RECIPIENT, LATELY_RECIPIENT), default=ARCHIVE_RECIPIENT,
+                        help="формат получателя для проверки")
     options = parser.parse_args()
     try:
-        report, _ = plan(read_export_file(options.path))
+        report, _ = plan(read_export_file(options.path), recipient=options.recipient)
     except AuditError as error:
         print(error, file=sys.stderr)
         return 1
