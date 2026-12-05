@@ -2,12 +2,15 @@
 """Plan a rehearsal for simple PRIME meals using Lately's CreateMeal contract."""
 
 import argparse
+from datetime import datetime
 from fractions import Fraction
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
 import sys
+from unicodedata import category
+from urllib.parse import urlsplit
 from uuid import UUID
 
 if __name__ == "__main__":
@@ -20,6 +23,10 @@ MAX_GRAMS = 100_000
 MAX_PROTEIN_DENSITY = 100_000
 MAX_INT64 = 2**63 - 1
 WHOLE_GRAMS = re.compile(r"([0-9]+)(?:[.,]0+)?\s*[gг]", re.IGNORECASE)
+COMPOSITION_TIMESTAMP = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.[0-9]{1,9})?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 COMPOSITION_FIELDS = {"id", "product_id", "source_url", "recorded_at", "nutrients"}
 POINT_FIELDS = {"nutrient_code", "unit", "basis_unit", "basis_milli", "amount_milli", "source_url"}
 SOURCE_MACROS = {"energy": "calories", "protein": "protein_g", "fat": "fat_g", "carbohydrate": "carbs_g"}
@@ -101,18 +108,40 @@ def canonical_uuid(value):
     return identifier.int != 0 and str(identifier) == value
 
 
+def valid_composition_url(value):
+    if not isinstance(value, str) or any(char.isspace() or category(char) in ("Cc", "Cs") for char in value):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme in ("http", "https") and bool(url.hostname) and url.username is None
+                and "\\" not in url.netloc and (url.port is None or url.port > 0))
+    except ValueError:
+        return False
+
+
+def valid_composition_timestamp(value):
+    match = COMPOSITION_TIMESTAMP.fullmatch(value) if isinstance(value, str) else None
+    if match is None or match[2] == "-00:00":
+        return False
+    # Validate the calendar and clock without truncating the wire format to Python's microseconds.
+    try:
+        datetime.fromisoformat(match[1] + ("+00:00" if match[2] == "Z" else match[2]))
+    except ValueError:
+        return False
+    return True
+
+
 def composition_portion(version, grams):
     if (version is None or version.keys() != COMPOSITION_FIELDS
             or not canonical_uuid(version["id"]) or not canonical_uuid(version["product_id"])
-            or not isinstance(version["source_url"], str) or not version["source_url"]
-            or not isinstance(version["recorded_at"], str) or not version["recorded_at"]
+            or not valid_composition_url(version["source_url"]) or not valid_composition_timestamp(version["recorded_at"])
             or not isinstance(version["nutrients"], list)):
         return None
 
     amounts = {}
     for nutrient in version["nutrients"]:
         if (not isinstance(nutrient, dict) or nutrient.keys() - POINT_FIELDS
-                or ("source_url" in nutrient and not isinstance(nutrient["source_url"], str))):
+                or ("source_url" in nutrient and not valid_composition_url(nutrient["source_url"]))):
             return None
         code = nutrient.get("nutrient_code")
         field = SOURCE_MACROS.get(code) if isinstance(code, str) else None

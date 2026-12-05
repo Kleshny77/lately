@@ -218,6 +218,27 @@ class PrimeMealPlanTests(unittest.TestCase):
         self.assertEqual(candidates, [])
         self.assertEqual(report["excluded"]["linked_consumption"], 1)
 
+    def test_composition_metadata_requires_http_sources_and_timezone_timestamp(self):
+        source = export([record("a")], [detail("a", fat_g=0)])
+        fat = {**nutrient("fat", 0), "source_url": "http://example.test/label"}
+        version = {**composition(fat), "recorded_at": DAY + "T12:00:00.123456789Z"}
+        _, candidates = plan_document(source, composition_versions={"a": version})
+        self.assertEqual(len(candidates), 1)
+
+        invalid = [
+            {"recorded_at": value} for value in (
+                "not-a-timestamp", DAY + "T12:00:00", DAY + "T12:00:00+00:60", "2026-02-29T12:00:00Z",
+            )
+        ]
+        for value in ("not-a-url", "ftp://example.test/label", "https:///label", "https://user@example.test/label",
+                      "https://example.test/a b", "https://example.test/\u007f", "https://example.test/\tlabel"):
+            invalid.extend(({"source_url": value}, {"nutrients": [{**fat, "source_url": value}]}))
+        for changes in invalid:
+            with self.subTest(changes=changes):
+                report, candidates = plan_document(source, composition_versions={"a": {**version, **changes}})
+                self.assertEqual(candidates, [])
+                self.assertEqual(report["excluded"]["unsupported_nutrients"], 1)
+
     def test_cli_composition_json_is_read_only_and_aggregate_only(self):
         source = export([record(PRIVATE)], [detail(PRIVATE, fat_g=0)])
         version = composition(nutrient("fat", 0))
