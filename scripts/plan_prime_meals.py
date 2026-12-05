@@ -2,11 +2,13 @@
 """Plan a rehearsal for simple PRIME meals using Lately's CreateMeal contract."""
 
 import argparse
+from fractions import Fraction
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
 import sys
+from uuid import UUID
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -16,7 +18,13 @@ from audit_prime_meals import AuditError, export_tables, exported_meals, read_ex
 
 MAX_GRAMS = 100_000
 MAX_PROTEIN_DENSITY = 100_000
+MAX_INT64 = 2**63 - 1
 WHOLE_GRAMS = re.compile(r"([0-9]+)(?:[.,]0+)?\s*[gг]", re.IGNORECASE)
+COMPOSITION_FIELDS = {"id", "product_id", "source_url", "recorded_at", "nutrients"}
+POINT_FIELDS = {"nutrient_code", "unit", "basis_unit", "basis_milli", "amount_milli", "source_url"}
+SOURCE_MACROS = {"energy": "calories", "protein": "protein_g", "fat": "fat_g", "carbohydrate": "carbs_g"}
+MASS_UNIT_DIVISORS = {"g": 1, "mg": 1000, "ug": 1_000_000}
+INVALID_COMPOSITION_MAPPING = "Сопоставление составов должно быть JSON-объектом с версиями для записей из экспорта."
 # Python also trims U+001C–U+001F by default. Lately uses Go's strings.TrimSpace.
 GO_WHITESPACE = (
     " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
@@ -74,12 +82,69 @@ def exact_protein(grams, protein_g):
     # On a tie the lower density is closest and compatible with Go's half-up bound.
     if remainder * 2 > grams:
         density += 1
-    if density > MAX_PROTEIN_DENSITY or (grams * density + 50) // 100 != protein_mg:
+    if density > MAX_PROTEIN_DENSITY or measured_protein_mg(grams, density) != protein_mg:
         return None
     return density, protein_mg
 
 
-def meal_candidate(meal, consumed, enriched):
+def measured_protein_mg(grams, density):
+    return (grams * density + 50) // 100
+
+
+def canonical_uuid(value):
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        identifier = UUID(value)
+    except ValueError:
+        return False
+    return identifier.int != 0 and str(identifier) == value
+
+
+def composition_portion(version, grams):
+    if (version is None or version.keys() != COMPOSITION_FIELDS
+            or not canonical_uuid(version["id"]) or not canonical_uuid(version["product_id"])
+            or not isinstance(version["source_url"], str) or not version["source_url"]
+            or not isinstance(version["recorded_at"], str) or not version["recorded_at"]
+            or not isinstance(version["nutrients"], list)):
+        return None
+
+    amounts = {}
+    for nutrient in version["nutrients"]:
+        if (not isinstance(nutrient, dict) or nutrient.keys() - POINT_FIELDS
+                or ("source_url" in nutrient and not isinstance(nutrient["source_url"], str))):
+            return None
+        code = nutrient.get("nutrient_code")
+        field = SOURCE_MACROS.get(code) if isinstance(code, str) else None
+        if field is None or field in amounts:
+            return None
+        basis, amount, unit = nutrient.get("basis_milli"), nutrient.get("amount_milli"), nutrient.get("unit")
+        if (nutrient.get("basis_unit") != "g" or type(basis) is not int or not 1 <= basis <= MAX_INT64
+                or type(amount) is not int or not 0 <= amount <= MAX_INT64 or not isinstance(unit, str)):
+            return None
+        if code == "protein":
+            # The pinned version rounds to mg per 100 g before the meal rounds to mg per portion.
+            if basis != 100_000 or unit not in ("g", "mg"):
+                return None
+            milli_mg = amount * 1000 if unit == "g" else amount
+            if milli_mg > MAX_PROTEIN_DENSITY * 1000:
+                return None
+            density = (milli_mg + 500) // 1000
+            amounts[field] = Fraction(measured_protein_mg(grams, density), 1000)
+            continue
+
+        divisor = (1 if unit == "kcal" else None) if code == "energy" else MASS_UNIT_DIVISORS.get(unit)
+        if divisor is None:
+            return None
+        portion = Fraction(amount * grams, basis * divisor)
+        # CSV and calendar reports round these amounts to six places. Keep only exact values.
+        if 1_000_000 % portion.denominator:
+            return None
+        amounts[field] = portion
+    return amounts
+
+
+def meal_candidate(meal, consumed, enriched, composition_versions):
     if not meal.active:
         return None, "inactive"
     if meal.day is None:
@@ -92,30 +157,45 @@ def meal_candidate(meal, consumed, enriched):
     if grams is None:
         return None, "ambiguous_mass"
     if any(meal.nutrients[name] is not None for name in ("calories", "fat_g", "carbs_g")):
-        return None, "unsupported_nutrients"
+        version = composition_versions.get(meal.identifier)
+        amounts = composition_portion(version, grams)
+        if amounts is None or any(amounts.get(field) != value for field, value in meal.nutrients.items()):
+            return None, "unsupported_nutrients"
+        body_field = {"composition_version_id": version["id"]}
+        protein = amounts.get("protein_g")
+        protein_mg = int(protein * 1000) if protein is not None else None
+    else:
+        body_field = None
     name = api_name(meal.details.get("food"))
     if name is None:
         return None, "unsupported_name"
-    protein = exact_protein(grams, meal.nutrients["protein_g"])
-    if protein is None:
-        return None, "unrepresentable_protein"
-    density, protein_mg = protein
+    if body_field is None:
+        protein = exact_protein(grams, meal.nutrients["protein_g"])
+        if protein is None:
+            return None, "unrepresentable_protein"
+        density, protein_mg = protein
+        body_field = {"protein_mg_per_100g": density}
     try:
         source_id = meal.identifier.encode("utf-8")
     except UnicodeEncodeError:
         raise AuditError("Поле tables.records.id должно быть корректной строкой Unicode.") from None
     return {
-        "body": {"name": name, "date": meal.day, "grams": grams, "protein_mg_per_100g": density},
+        "body": {"name": name, "date": meal.day, "grams": grams, **body_field},
         "idempotency_key": "prime-meal-" + sha256(source_id).hexdigest(),
         "expected_protein_mg": protein_mg,
     }, None
 
 
-def plan(export):
-    """Return the aggregate report and non-public REST candidates from a parsed export."""
+def plan(export, *, composition_versions=None):
+    """Plan an import using optional saved owner GET responses keyed by source meal ID."""
     tables = export_tables(export)
     meals = sorted(exported_meals(tables), key=lambda meal: meal.identifier)
     meal_ids = {meal.identifier for meal in meals}
+    if composition_versions is None:
+        composition_versions = {}
+    if (not isinstance(composition_versions, dict)
+            or any(key not in meal_ids or not isinstance(version, dict) for key, version in composition_versions.items())):
+        raise AuditError(INVALID_COMPOSITION_MAPPING)
     consumed = linked_records(tables, "nutrition_consumptions", meal_ids, one_per_meal=True)
     enriched = linked_records(tables, "nutrition_meal_enrichments", meal_ids)
 
@@ -123,7 +203,7 @@ def plan(export):
     excluded = dict.fromkeys(EXCLUSION_REASONS, 0)
     days = {}
     for meal in meals:
-        candidate, reason = meal_candidate(meal, consumed, enriched)
+        candidate, reason = meal_candidate(meal, consumed, enriched, composition_versions)
         if reason is not None:
             excluded[reason] += 1
             continue
@@ -148,9 +228,14 @@ def plan(export):
 def main():
     parser = argparse.ArgumentParser(description="Спланировать репетицию переноса простых приёмов пищи из PRIME")
     parser.add_argument("path", type=Path, help="полный переносимый JSON-экспорт PRIME")
+    parser.add_argument("--composition-versions", type=Path, metavar="PATH",
+                        help="локальный JSON-объект с ответами API о версиях состава по ID исходных записей")
     options = parser.parse_args()
     try:
-        report, _ = plan(read_export_file(options.path))
+        composition_versions = {} if options.composition_versions is None else read_export_file(options.composition_versions)
+        if composition_versions is None:
+            raise AuditError(INVALID_COMPOSITION_MAPPING)
+        report, _ = plan(read_export_file(options.path), composition_versions=composition_versions)
     except AuditError as error:
         print(error, file=sys.stderr)
         return 1
