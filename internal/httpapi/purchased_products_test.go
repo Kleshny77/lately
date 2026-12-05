@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"lately/internal/nutrition"
+	"lately/internal/packagelabel"
 )
 
 const purchasedProductsPath = "/v1/products/from-purchases"
@@ -54,6 +55,12 @@ func TestPurchasedProductResolution(t *testing.T) {
 	gtin := &nutrition.ProductIdentity{GTIN: "036000291452"}
 	product := createProduct(owner, "Белые сладости", gtin)
 	purchasedVariant := &nutrition.ProductVariant{Brand: "Берёза", Name: "Зефир яблочный", PackageQuantityMilli: 200_000, PackageUnit: "g"}
+	if _, err := store.RecordPackageReading(t.Context(), owner, "verified-test-package", product.ID, nutrition.PackageReadingInput{
+		PackageRevision: "Тестовая этикетка", Identity: nutrition.ProductIdentity{GTIN: gtin.GTIN, Variant: purchasedVariant},
+		Panels: []packagelabel.Panel{{Side: "front", SourceURL: "https://example.test/label", Text: "Зефир яблочный 200 г"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	saveReceipt(owner, "1", past, "Зефир старая этикетка 300 г", gtin)
 	saveReceipt(owner, "2", past.Add(time.Hour), "ЗЕФИР ЯБЛОЧНЫЙ", &nutrition.ProductIdentity{GTIN: gtin.GTIN, Variant: purchasedVariant})
 	saveReceipt(owner, "3", past, "Зефир без связи", nil)
