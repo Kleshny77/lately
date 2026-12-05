@@ -2,14 +2,21 @@
 
 from hashlib import sha256
 import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 
+from audit_prime_meals import AuditError
 from test_audit_prime_meal_plan import DAY, PRIVATE, VERSION_ID, composition, detail, export, link, nutrient, plan_document, record
 
 
 MEAL = "fixture-meal"
 PACKAGE = "fixture-package"
 LABEL_URL = "https://example.test/fixture/ordinary-label"
+ORIGINAL_TIME = DAY + "T00:05:00.654321+02:00"
+CONFIRMED_UTC = "2026-10-31T22:05:00.654321Z"
 
 
 def encoded(value):
@@ -86,6 +93,22 @@ def update_embedded(row, column, values, index=None):
     item = data if index is None else data[index]
     item.update(values)
     row[column] = encoded(data)
+
+
+def timed_fixture(*, original=ORIGINAL_TIME, suffix=". Отчёты PRIME: Москва.", clock="01:05", with_protein_zero=False):
+    source, target = fixture(with_protein_zero=with_protein_zero)
+    tables = source["tables"]
+    tables["meal_time_evidence"] = []
+    row = tables["records"][0]
+    raw = json.loads(row["raw_json"])
+    note = "Время явно указано; исходная метка " + original + suffix
+    raw[1], raw[10] = clock, note
+    row.update(raw_date=DAY, raw_json=encoded(raw))
+    tables["meal_records"][0].update(meal_time=clock, note=note)
+    revision = digest([raw, True])
+    update_embedded(tables["packaging_bindings"][0], "payload_json", {"target_revision": revision})
+    tables["nutrition_meal_enrichments"][0]["record_revision"] = revision
+    return source, target
 
 
 class MealPackagingEvidenceTests(unittest.TestCase):
@@ -214,3 +237,92 @@ class MealPackagingEvidenceTests(unittest.TestCase):
         expected = plan_document(source)
         source["tables"]["packaging_bindings"] = [{"target_kind": "purchase_item", "target_id": "1", "version_id": PACKAGE}]
         self.assertEqual(plan_document(source), expected)
+
+
+class TimedMealPackagingTests(unittest.TestCase):
+    def test_exact_pinned_label_keeps_original_offset_and_moscow_day(self):
+        for suffix in (". Часовой пояс отчётов – Москва.", ". Отчёты PRIME: Москва."):
+            with self.subTest(suffix=suffix):
+                source, target = timed_fixture(suffix=suffix, with_protein_zero=True)
+                options = {"composition_versions": {MEAL: target}}
+                self.assertEqual(plan_document(source, **options)[1], [])
+                report, candidates = plan_document(source, **options, confirmed_consumed_at=CONFIRMED_UTC)
+                self.assertEqual(candidates, [{
+                    "body": {"name": PRIVATE, "date": DAY, "grams": 150, "composition_version_id": VERSION_ID,
+                             "consumed_at": ORIGINAL_TIME},
+                    "idempotency_key": "prime-meal-" + sha256(MEAL.encode()).hexdigest(), "expected_protein_mg": 0,
+                }])
+                self.assertEqual(report["days"][DAY], {"meal_count": 1, "meals_with_protein": 1, "known_protein_mg": 0})
+                self.assertEqual(plan_document(source, **options, confirmed_consumed_at=ORIGINAL_TIME), (report, candidates))
+
+    def test_explicit_note_only_in_projection_still_blocks_date_only_import(self):
+        source, target = fixture()
+        source["tables"]["meal_records"][0]["note"] = (
+            "Время явно указано; исходная метка " + ORIGINAL_TIME + ". Отчёты PRIME: Москва."
+        )
+        report, candidates = plan_document(source, composition_versions={MEAL: target})
+        self.assertEqual((candidates, report["excluded"]["unsupported_nutrients"]), ([], 1))
+
+    def test_disagreeing_or_inexact_time_does_not_fall_back_to_date_only(self):
+        for confirmed in ("2026-10-31T22:05:00.654322Z", "2026-10-30T22:05:00.654321Z"):
+            source, target = timed_fixture()
+            report, candidates = plan_document(source, composition_versions={MEAL: target}, confirmed_consumed_at=confirmed)
+            self.assertEqual((candidates, report["excluded"]["unsupported_nutrients"]), ([], 1))
+
+        variants = [fixture(), timed_fixture(original=ORIGINAL_TIME.replace("654321", "6543211")),
+                    timed_fixture(original=CONFIRMED_UTC.replace("Z", "-00:00")), timed_fixture(clock="00:05"),
+                    timed_fixture(suffix=". Время оценено.")]
+        variants[0][0]["tables"]["meal_time_evidence"] = []
+        for table, field, value in (("meal_records", "note", "Не та заметка"), ("meal_records", "meal_time", "01:06"),
+                                    ("records", "raw_date", "2026-10-31"), ("records", "source", "sheets")):
+            source, target = timed_fixture()
+            source["tables"][table][0][field] = value
+            variants.append((source, target))
+        for table, record_id in (("meal_time_evidence", MEAL), ("meal_time_evidence", "orphan"),
+                                 ("nutrition_wake_assignments", MEAL)):
+            source, target = timed_fixture()
+            source["tables"][table] = [{"record_id": record_id}]
+            variants.append((source, target))
+        for index, (source, target) in enumerate(variants):
+            with self.subTest(index=index):
+                report, candidates = plan_document(source, composition_versions={MEAL: target}, confirmed_consumed_at=CONFIRMED_UTC)
+                self.assertEqual((candidates, report["excluded"]["unsupported_nutrients"]), ([], 1))
+
+    def test_requires_exact_opt_in_timestamp_complete_time_table_and_one_meal(self):
+        source, target = timed_fixture()
+        for value in ("2026-10-31T22:05:00.6543211Z", "2026-10-31T22:05:00.654321", "2026-10-31T22:05:00.654321-00:00",
+                      "9999-12-30T22:05:00Z"):
+            with self.subTest(value=value), self.assertRaises(AuditError):
+                plan_document(source, composition_versions={MEAL: target}, confirmed_consumed_at=value)
+        for extra in (MEAL, "unrelated-meal"):
+            source, target = timed_fixture()
+            source["tables"]["records"].append(record(extra))
+            source["tables"]["meal_records"].append(detail(extra))
+            with self.subTest(extra=extra), self.assertRaises(AuditError):
+                plan_document(source, composition_versions={MEAL: target}, confirmed_consumed_at=CONFIRMED_UTC)
+        source, target = timed_fixture()
+        del source["tables"]["meal_time_evidence"]
+        with self.assertRaisesRegex(AuditError, "meal_time_evidence"):
+            plan_document(source, composition_versions={MEAL: target}, confirmed_consumed_at=CONFIRMED_UTC)
+
+        plain = export([record(MEAL)], [detail(MEAL, protein_g=1)])
+        plain["tables"]["meal_time_evidence"] = []
+        self.assertEqual(len(plan_document(plain)[1]), 1)
+        self.assertEqual(plan_document(plain, confirmed_consumed_at=CONFIRMED_UTC)[1], [])
+
+    def test_cli_prints_only_aggregates_for_opted_in_timed_meal(self):
+        source, target = timed_fixture()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "export.json"
+            mapping = Path(directory) / "versions.json"
+            path.write_text(encoded(source), encoding="utf-8")
+            mapping.write_text(encoded({MEAL: target}), encoding="utf-8")
+            command = [sys.executable, Path(__file__).with_name("plan_prime_meals.py"), path,
+                       "--composition-versions", mapping, "--confirmed-consumed-at"]
+            completed = subprocess.run(command + [CONFIRMED_UTC], capture_output=True, text=True, timeout=5)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(json.loads(completed.stdout)["candidate_meals"], 1)
+            refused = subprocess.run(command + ["private-invalid-timestamp"], capture_output=True, text=True, timeout=5)
+            self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+            for value in (PRIVATE, MEAL, VERSION_ID, ORIGINAL_TIME, CONFIRMED_UTC, "private-invalid-timestamp"):
+                self.assertNotIn(value, completed.stdout + completed.stderr + refused.stderr)

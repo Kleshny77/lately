@@ -2,7 +2,7 @@
 """Plan a rehearsal for simple PRIME meals using Lately's CreateMeal contract."""
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 from fractions import Fraction
 from hashlib import sha256
 import json
@@ -17,7 +17,7 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 from audit_prime_meals import AuditError, export_tables, exported_meals, read_export_file, row_id, table_rows
-from meal_packaging_evidence import MASS_UNIT_DIVISORS, NUTRIENT_CODE, SOURCE_MACROS, PackagingEvidence
+from meal_packaging_evidence import MASS_UNIT_DIVISORS, NUTRIENT_CODE, SOURCE_MACROS, PackagingEvidence, parse_confirmed_occurrence
 
 
 MAX_GRAMS = 100_000
@@ -183,7 +183,7 @@ def composition_portion(version, grams, *, source_url=None):
     return amounts
 
 
-def meal_candidate(meal, consumed, enriched, packaging, composition_versions):
+def meal_candidate(meal, consumed, enriched, packaging, composition_versions, confirmed_consumed_at):
     if not meal.active:
         return None, "inactive"
     if meal.day is None:
@@ -195,18 +195,21 @@ def meal_candidate(meal, consumed, enriched, packaging, composition_versions):
     packaged = bool(bindings) or any(row.get("source_kind") == "packaging" for row in enrichments)
     if enrichments and not packaged:
         return None, "enriched_meal"
+    if confirmed_consumed_at is not None and not packaged:
+        return None, "unsupported_nutrients"
     grams = whole_grams(meal.details.get("portion"))
     if grams is None:
         return None, "ambiguous_mass"
     if packaged or any(meal.nutrients[name] is not None for name in ("calories", "fat_g", "carbs_g")):
         version = composition_versions.get(meal.identifier)
+        consumed_at = None
         if packaged:
             if version is None or len(bindings) != 1 or len(enrichments) != 1:
                 return None, "unsupported_nutrients"
-            evidence = packaging.portion(meal, grams, bindings[0], enrichments[0])
+            evidence = packaging.portion(meal, grams, bindings[0], enrichments[0], confirmed_consumed_at=confirmed_consumed_at)
             if evidence is None:
                 return None, "unsupported_nutrients"
-            source_url, expected_amounts = evidence
+            source_url, expected_amounts, consumed_at = evidence
         else:
             source_url = None
             expected_amounts = {code: meal.nutrients[field] for code, field in SOURCE_MACROS.items()
@@ -215,6 +218,8 @@ def meal_candidate(meal, consumed, enriched, packaging, composition_versions):
         if amounts != expected_amounts:
             return None, "unsupported_nutrients"
         body_field = {"composition_version_id": version["id"]}
+        if consumed_at is not None:
+            body_field["consumed_at"] = consumed_at
         protein = amounts.get("protein")
         protein_mg = int(protein * 1000) if protein is not None else None
     else:
@@ -239,10 +244,17 @@ def meal_candidate(meal, consumed, enriched, packaging, composition_versions):
     }, None
 
 
-def plan(export, *, composition_versions=None):
-    """Plan an import using optional saved owner GET responses keyed by source meal ID."""
+def plan(export, *, composition_versions=None, confirmed_consumed_at=None):
+    """Plan an import from a complete export and optional saved composition and time evidence."""
     tables = export_tables(export)
     meals = sorted(exported_meals(tables), key=lambda meal: meal.identifier)
+    if confirmed_consumed_at is not None:
+        if len(meals) != 1:
+            raise AuditError("Для подтверждённого времени нужен экспорт с ровно одной записью питания.")
+        confirmed_consumed_at = parse_confirmed_occurrence(confirmed_consumed_at)
+        if confirmed_consumed_at > datetime.now(timezone.utc):
+            raise AuditError("Подтверждённое время приёма находится в будущем.")
+        table_rows(tables, "meal_time_evidence")
     meal_ids = {meal.identifier for meal in meals}
     if composition_versions is None:
         composition_versions = {}
@@ -251,13 +263,13 @@ def plan(export, *, composition_versions=None):
         raise AuditError(INVALID_COMPOSITION_MAPPING)
     consumed = linked_records(tables, "nutrition_consumptions", meal_ids, one_per_meal=True)
     enriched = linked_records(tables, "nutrition_meal_enrichments", meal_ids)
-    packaging = PackagingEvidence(tables)
+    packaging = PackagingEvidence(tables, check_occurrence=confirmed_consumed_at is not None)
 
     candidates = []
     excluded = dict.fromkeys(EXCLUSION_REASONS, 0)
     days = {}
     for meal in meals:
-        candidate, reason = meal_candidate(meal, consumed, enriched, packaging, composition_versions)
+        candidate, reason = meal_candidate(meal, consumed, enriched, packaging, composition_versions, confirmed_consumed_at)
         if reason is not None:
             excluded[reason] += 1
             continue
@@ -284,12 +296,14 @@ def main():
     parser.add_argument("path", type=Path, help="полный переносимый JSON-экспорт PRIME")
     parser.add_argument("--composition-versions", type=Path, metavar="PATH",
                         help="локальный JSON-объект с ответами API о версиях состава по ID исходных записей")
+    parser.add_argument("--confirmed-consumed-at", metavar="RFC3339", help="подтверждённое время единственного приёма с этикеткой")
     options = parser.parse_args()
     try:
         composition_versions = {} if options.composition_versions is None else read_export_file(options.composition_versions)
         if composition_versions is None:
             raise AuditError(INVALID_COMPOSITION_MAPPING)
-        report, _ = plan(read_export_file(options.path), composition_versions=composition_versions)
+        report, _ = plan(read_export_file(options.path), composition_versions=composition_versions,
+                         confirmed_consumed_at=options.confirmed_consumed_at)
     except AuditError as error:
         print(error, file=sys.stderr)
         return 1
