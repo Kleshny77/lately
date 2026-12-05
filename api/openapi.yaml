@@ -1676,13 +1676,14 @@ paths:
   /v1/prepared-batches/{id}/portions:
     post:
       operationId: createPreparedPortion
-      summary: Записать съеденную долю готового блюда
+      summary: Записать съеденную порцию готового блюда
       description: |
+        Отправьте съеденные граммы при известном выходе блюда или долю с её основанием.
         Доля отсчитывается от целой партии (`whole`) или её текущего остатка (`remaining`).
-        Ответ содержит съеденную долю от целой партии. При известном выходе блюда
-        масса округляется до грамма. Если выход неизвестен или результат округлился
-        до нуля, поле `grams` отсутствует. Повтор с теми же датой, базой и долей
-        для той же партии возвращает первоначальный результат 201.
+        Ответ содержит съеденную долю от целой партии. Для долевой записи при
+        известном выходе масса округляется до грамма. При неизвестном выходе или
+        округлении массы до нуля долевая запись возвращается без поля `grams`.
+        Повтор той же команды с исходным ключом возвращает первоначальный результат 201.
       parameters:
         - name: id
           in: path
@@ -1701,6 +1702,8 @@ paths:
                 value: {date: '2026-11-24', basis: whole, fraction: {numerator: 1, denominator: 5}}
               fromRemaining:
                 value: {date: '2026-11-24', basis: remaining, fraction: {numerator: 1, denominator: 2}}
+              fromGrams:
+                value: {date: '2026-11-24', grams: 75}
       responses:
         '201':
           description: Созданный приём пищи или сохранённый результат той же команды.
@@ -1726,7 +1729,7 @@ paths:
                   batch_id: 1190cba9-3056-4e65-93fd-b3509e21656d
                   fraction: {numerator: 2, denominator: 5}
         '400':
-          description: Некорректный ключ, тело запроса, дата, база или доля.
+          description: Некорректный ключ, тело запроса, дата, масса, основание доли или сама доля.
           content:
             application/json:
               schema:
@@ -1741,7 +1744,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/PreparedBatchNotFoundError'
         '409':
-          description: Ключ уже использован для другой команды, остатка недостаточно или точная дробь превышает предел.
+          description: Ключ уже использован, остатка недостаточно, точная дробь превышает предел или для взвешенной порции ещё неизвестен выход.
           content:
             application/json:
               schema:
@@ -1749,7 +1752,7 @@ paths:
                 required: [code]
                 additionalProperties: false
                 properties:
-                  code: {type: string, enum: [operation_id_reused, insufficient_prepared_batch, prepared_fraction_limit]}
+                  code: {type: string, enum: [operation_id_reused, insufficient_prepared_batch, prepared_fraction_limit, prepared_batch_yield_unknown]}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/meals:
@@ -2217,13 +2220,15 @@ paths:
       - $ref: '#/components/parameters/MealId'
     patch:
       operationId: correctPreparedPortion
-      summary: Исправить долю готового блюда
+      summary: Исправить порцию готового блюда
       description: |
         Исправляет тот же приём пищи и возвращает обновлённую версию. Для `whole`
         новая доля отсчитывается от целой партии. Для `remaining` она отсчитывается
-        от остатка партии после возврата старой доли этой записи.
-        Сервер пересчитывает массу и белок, сохраняя дату и время записи.
-        Повтор принятого запроса с эквивалентной дробью возвращает первоначальный результат.
+        от остатка партии после возврата старой доли этой записи. Новую съеденную
+        массу можно передать в `grams` при известном выходе партии.
+        Сервер пересчитывает вклад порции и сохраняет дату и время записи.
+        Повтор принятого запроса с исходным ключом и прежними граммами или
+        эквивалентной дробью возвращает первоначальный результат.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -2233,7 +2238,11 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CorrectPreparedPortion'
-            example: {revision: 1, basis: remaining, fraction: {numerator: 1, denominator: 2}}
+            examples:
+              fraction:
+                value: {revision: 1, basis: remaining, fraction: {numerator: 1, denominator: 2}}
+              weighed:
+                value: {revision: 1, grams: 125}
       responses:
         '200':
           description: Исправленный приём пищи или сохранённый результат той же команды.
@@ -2254,7 +2263,7 @@ paths:
                   batch_id: 1190cba9-3056-4e65-93fd-b3509e21656d
                   fraction: {numerator: 3, denominator: 10}
         '400':
-          description: Некорректный ключ, тело запроса, ревизия, база или доля.
+          description: Некорректный ключ, тело запроса, ревизия, масса, основание доли или сама доля.
           content:
             application/json:
               schema:
@@ -2267,7 +2276,8 @@ paths:
         '409':
           description: |
             Ключ уже использован, версия записи изменилась, у приёма нет доли,
-            доступного количества недостаточно или точная дробь выходит за предел представления.
+            доступного количества недостаточно, точная дробь выходит за предел
+            представления или для взвешенной порции ещё неизвестен выход.
             При конфликте версии ответ содержит `current` с актуальной записью.
           content:
             application/json:
@@ -2279,7 +2289,43 @@ paths:
                     required: [code]
                     additionalProperties: false
                     properties:
-                      code: {type: string, enum: [meal_has_no_prepared_portion, insufficient_prepared_batch, prepared_fraction_limit]}
+                      code: {type: string, enum: [meal_has_no_prepared_portion, insufficient_prepared_batch, prepared_fraction_limit, prepared_batch_yield_unknown]}
+        '500':
+          $ref: '#/components/responses/StorageError'
+  /v1/meals/{id}/prepared-nutrients:
+    parameters:
+      - $ref: '#/components/parameters/MealId'
+    get:
+      operationId: getPreparedPortionNutrients
+      summary: Прочитать сохранённый вклад порции готового блюда
+      responses:
+        '200':
+          description: Известные численные значения по текущей ревизии порции. Если известных значений нет, возвращается пустой массив.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreparedPortionNutrition'
+              example:
+                meal_id: 0e4694f6-7d0a-40f1-95d5-998c720d631d
+                revision: 1
+                nutrients:
+                  - {nutrient_code: energy, unit: kcal, amount: '102.6'}
+                  - {nutrient_code: vitamin_b12, unit: g, amount: '0.0000004'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/MealNotFound'
+        '409':
+          description: Приём пищи не связан с приготовленной партией.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: meal_has_no_prepared_portion}
+              example: {code: meal_has_no_prepared_portion}
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/meals/{id}/revisions:
@@ -5136,29 +5182,68 @@ components:
     PreparedPortionBasis:
       type: string
       enum: [whole, remaining]
-    CreatePreparedPortion:
+    PreparedPortionSize:
       type: object
-      required: [date, basis, fraction]
-      additionalProperties: false
       properties:
-        date:
-          $ref: '#/components/schemas/CalendarDate'
         basis:
           $ref: '#/components/schemas/PreparedPortionBasis'
         fraction:
           $ref: '#/components/schemas/PositivePreparedBatchFraction'
+        grams:
+          $ref: '#/components/schemas/PortionGrams'
+      oneOf:
+        - required: [basis, fraction]
+          not: {required: [grams]}
+        - required: [grams]
+          not:
+            anyOf:
+              - required: [basis]
+              - required: [fraction]
+    CreatePreparedPortion:
+      type: object
+      required: [date]
+      allOf:
+        - $ref: '#/components/schemas/PreparedPortionSize'
+      unevaluatedProperties: false
+      properties:
+        date:
+          $ref: '#/components/schemas/CalendarDate'
     CorrectPreparedPortion:
       type: object
-      required: [revision, basis, fraction]
-      additionalProperties: false
+      required: [revision]
+      allOf:
+        - $ref: '#/components/schemas/PreparedPortionSize'
+      unevaluatedProperties: false
       properties:
         revision:
           $ref: '#/components/schemas/Revision'
           maximum: 9007199254740990
-        basis:
-          $ref: '#/components/schemas/PreparedPortionBasis'
-        fraction:
-          $ref: '#/components/schemas/PositivePreparedBatchFraction'
+    PreparedPortionNutrition:
+      type: object
+      required: [meal_id, revision, nutrients]
+      additionalProperties: false
+      properties:
+        meal_id:
+          $ref: '#/components/schemas/MealId'
+        revision:
+          $ref: '#/components/schemas/Revision'
+          maximum: 9007199254740991
+        nutrients:
+          type: array
+          items:
+            type: object
+            required: [nutrient_code, unit, amount]
+            additionalProperties: false
+            properties:
+              nutrient_code: {type: string, pattern: '^[a-z][a-z0-9_]{0,63}$'}
+              unit:
+                type: string
+                enum: [kcal, g]
+                description: Ккал для энергии, граммы для остальных нутриентов, включая белок.
+              amount:
+                type: string
+                pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,12})?$'
+                description: Количество в указанной единице. Белок имеет точность до миллиграмма, энергия, жиры и углеводы – до шести знаков после точки, остальные нутриенты – до двенадцати. Концевые нули дробной части опускаются.
     PreparedPortion:
       type: object
       required: [batch_id, fraction]

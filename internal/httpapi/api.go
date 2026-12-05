@@ -72,6 +72,7 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 	mux.HandleFunc("DELETE /v1/meals/{id}", api.withSession(api.deleteMeal))
 	mux.HandleFunc("PATCH /v1/meals/{id}/portion", api.withSession(api.correctPortion))
 	mux.HandleFunc("PATCH /v1/meals/{id}/prepared-portion", api.withSession(api.correctPreparedPortion))
+	mux.HandleFunc("GET /v1/meals/{id}/prepared-nutrients", api.withSession(api.getPreparedPortionNutrients))
 	mux.HandleFunc("GET /v1/meals/{id}/revisions", api.withSession(api.getHistory))
 	mux.HandleFunc("GET /v1/meals/{id}/stock-debit", api.withSession(api.getMealStockDebit))
 	mux.HandleFunc("PUT /v1/meals/{id}/stock-debit", api.withSession(api.completeMealStockDebit))
@@ -203,6 +204,8 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusNotFound, apiError{Code: "stock_count_not_found"}
 	case errors.Is(err, nutrition.ErrPreparedBatchNotFound):
 		return http.StatusNotFound, apiError{Code: "prepared_batch_not_found"}
+	case errors.Is(err, nutrition.ErrPreparedBatchYieldUnknown):
+		return http.StatusConflict, apiError{Code: "prepared_batch_yield_unknown"}
 	case errors.Is(err, nutrition.ErrInsufficientPreparedBatch):
 		return http.StatusConflict, apiError{Code: "insufficient_prepared_batch"}
 	case errors.Is(err, nutrition.ErrPreparedFractionLimit):
