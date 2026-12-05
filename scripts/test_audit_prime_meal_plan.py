@@ -276,6 +276,7 @@ class PrimeMealPlanTests(unittest.TestCase):
             script = work / "plan_prime_meals.py"
             copyfile(scripts / script.name, script)
             copyfile(scripts / "audit_prime_meals.py", work / "audit_prime_meals.py")
+            copyfile(scripts / "meal_packaging_evidence.py", work / "meal_packaging_evidence.py")
             path = work / f"{PRIVATE}.json"
             original = json.dumps(source)
             path.write_text(original, encoding="utf-8")

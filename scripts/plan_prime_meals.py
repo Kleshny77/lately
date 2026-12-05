@@ -17,6 +17,7 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 from audit_prime_meals import AuditError, export_tables, exported_meals, read_export_file, row_id, table_rows
+from meal_packaging_evidence import MASS_UNIT_DIVISORS, NUTRIENT_CODE, SOURCE_MACROS, PackagingEvidence
 
 
 MAX_GRAMS = 100_000
@@ -29,8 +30,6 @@ COMPOSITION_TIMESTAMP = re.compile(
 )
 COMPOSITION_FIELDS = {"id", "product_id", "source_url", "recorded_at", "nutrients"}
 POINT_FIELDS = {"nutrient_code", "unit", "basis_unit", "basis_milli", "amount_milli", "source_url"}
-SOURCE_MACROS = {"energy": "calories", "protein": "protein_g", "fat": "fat_g", "carbohydrate": "carbs_g"}
-MASS_UNIT_DIVISORS = {"g": 1, "mg": 1000, "ug": 1_000_000}
 INVALID_COMPOSITION_MAPPING = "Сопоставление составов должно быть JSON-объектом с версиями для записей из экспорта."
 # Python also trims U+001C–U+001F by default. Lately uses Go's strings.TrimSpace.
 GO_WHITESPACE = (
@@ -45,7 +44,7 @@ EXCLUSION_REASONS = (
 
 def linked_records(tables, table, meal_ids, *, one_per_meal=False):
     row_ids = set()
-    linked = set()
+    linked = {}
     for row in table_rows(tables, table):
         identifier = row_id(row, table, "id")
         record_id = row_id(row, table, "record_id")
@@ -54,7 +53,7 @@ def linked_records(tables, table, meal_ids, *, one_per_meal=False):
         if record_id not in meal_ids:
             raise AuditError(f"Строка tables.{table} не связана с записью питания.")
         row_ids.add(identifier)
-        linked.add(record_id)
+        linked.setdefault(record_id, []).append(row)
     return linked
 
 
@@ -131,11 +130,12 @@ def valid_composition_timestamp(value):
     return True
 
 
-def composition_portion(version, grams):
+def composition_portion(version, grams, *, source_url=None):
     if (version is None or version.keys() != COMPOSITION_FIELDS
             or not canonical_uuid(version["id"]) or not canonical_uuid(version["product_id"])
             or not valid_composition_url(version["source_url"]) or not valid_composition_timestamp(version["recorded_at"])
-            or not isinstance(version["nutrients"], list)):
+            or not isinstance(version["nutrients"], list)
+            or (source_url is not None and version["source_url"] != source_url)):
         return None
 
     amounts = {}
@@ -143,9 +143,14 @@ def composition_portion(version, grams):
         if (not isinstance(nutrient, dict) or nutrient.keys() - POINT_FIELDS
                 or ("source_url" in nutrient and not valid_composition_url(nutrient["source_url"]))):
             return None
+        if source_url is not None and nutrient.get("source_url", source_url) != source_url:
+            return None
         code = nutrient.get("nutrient_code")
-        field = SOURCE_MACROS.get(code) if isinstance(code, str) else None
-        if field is None or field in amounts:
+        if not isinstance(code, str) or code in amounts:
+            return None
+        if code not in SOURCE_MACROS and (source_url is None or NUTRIENT_CODE.fullmatch(code) is None
+                or code == "carbohydrates" or code in SOURCE_MACROS.values()):
+            # A plural carbohydrate code in the receiver does not contribute to CSV carbohydrates.
             return None
         basis, amount, unit = nutrient.get("basis_milli"), nutrient.get("amount_milli"), nutrient.get("unit")
         if (nutrient.get("basis_unit") != "g" or type(basis) is not int or not 1 <= basis <= MAX_INT64
@@ -159,39 +164,58 @@ def composition_portion(version, grams):
             if milli_mg > MAX_PROTEIN_DENSITY * 1000:
                 return None
             density = (milli_mg + 500) // 1000
-            amounts[field] = Fraction(measured_protein_mg(grams, density), 1000)
+            portion = Fraction(measured_protein_mg(grams, density), 1000)
+            if source_url is not None and Fraction(milli_mg * grams, basis * 1000) != portion:
+                # The exact label cannot acquire or lose protein through the server's rounding.
+                return None
+            amounts[code] = portion
             continue
 
         divisor = (1 if unit == "kcal" else None) if code == "energy" else MASS_UNIT_DIVISORS.get(unit)
         if divisor is None:
             return None
         portion = Fraction(amount * grams, basis * divisor)
-        # CSV and calendar reports round these amounts to six places. Keep only exact values.
-        if 1_000_000 % portion.denominator:
+        # CSV applies six places to macros, while the calendar report allows twelve for other nutrients.
+        scale = 1_000_000 if code in SOURCE_MACROS else 1_000_000_000_000
+        if scale % portion.denominator:
             return None
-        amounts[field] = portion
+        amounts[code] = portion
     return amounts
 
 
-def meal_candidate(meal, consumed, enriched, composition_versions):
+def meal_candidate(meal, consumed, enriched, packaging, composition_versions):
     if not meal.active:
         return None, "inactive"
     if meal.day is None:
         return None, "undated"
     if meal.identifier in consumed:
         return None, "linked_consumption"
-    if meal.identifier in enriched:
+    enrichments = enriched.get(meal.identifier, ())
+    bindings = packaging.for_record(meal.identifier)
+    packaged = bool(bindings) or any(row.get("source_kind") == "packaging" for row in enrichments)
+    if enrichments and not packaged:
         return None, "enriched_meal"
     grams = whole_grams(meal.details.get("portion"))
     if grams is None:
         return None, "ambiguous_mass"
-    if any(meal.nutrients[name] is not None for name in ("calories", "fat_g", "carbs_g")):
+    if packaged or any(meal.nutrients[name] is not None for name in ("calories", "fat_g", "carbs_g")):
         version = composition_versions.get(meal.identifier)
-        amounts = composition_portion(version, grams)
-        if amounts is None or any(amounts.get(field) != value for field, value in meal.nutrients.items()):
+        if packaged:
+            if version is None or len(bindings) != 1 or len(enrichments) != 1:
+                return None, "unsupported_nutrients"
+            evidence = packaging.portion(meal, grams, bindings[0], enrichments[0])
+            if evidence is None:
+                return None, "unsupported_nutrients"
+            source_url, expected_amounts = evidence
+        else:
+            source_url = None
+            expected_amounts = {code: meal.nutrients[field] for code, field in SOURCE_MACROS.items()
+                                if meal.nutrients[field] is not None}
+        amounts = composition_portion(version, grams, source_url=source_url)
+        if amounts != expected_amounts:
             return None, "unsupported_nutrients"
         body_field = {"composition_version_id": version["id"]}
-        protein = amounts.get("protein_g")
+        protein = amounts.get("protein")
         protein_mg = int(protein * 1000) if protein is not None else None
     else:
         body_field = None
@@ -227,12 +251,13 @@ def plan(export, *, composition_versions=None):
         raise AuditError(INVALID_COMPOSITION_MAPPING)
     consumed = linked_records(tables, "nutrition_consumptions", meal_ids, one_per_meal=True)
     enriched = linked_records(tables, "nutrition_meal_enrichments", meal_ids)
+    packaging = PackagingEvidence(tables)
 
     candidates = []
     excluded = dict.fromkeys(EXCLUSION_REASONS, 0)
     days = {}
     for meal in meals:
-        candidate, reason = meal_candidate(meal, consumed, enriched, composition_versions)
+        candidate, reason = meal_candidate(meal, consumed, enriched, packaging, composition_versions)
         if reason is not None:
             excluded[reason] += 1
             continue
