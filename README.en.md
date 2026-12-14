@@ -19,3 +19,7 @@ The server uses Go and PostgreSQL. The web client uses React and TypeScript. The
 [Local setup and tests](docs/development.en.md)
 
 [Contributing](CONTRIBUTING.md)
+
+## License
+
+Lately's code and documentation are available under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for material covered by other terms.

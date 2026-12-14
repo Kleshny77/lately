@@ -19,3 +19,7 @@
 [Локальный запуск и проверки](docs/development.md)
 
 [Как помочь проекту](CONTRIBUTING.md)
+
+## Лицензия
+
+Код и документация Lately распространяются по [лицензии MIT](LICENSE). Условия для сторонних материалов указаны в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
