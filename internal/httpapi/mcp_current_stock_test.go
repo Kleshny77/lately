@@ -403,6 +403,19 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		if unchanged, err := store.StockLot(ctx, owner, oldLot.ID); err != nil || unchanged.RemainingQuantityMilli != 1000 {
 			t.Fatalf("read-only projections changed the original lot: %+v, %v", unchanged, err)
 		}
+		const alias = "Чековая позиция Б5"
+		aliased := receive(receipt(alias, old.Identity))
+		if _, err := pool.Exec(ctx, "UPDATE inventory_lots SET received_at=$1 WHERE id=$2", checkedAt.Add(-time.Hour), aliased.ID); err != nil {
+			t.Fatal(err)
+		}
+		count(alias, "piece", 1000, checkedAt.Add(-time.Minute))
+		expectCurrentInventory(t, request(rest, http.MethodGet, currentInventoryPath(alias, "piece"), "", ""),
+			"empty", new(int64(0)), new(int64(0)), nil, nil)
+		aliasStock := resolve(stock, alias, "counted_only")
+		if len(aliasStock.Candidates) != 0 || len(aliasStock.CountObservations) != 1 ||
+			aliasStock.CountObservations[0].Name != group {
+			t.Fatalf("the receipt alias resurrected an older count or lot: %+v", aliasStock)
+		}
 		fresh := manual(owner, "fresh-synthetic-grain", old, "piece", arrivalAt)
 		expectCurrentInventory(t, request(rest, http.MethodGet, currentInventoryPath(old.Name, "piece"), "", ""),
 			"calculated", new(int64(1000)), new(int64(1000)), new(int64(1000)), nil)
