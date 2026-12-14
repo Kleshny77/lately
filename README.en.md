@@ -17,3 +17,9 @@ Lately is in active development. You can explore the food history in a local dem
 The server uses Go and PostgreSQL. The web client uses React and TypeScript. The iOS and Android clients share Kotlin Multiplatform code and use SwiftUI and Jetpack Compose for their interfaces.
 
 [Local setup and tests](docs/development.en.md)
+
+[Contributing](CONTRIBUTING.md)
+
+## License
+
+Lately's code and documentation are available under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for material covered by other terms.
