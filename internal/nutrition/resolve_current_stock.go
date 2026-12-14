@@ -149,14 +149,16 @@ func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, 
 			if !evidence.shown {
 				continue
 			}
-			group := latestBroaderCount(counts, stockProductEvidence{lotName: evidence.count.Name},
-				evidence.count.QuantityUnit, time.Time{}, time.Time{})
-			if group != nil && group.CountedAt.After(evidence.count.CountedAt) {
-				continue
-			}
 			if len(result.CountObservations) == maxCurrentStockCounts {
 				result.HasMore = true
 				break
+			}
+			replaced, err := countSupersededByGroup(ctx, tx, account, evidence.count, counts)
+			if err != nil {
+				return err
+			}
+			if replaced {
+				continue
 			}
 			result.CountObservations = append(result.CountObservations, StockCountObservation(evidence.count))
 		}

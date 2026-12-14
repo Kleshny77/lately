@@ -276,7 +276,11 @@ func TestRefineStockMealBroadCountAndExplicitTime(t *testing.T) {
 		t.Fatalf("confirmed time may precede the lot's registration: %+v %v", refined, err)
 	}
 	f.expectInventory("Йогурт", "piece", "confirmed", 3000, 3000, &broad)
-	f.expectInventory(product.Name, "piece", "calculated", 2000, 2000, nil)
+	f.expectInventory(product.Name, "piece", "unknown", 0, 0, nil)
+	lot, err = f.store.StockLot(ctx, inventoryOwner, lot.ID)
+	if err != nil || lot.RemainingQuantityMilli != 2000 {
+		t.Fatalf("the confirmed meal must still debit the identified lot: %+v, %v", lot, err)
+	}
 }
 
 func TestRefineStockMealRejectedContextIsAtomic(t *testing.T) {
