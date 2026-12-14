@@ -53,6 +53,12 @@ func TestReceiptVarietiesSurviveUnassignedPhysicalCount(t *testing.T) {
 		if receipt.Items[index].Name != name || receipt.Items[index].ProductID == nil {
 			t.Fatalf("source variant lost: %+v", receipt.Items[index])
 		}
+		current := decode[nutrition.CurrentInventory](t, request(handler, http.MethodGet,
+			currentInventoryPath(name, "piece"), "", ""), http.StatusOK)
+		if current.RecipeAvailableMilli != nil && *current.RecipeAvailableMilli > 0 ||
+			current.MinQuantityMilli != nil && *current.MinQuantityMilli > 0 {
+			t.Fatalf("group count reintroduced the old quantity for %q: %+v", name, current)
+		}
 		path := purchasedProductsPath + "?q=" + url.QueryEscape(name)
 		result := decode[nutrition.PurchasedProductResolution](t, request(handler, http.MethodGet, path, "", ""), http.StatusOK)
 		if result.Status != "matched" || result.ProductID != *receipt.Items[index].ProductID {
