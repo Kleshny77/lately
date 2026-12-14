@@ -2,6 +2,7 @@ package nutrition
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"time"
 
@@ -9,18 +10,28 @@ import (
 )
 
 type CurrentStockResolution struct {
-	Status               string                    `json:"status"`
-	Candidates           []CurrentStockProduct     `json:"candidates"`
-	ExpiryChecks         []CurrentStockExpiryCheck `json:"expiry_checks,omitempty"`
-	ExpiryChecksHaveMore bool                      `json:"expiry_checks_have_more,omitempty"`
-	ExpiryAsOf           string                    `json:"expiry_as_of"`
-	HistoricalLots       []CurrentStockProduct     `json:"historical_lots,omitempty"`
-	HistoricalHasMore    bool                      `json:"historical_has_more,omitempty"`
-	CountObservations    []CurrentStockCount       `json:"count_observations"`
-	HasPurchaseHistory   bool                      `json:"has_purchase_history"`
-	HasMore              bool                      `json:"has_more"`
-	NeedsCheck           bool                      `json:"needs_check"`
-	NeedsPackagePhoto    bool                      `json:"-"`
+	Status                 string                    `json:"status"`
+	Candidates             []CurrentStockProduct     `json:"candidates"`
+	ExpiryChecks           []CurrentStockExpiryCheck `json:"expiry_checks,omitempty"`
+	ExpiryChecksHaveMore   bool                      `json:"expiry_checks_have_more,omitempty"`
+	ExpiryAsOf             string                    `json:"expiry_as_of"`
+	HistoricalLots         []CurrentStockProduct     `json:"historical_lots,omitempty"`
+	HistoricalHasMore      bool                      `json:"historical_has_more,omitempty"`
+	CountObservations      []CurrentStockCount       `json:"count_observations"`
+	HasPurchaseHistory     bool                      `json:"has_purchase_history"`
+	HasMore                bool                      `json:"has_more"`
+	NeedsCheck             bool                      `json:"needs_check"`
+	NeedsPackagePhoto      bool                      `json:"-"`
+	UnlinkedReceiptLots    []UnlinkedReceiptLot      `json:"-"`
+	HistoricalReceiptNames []string                  `json:"-"`
+}
+
+// UnlinkedReceiptLot carries the known physical quantity separately from
+// matched products. An available lot still may lack a verified product ID.
+type UnlinkedReceiptLot struct {
+	CurrentStockLot
+	Name    string
+	Variant *ProductVariant
 }
 
 type CurrentStockProduct struct {
@@ -134,14 +145,13 @@ func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, 
 		if err := collectCurrentStockLots(ctx, tx, account, search, counts, includeHistorical, &result); err != nil {
 			return err
 		}
-		if !result.HasPurchaseHistory {
-			result.HasPurchaseHistory, err = matchingPurchaseHistory(ctx, tx, account, search)
-			if err != nil {
-				return err
-			}
-		}
 		for _, evidence := range counts {
 			if !evidence.shown {
+				continue
+			}
+			group := latestBroaderCount(counts, stockProductEvidence{lotName: evidence.count.Name},
+				evidence.count.QuantityUnit, time.Time{}, time.Time{})
+			if group != nil && group.CountedAt.After(evidence.count.CountedAt) {
 				continue
 			}
 			if len(result.CountObservations) == maxCurrentStockCounts {
@@ -149,6 +159,14 @@ func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, 
 				break
 			}
 			result.CountObservations = append(result.CountObservations, StockCountObservation(evidence.count))
+		}
+		if !result.HasPurchaseHistory || len(result.CountObservations) > 0 {
+			found, names, err := matchingPurchaseHistory(ctx, tx, account, search, len(result.CountObservations) > 0)
+			if err != nil {
+				return err
+			}
+			result.HasPurchaseHistory = result.HasPurchaseHistory || found
+			result.HistoricalReceiptNames = names
 		}
 		return nil
 	})
@@ -249,11 +267,16 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 			}
 			continue
 		}
+		exact, possible := stockCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
 		if p.Identity == nil {
 			result.NeedsCheck = true
+			if quantity > 0 && !expired && !exact && !possible && len(result.UnlinkedReceiptLots) < maxCurrentStockLots {
+				result.UnlinkedReceiptLots = append(result.UnlinkedReceiptLots, UnlinkedReceiptLot{
+					CurrentStockLot: lot, Name: evidence.lotName, Variant: productVariant(evidence.receiptIdentity),
+				})
+			}
 			continue
 		}
-		exact, possible := stockCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
 		if exact || possible {
 			// A count is scoped to a label and unit. A broader matching label may
 			// cover this variant, but it can never identify the counted lot.
@@ -346,30 +369,44 @@ func stockCountCoverage(counts []stockCountEvidence, evidence stockProductEviden
 	return exact, possible
 }
 
-func matchingPurchaseHistory(ctx context.Context, tx pgx.Tx, account string, search purchasedProductQuery) (bool, error) {
-	rows, err := tx.Query(ctx, `SELECT COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity, i.name, i.identity
+func matchingPurchaseHistory(ctx context.Context, tx pgx.Tx, account string, search purchasedProductQuery, collectNames bool) (bool, []string, error) {
+	rows, err := tx.Query(ctx, `SELECT COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity, i.name, i.identity, true AS is_receipt
 		FROM food_receipt_items i
 		JOIN food_receipts r ON (r.account_id, r.id) = (i.account_id, i.receipt_id)
 		LEFT JOIN food_products p ON (p.account_id, p.id) = (i.account_id, i.product_id)
 		WHERE i.account_id = $1 AND r.purchased_at <= transaction_timestamp()
 		UNION ALL
-		SELECT p.id::text, p.name, p.identity, l.manual_name, NULL::jsonb
+		SELECT p.id::text, p.name, p.identity, l.manual_name, NULL::jsonb, false
 		FROM inventory_lots l
 		JOIN food_products p ON (p.account_id, p.id) = (l.account_id, l.manual_product_id)
-	WHERE l.account_id = $1 AND l.manual_purchased_at <= transaction_timestamp()`, account)
+		WHERE l.account_id = $1 AND l.manual_purchased_at <= transaction_timestamp()
+		ORDER BY 6 DESC, 4`, account)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer rows.Close()
+	found := false
+	var names []string
 	for rows.Next() {
 		var evidence stockProductEvidence
+		var receipt bool
 		p := &evidence.product
-		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity); err != nil {
-			return false, err
+		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity, &receipt); err != nil {
+			return false, nil, err
 		}
-		if evidence.matches(search) {
-			return true, nil
+		if !evidence.matches(search) {
+			continue
+		}
+		if !collectNames {
+			return true, nil, nil
+		}
+		found = true
+		if receipt && !slices.Contains(names, evidence.lotName) {
+			names = append(names, evidence.lotName)
+			if len(names) == maxCurrentStockProducts {
+				break
+			}
 		}
 	}
-	return false, rows.Err()
+	return found, names, rows.Err()
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -56,12 +58,35 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 			_, response := apiErrorResponse(err)
 			return nil, nutrition.CurrentStockResolution{}, mcpToolError(response)
 		}
+		var content []mcp.Content
 		if result.NeedsPackagePhoto {
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{
+			content = append(content, &mcp.TextContent{
 				Text: "The purchase is saved. The receipt and barcode do not yet identify a verified package. " +
 					"Do not substitute another package or lot. Only if the user wants a stock debit that needs this exact package, ask once for a photo of the label. " +
 					"For a stock or purchase lookup, report that the package is unverified and leave the purchase as saved.",
-			}}}, result, nil
+			})
+		}
+		if len(result.UnlinkedReceiptLots) > 0 {
+			var message strings.Builder
+			message.WriteString("Received receipt lots with a known recorded remainder (up to 10). These lots lack a confirmed product card. Report quantities as tracked receipt stock. Avoid selecting these lots for product-matched debits. All quantities, including package sizes, are in thousandths of the stated unit.")
+			for _, lot := range result.UnlinkedReceiptLots {
+				fmt.Fprintf(&message, "\n- %q: %s %s (expiry status %s)", lot.Name, lot.QuantityMilli, lot.QuantityUnit, lot.ExpiryStatus)
+				if lot.Variant != nil {
+					fmt.Fprintf(&message, ", package size %d %s", lot.Variant.PackageQuantityMilli, lot.Variant.PackageUnit)
+				}
+			}
+			content = append(content, &mcp.TextContent{Text: message.String()})
+		}
+		if len(result.HistoricalReceiptNames) > 0 {
+			var message strings.Builder
+			message.WriteString("Original matching receipt names (up to 5). Treat these as purchase history. The physical count is separate and does not assign a quantity to any receipt name.")
+			for _, name := range result.HistoricalReceiptNames {
+				fmt.Fprintf(&message, "\n- %q", name)
+			}
+			content = append(content, &mcp.TextContent{Text: message.String()})
+		}
+		if len(content) > 0 {
+			return &mcp.CallToolResult{Content: content}, result, nil
 		}
 		return nil, result, nil
 	})
