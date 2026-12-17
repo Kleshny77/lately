@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -302,6 +303,131 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("corrected lot should be available again: %+v", result)
 	}
 	expectMCPToolError(t, callMCPTool(t, stock, setExpiry, expiredArgs), apiError{Code: "stock_lot_expiry_conflict"})
+
+	{
+		const group = "Тестовая крупа"
+		pack := &nutrition.ProductVariant{Brand: "Вымышленная марка", Name: "Крупа золотистая", PackageQuantityMilli: 450_000, PackageUnit: "g"}
+		arrivalAt := time.Now().Add(-30 * time.Minute)
+		checkedAt := arrivalAt.Add(-time.Hour)
+		old := product(owner, group+" янтарная", pack.Brand, "Крупа янтарная", 400_000, "g")
+		oldLot := manual(owner, "older-synthetic-grain", old, "piece", checkedAt.Add(-time.Hour))
+		if _, err := pool.Exec(ctx, "UPDATE inventory_lots SET received_at=$1 WHERE id=$2", checkedAt.Add(-time.Hour), oldLot.ID); err != nil {
+			t.Fatal(err)
+		}
+		input := nutrition.CreateReceipt{
+			FiscalIdentity: nutrition.FiscalReceiptIdentity{FN: "77", FD: "1", FP: "3"},
+			PurchasedAt:    arrivalAt,
+			Items: []nutrition.ReceiptItem{
+				{Name: "Тестовая морковь весовая", QuantityMilli: 723_000, QuantityUnit: "g"},
+				{Name: group + " золотистая", QuantityMilli: 2000, QuantityUnit: "piece", Identity: &nutrition.ProductIdentity{Variant: pack}},
+				{Name: "Тестовые томаты в банке", QuantityMilli: 4000, QuantityUnit: "piece"},
+				{Name: "Тестовый заказ хлеба", QuantityMilli: 1000, QuantityUnit: "piece"},
+			},
+		}
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := decode[nutrition.Receipt](t, request(rest, http.MethodPost, "/v1/receipts", "", string(body)), http.StatusCreated)
+		if check.Items[1].ProductID != nil || !reflect.DeepEqual(check.Items[1].Identity.Variant, pack) {
+			t.Fatalf("receipt did not retain the unlinked variant: %+v", check.Items[1])
+		}
+		resolve(stock, group+" золотистая", "history_only")
+		count(old.Name, "piece", 1000, checkedAt.Add(-time.Minute))
+		count(group, "piece", 0, checkedAt)
+		groupReply := callMCPTool(t, stock, tool, map[string]any{"query": group})
+		var sawReceiptName bool
+		for _, content := range groupReply.Content {
+			if body, ok := content.(*mcp.TextContent); ok && strings.Contains(body.Text, "Original matching receipt names") {
+				sawReceiptName = strings.Contains(body.Text, check.Items[1].Name) && !strings.Contains(body.Text, old.Name)
+			}
+		}
+		if !sawReceiptName {
+			t.Fatalf("group count omitted the original receipt variant: %+v", groupReply.Content)
+		}
+		expectCurrentInventory(t, request(rest, http.MethodGet, currentInventoryPath(old.Name, "piece"), "", ""),
+			"empty", new(int64(0)), new(int64(0)), nil, nil)
+		older := resolve(stock, old.Name, "counted_only")
+		if len(older.Candidates) != 0 || len(older.CountObservations) != 1 || older.CountObservations[0].QuantityMilli != "0" {
+			t.Fatalf("old lot appeared after the count: %+v", older)
+		}
+		report := decodeStockMealTool[nutrition.StockBalanceExplanation](t, callMCPTool(t, stock,
+			"explain_current_stock", map[string]any{"name": old.Name, "quantity_unit": "piece"}))
+		if report.Status != "empty" || report.RecipeAvailableMilli != nil {
+			t.Fatalf("MCP balance offered old stock: %+v", report)
+		}
+		for position, item := range input.Items[:3] {
+			receiveBody := stockReceiptBody(check.ID, position+1)
+			lot := decode[nutrition.StockLot](t, request(rest, http.MethodPost, lotsPath, "", receiveBody), http.StatusCreated)
+			replay := decode[nutrition.StockLot](t, request(rest, http.MethodPost, lotsPath, "", receiveBody), http.StatusOK)
+			if replay.ID != lot.ID || replay.RemainingQuantityMilli != item.QuantityMilli {
+				t.Fatalf("receipt replay changed stock: first=%+v replay=%+v", lot, replay)
+			}
+			balance := decode[nutrition.CurrentInventory](t,
+				request(rest, http.MethodGet, currentInventoryPath(item.Name, item.QuantityUnit), "", ""), http.StatusOK)
+			quantity := &item.QuantityMilli
+			if balance.Status != "calculated" || balance.QuantityUnit != item.QuantityUnit ||
+				!reflect.DeepEqual(balance.MinQuantityMilli, quantity) ||
+				!reflect.DeepEqual(balance.MaxQuantityMilli, quantity) ||
+				!reflect.DeepEqual(balance.RecipeAvailableMilli, quantity) {
+				t.Fatalf("fresh receipt was not available: %+v", balance)
+			}
+			reply := callMCPTool(t, stock, tool, map[string]any{"query": item.Name})
+			found := decodeStockMealTool[nutrition.CurrentStockResolution](t, reply)
+			if len(found.Candidates) != 0 || !found.NeedsCheck || len(reply.Content) == 0 {
+				t.Fatalf("expected known physical quantity separately from product candidates: %+v", reply)
+			}
+			receiptText, ok := reply.Content[0].(*mcp.TextContent)
+			if !ok || !strings.Contains(receiptText.Text, item.Name) ||
+				!strings.Contains(receiptText.Text, strconv.FormatInt(item.QuantityMilli, 10)+" "+item.QuantityUnit) ||
+				position == 1 && !strings.Contains(receiptText.Text, "450000 g") {
+				t.Fatalf("missing receipt evidence for %q: %+v", item.Name, reply.Content)
+			}
+			if _, _, err := store.AdjustStockLot(ctx, owner, "finish-receipt-line-"+strconv.Itoa(position), lot.ID,
+				nutrition.AdjustStockLot{QuantityMilli: item.QuantityMilli, QuantityUnit: item.QuantityUnit}); err != nil {
+				t.Fatal(err)
+			}
+			finished := callMCPTool(t, stock, tool, map[string]any{"query": item.Name})
+			if decoded := decodeStockMealTool[nutrition.CurrentStockResolution](t, finished); len(decoded.Candidates) != 0 {
+				t.Fatalf("empty lot appeared after depletion: %+v", decoded)
+			}
+			for _, content := range finished.Content {
+				if body, ok := content.(*mcp.TextContent); ok && strings.Contains(body.Text, item.Name) {
+					t.Fatalf("empty lot still appears in receipt stock: %s", body.Text)
+				}
+			}
+		}
+		resolve(stock, input.Items[3].Name, "history_only")
+		expectCurrentInventory(t, request(rest, http.MethodGet, currentInventoryPath(input.Items[3].Name, "piece"), "", ""),
+			"unknown", nil, nil, nil, nil)
+		if unchanged, err := store.StockLot(ctx, owner, oldLot.ID); err != nil || unchanged.RemainingQuantityMilli != 1000 {
+			t.Fatalf("read-only projections changed the original lot: %+v, %v", unchanged, err)
+		}
+		const alias = "Чековая позиция Б5"
+		aliased := receive(receipt(alias, old.Identity))
+		if _, err := pool.Exec(ctx, "UPDATE inventory_lots SET received_at=$1 WHERE id=$2", checkedAt.Add(-time.Hour), aliased.ID); err != nil {
+			t.Fatal(err)
+		}
+		count(alias, "piece", 1000, checkedAt.Add(-time.Minute))
+		expectCurrentInventory(t, request(rest, http.MethodGet, currentInventoryPath(alias, "piece"), "", ""),
+			"empty", new(int64(0)), new(int64(0)), nil, nil)
+		aliasStock := resolve(stock, alias, "counted_only")
+		if len(aliasStock.Candidates) != 0 || len(aliasStock.CountObservations) != 1 ||
+			aliasStock.CountObservations[0].Name != group {
+			t.Fatalf("the receipt alias resurrected an older count or lot: %+v", aliasStock)
+		}
+		fresh := manual(owner, "fresh-synthetic-grain", old, "piece", arrivalAt)
+		expectCurrentInventory(t, request(rest, http.MethodGet, currentInventoryPath(old.Name, "piece"), "", ""),
+			"calculated", new(int64(1000)), new(int64(1000)), new(int64(1000)), nil)
+		late := manual(owner, "late-synthetic-grain", old, "piece", checkedAt.Add(-time.Hour))
+		expectCurrentInventory(t, request(rest, http.MethodGet, currentInventoryPath(old.Name, "piece"), "", ""),
+			"unknown", nil, nil, nil, nil)
+		after := resolve(stock, old.Name, "matched")
+		if len(after.Candidates) != 1 || len(after.Candidates[0].Lots) != 1 ||
+			after.Candidates[0].Lots[0].LotID != fresh.ID || after.Candidates[0].Lots[0].LotID == late.ID {
+			t.Fatalf("only the unambiguously fresh lot should be returned: %+v", after)
+		}
+	}
 
 	if _, err := grants.Set(ctx, owner, originalBinding, []string{mcpauth.ScopeRead}); err != nil {
 		t.Fatal(err)
