@@ -100,6 +100,15 @@ func refineStockMeal(ctx context.Context, tx pgx.Tx, account, id string, input R
 	if current.Revision != input.Revision {
 		return RefinedStockMeal{}, VersionConflict{Current: current}
 	}
+	var hasComponents bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM meal_component_stock WHERE account_id=$1 AND meal_id=$2)`,
+		account, id).Scan(&hasComponents)
+	if err != nil {
+		return RefinedStockMeal{}, err
+	}
+	if hasComponents {
+		return RefinedStockMeal{}, ErrStockDebitNotPending
+	}
 	sameProduct := current.ProductID != nil && *current.ProductID == input.ProductID
 	if input.ReplaceExisting && current.ProductID == nil && current.CompositionVersionID != nil {
 		err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_product_composition_versions

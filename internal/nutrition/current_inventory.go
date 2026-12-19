@@ -50,6 +50,11 @@ const inventoryLotsQuery = `WITH lots AS (
 		WHERE $3::timestamptz IS NOT NULL AND d.account_id = $1 AND d.lot_id = l.id
 			AND (d.restored_at IS NULL OR d.time_count_id IS NOT NULL)
 			AND (d.spent_not_after IS NOT NULL OR d.debited_at > $3::timestamptz)
+		UNION ALL
+		SELECT c.lot_id, c.quantity_milli, c.spent_not_before, true, c.spent_not_after,
+			c.spent_not_before > $3::timestamptz, c.spent_not_after <= $3::timestamptz
+		FROM meal_component_stock c
+		WHERE $3::timestamptz IS NOT NULL AND c.account_id = $1 AND c.lot_id = l.id AND c.restored_at IS NULL
 	) d ON true
 	GROUP BY d.lot_id
 ), adjustments AS (
