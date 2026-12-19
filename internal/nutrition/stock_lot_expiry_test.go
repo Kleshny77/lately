@@ -130,8 +130,8 @@ func TestUpgradeStockLotExpiryFromVersionThirty(t *testing.T) {
 	var projected string
 	var expiryUnset bool
 	err := pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
-		jsonb_agg(to_jsonb(l) - 'expires_on' ORDER BY to_jsonb(l) - 'expires_on')::text,
-		bool_and(expires_on IS NULL) FROM inventory_lots l`).Scan(&version, &projected, &expiryUnset)
+		jsonb_agg(to_jsonb(l) - ARRAY['expires_on', 'bundle_parent_lot_id', 'finished_at'] ORDER BY to_jsonb(l) - ARRAY['expires_on', 'bundle_parent_lot_id', 'finished_at'])::text,
+		bool_and(expires_on IS NULL AND bundle_parent_lot_id IS NULL AND finished_at IS NULL) FROM inventory_lots l`).Scan(&version, &projected, &expiryUnset)
 	if err != nil || version != latestNutritionTestSchema || !expiryUnset {
 		t.Fatalf("migrated expiry should be absent, version=%d, error=%v", version, err)
 	}

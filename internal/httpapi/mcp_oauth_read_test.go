@@ -124,7 +124,7 @@ func TestReadOneMealThroughOAuthMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Tools) != 1 || list.Tools[0].Name != "correct_meal_portion" {
+	if len(list.Tools) != 2 || list.Tools[0].Name != "correct_meal_portion" || list.Tools[1].Name != recordPieceMealTool {
 		t.Fatalf("unexpected write-only tools: %+v", list.Tools)
 	}
 	expectMCPToolUnavailable(t, writeClient, "get_meal", args)

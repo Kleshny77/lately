@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 40
+const latestNutritionTestSchema = 41
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -70,7 +70,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, replaceMealStockDebitSchema,
 		mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema, preparedPortionNutrientsSchema,
-		mcpRepeatCookingGrantSchema,
+		mcpRepeatCookingGrantSchema, nutrientConfirmationSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -540,7 +540,7 @@ func createReceiptBeforeNutrientSearch(ctx context.Context, store *Store, accoun
 	return receipt, created, err
 }
 
-const historicalReceiptStockLotColumns = stockLotBaseColumns + `, NULL::text, NULL::text, NULL::timestamptz, NULL::date`
+const historicalReceiptStockLotColumns = stockLotBaseColumns + `, NULL::text, NULL::text, NULL::timestamptz, NULL::date, NULL::text, NULL::timestamptz`
 
 func receiveStockLotBeforeNutrientSearch(ctx context.Context, store *Store, account string, input ReceiveStockLot) (StockLot, bool, error) {
 	var lot StockLot

@@ -35,7 +35,15 @@ type StockLot struct {
 	QuantityUnit           string               `json:"quantity_unit"`
 	ReceivedAt             time.Time            `json:"received_at"`
 	ManualPurchase         *ManualStockPurchase `json:"manual_purchase,omitempty"`
+	BundleParentLotID      *string              `json:"bundle_parent_lot_id,omitempty"`
+	BundleComponent        *StockLotComponent   `json:"bundle_component,omitempty"`
+	FinishedAt             *time.Time           `json:"finished_at,omitempty"`
 	ExpiresOn              *string              `json:"expires_on,omitempty"`
+}
+
+type StockLotComponent struct {
+	ProductID string `json:"product_id"`
+	Name      string `json:"name"`
 }
 
 type StockDebit struct {
@@ -56,14 +64,14 @@ func (debit StockDebit) validate(fieldPrefix string) error {
 
 const stockLotBaseColumns = `id::text, COALESCE(receipt_id::text, ''), COALESCE(item_position, 0),
 	received_quantity_milli, remaining_quantity_milli, quantity_unit, received_at`
-const stockLotColumns = stockLotBaseColumns + `, manual_product_id::text, manual_name, manual_purchased_at, expires_on`
+const stockLotColumns = stockLotBaseColumns + `, manual_product_id::text, manual_name, manual_purchased_at, expires_on, bundle_parent_lot_id::text, finished_at`
 
 func readStockLot(row pgx.Row) (StockLot, error) {
 	var lot StockLot
 	var manualProductID, manualName *string
 	var manualPurchasedAt, expiresOn *time.Time
 	err := row.Scan(&lot.ID, &lot.ReceiptID, &lot.ItemPosition, &lot.ReceivedQuantityMilli,
-		&lot.RemainingQuantityMilli, &lot.QuantityUnit, &lot.ReceivedAt, &manualProductID, &manualName, &manualPurchasedAt, &expiresOn)
+		&lot.RemainingQuantityMilli, &lot.QuantityUnit, &lot.ReceivedAt, &manualProductID, &manualName, &manualPurchasedAt, &expiresOn, &lot.BundleParentLotID, &lot.FinishedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return StockLot{}, ErrStockLotNotFound
 	}
@@ -71,8 +79,13 @@ func readStockLot(row pgx.Row) (StockLot, error) {
 		return StockLot{}, err
 	}
 	lot.ReceivedAt = lot.ReceivedAt.UTC()
-	if manualProductID != nil {
+	if lot.BundleParentLotID != nil {
+		lot.BundleComponent = &StockLotComponent{ProductID: *manualProductID, Name: *manualName}
+	} else if manualProductID != nil {
 		lot.ManualPurchase = &ManualStockPurchase{ProductID: *manualProductID, Name: *manualName, PurchasedAt: manualPurchasedAt.UTC()}
+	}
+	if lot.FinishedAt != nil {
+		lot.FinishedAt = new(lot.FinishedAt.UTC())
 	}
 	if expiresOn != nil {
 		lot.ExpiresOn = new(expiresOn.Format(time.DateOnly))
@@ -228,8 +241,9 @@ func restoreStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string) e
 	}
 	// The subtraction in the guard keeps the subsequent addition within the
 	// original received quantity, even if that quantity is the bigint maximum.
-	tag, err := tx.Exec(ctx, `UPDATE inventory_lots SET remaining_quantity_milli = remaining_quantity_milli + $3
-		WHERE account_id = $1 AND id = $2 AND remaining_quantity_milli <= received_quantity_milli - $3`,
+	tag, err := tx.Exec(ctx, `UPDATE inventory_lots SET remaining_quantity_milli = CASE
+		WHEN finished_at IS NULL THEN remaining_quantity_milli + $3 ELSE remaining_quantity_milli END
+		WHERE account_id = $1 AND id = $2 AND (finished_at IS NOT NULL OR remaining_quantity_milli <= received_quantity_milli - $3)`,
 		account, lotID, quantity)
 	if err != nil {
 		return err
