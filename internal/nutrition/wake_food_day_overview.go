@@ -99,16 +99,21 @@ func summarizeWakeFoodDay(ctx context.Context, db mealQueryer, account, date str
 	return result, nil
 }
 
+// Match PRIME's freshness limit for a meal whose wake period has no confirmed end.
+const maxWakeFoodDayAge = 48 * time.Hour
+
 type confirmedWakeWindow struct {
-	previousDate string
-	previous     FoodDayWake
-	following    FoodDayWake
-	start        time.Time
-	from         time.Time
+	previousDate  string
+	previous      FoodDayWake
+	following     FoodDayWake
+	start         time.Time
+	from          time.Time
+	hasLaterNight bool
 }
 
 func readWakeFoodDayWindows(ctx context.Context, db mealRowsQueryer, account string) ([]confirmedWakeWindow, error) {
-	rows, err := db.Query(ctx, `SELECT to_char(food_date, 'YYYY-MM-DD'), starts_at, wakes_at
+	rows, err := db.Query(ctx, `SELECT to_char(food_date, 'YYYY-MM-DD'), starts_at, wakes_at,
+		food_date < (SELECT max(food_date) FROM food_day_nights WHERE account_id=$1)
 		FROM food_day_nights WHERE account_id=$1 AND wakes_at IS NOT NULL ORDER BY food_date`, account)
 	if err != nil {
 		return nil, err
@@ -119,7 +124,8 @@ func readWakeFoodDayWindows(ctx context.Context, db mealRowsQueryer, account str
 	for rows.Next() {
 		var wake FoodDayWake
 		var start time.Time
-		if err := rows.Scan(&wake.Date, &start, &wake.At); err != nil {
+		var hasLaterNight bool
+		if err := rows.Scan(&wake.Date, &start, &wake.At, &hasLaterNight); err != nil {
 			return nil, err
 		}
 		date, err := parseWakeFoodDayDate(wake.Date)
@@ -127,7 +133,7 @@ func readWakeFoodDayWindows(ctx context.Context, db mealRowsQueryer, account str
 			return nil, err
 		}
 		wake.At, start = wake.At.UTC(), start.UTC()
-		window := confirmedWakeWindow{following: wake, start: start, from: start}
+		window := confirmedWakeWindow{following: wake, start: start, from: start, hasLaterNight: hasLaterNight}
 		if previousDay := date.AddDate(0, 0, -1); previousDay.Year() > 0 {
 			window.previousDate = previousDay.Format(time.DateOnly)
 			if last.Date == window.previousDate && !last.At.After(start) {
@@ -139,11 +145,27 @@ func readWakeFoodDayWindows(ctx context.Context, db mealRowsQueryer, account str
 	return windows, rows.Err()
 }
 
+// Extend only the latest confirmed wake. Historical gaps, including
+// a withdrawn middle night, retain the account's fallback rules.
+func openWakeFoodDay(windows []confirmedWakeWindow) (FoodDayWake, time.Time) {
+	// A later withdrawn night must not reopen an older wake.
+	if len(windows) == 0 || windows[len(windows)-1].hasLaterNight {
+		return FoodDayWake{}, time.Time{}
+	}
+	last := windows[len(windows)-1].following
+	for _, earlier := range windows[:len(windows)-1] {
+		if !last.At.After(earlier.following.At) {
+			return FoodDayWake{}, time.Time{}
+		}
+	}
+	return last, last.At.Add(maxWakeFoodDayAge)
+}
+
 func selectWakeFoodDayMeals(ctx context.Context, db mealRowsQueryer, account, date string, day time.Time,
 	windows []confirmedWakeWindow, fallback *FoodDayBoundaryRule,
 ) ([]pgtype.UUID, map[string]WakeFoodDayMeal, error) {
-	// A resolved meal can reach this date from either adjacent night. Raw-date candidates also
-	// include ties and fallbacks, including meals whose actual time lies far from their raw date.
+	// Include adjacent nights and meals after a wake whose next night is still unknown. Raw-date
+	// candidates retain ties and fallbacks, including meals whose time is far from their raw date.
 	var lower, upper *time.Time
 	for _, window := range windows {
 		if window.following.Date == date || window.previousDate == date {
@@ -154,6 +176,9 @@ func selectWakeFoodDayMeals(ctx context.Context, db mealRowsQueryer, account, da
 				upper = new(window.following.At)
 			}
 		}
+	}
+	if wake, until := openWakeFoodDay(windows); wake.Date == date && (upper == nil || until.After(*upper)) {
+		upper = new(until)
 	}
 	var fallbackStart, fallbackEnd *time.Time
 	if fallback != nil {
@@ -233,6 +258,9 @@ func projectWakeFoodDayMeal(meal Meal, windows []confirmedWakeWindow, fallback *
 	}
 	if selected != "" {
 		return selected, WakeFoodDayConfirmedWake
+	}
+	if wake, until := openWakeFoodDay(windows); wake.Date != "" && at.After(wake.At) && !at.After(until) {
+		return wake.Date, WakeFoodDayConfirmedWake
 	}
 	return fallbackWakeFoodDayMeal(meal, fallback)
 }
