@@ -137,6 +137,9 @@ var mcpRepeatCookingGrantSchema string
 //go:embed schema_nutrient_confirmation.sql
 var nutrientConfirmationSchema string
 
+//go:embed schema_component_stock_meals.sql
+var componentStockMealsSchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -233,7 +236,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema,
 			replaceMealStockDebitSchema, mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema,
-			preparedPortionNutrientsSchema, mcpRepeatCookingGrantSchema, nutrientConfirmationSchema,
+			preparedPortionNutrientsSchema, mcpRepeatCookingGrantSchema, nutrientConfirmationSchema, componentStockMealsSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -406,22 +409,9 @@ func (s *Store) createMeal(ctx context.Context, account, operation string, input
 		return Meal{}, err
 	}
 	return s.apply(ctx, account, operation, createMealOperation, input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
-		meal, err := insertWeightMeal(ctx, tx, account, input, version)
+		meal, err := insertRecordedWeightMeal(ctx, tx, account, input, version)
 		if err != nil {
 			return Meal{}, err
-		}
-		if input.ConsumedAt != nil {
-			if _, err := tx.Exec(ctx, `UPDATE meals SET consumed_at=$3 WHERE account_id=$1 AND id=$2`,
-				account, meal.ID, input.ConsumedAt); err != nil {
-				return Meal{}, err
-			}
-			meal.ConsumedAt = input.ConsumedAt
-		}
-		if input.VoiceTranscript != nil {
-			if _, err := tx.Exec(ctx, `UPDATE meals SET voice_transcript=$3 WHERE account_id=$1 AND id=$2`,
-				account, meal.ID, *input.VoiceTranscript); err != nil {
-				return Meal{}, err
-			}
 		}
 		if input.StockDebit != nil {
 			if err := recordStockDebit(ctx, tx, account, meal.ID, *input.StockDebit, checkLotProduct); err != nil {
@@ -437,6 +427,27 @@ func (s *Store) createMeal(ctx context.Context, account, operation string, input
 		}
 		return meal, nil
 	})
+}
+
+func insertRecordedWeightMeal(ctx context.Context, tx pgx.Tx, account string, input CreateMeal, version pgtype.UUID) (Meal, error) {
+	meal, err := insertWeightMeal(ctx, tx, account, input, version)
+	if err != nil {
+		return Meal{}, err
+	}
+	if input.ConsumedAt != nil {
+		if _, err := tx.Exec(ctx, `UPDATE meals SET consumed_at=$3 WHERE account_id=$1 AND id=$2`,
+			account, meal.ID, input.ConsumedAt); err != nil {
+			return Meal{}, err
+		}
+		meal.ConsumedAt = input.ConsumedAt
+	}
+	if input.VoiceTranscript != nil {
+		if _, err := tx.Exec(ctx, `UPDATE meals SET voice_transcript=$3 WHERE account_id=$1 AND id=$2`,
+			account, meal.ID, *input.VoiceTranscript); err != nil {
+			return Meal{}, err
+		}
+	}
+	return meal, nil
 }
 
 func insertWeightMeal(ctx context.Context, tx pgx.Tx, account string, input CreateMeal, version pgtype.UUID) (Meal, error) {
@@ -498,7 +509,7 @@ func (s *Store) Delete(ctx context.Context, account, operation, id string, revis
 		if err := restoreStockDebit(ctx, tx, account, id); err != nil {
 			return Meal{}, err
 		}
-		return meal, nil
+		return meal, restoreComponentStockDebits(ctx, tx, account, id)
 	})
 	return err
 }

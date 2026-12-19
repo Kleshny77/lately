@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 40
+const latestNutritionTestSchema = 41
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -70,7 +70,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, replaceMealStockDebitSchema,
 		mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema, preparedPortionNutrientsSchema,
-		mcpRepeatCookingGrantSchema,
+		mcpRepeatCookingGrantSchema, nutrientConfirmationSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)

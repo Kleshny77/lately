@@ -226,6 +226,10 @@ func restoreStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string) e
 	if err != nil {
 		return err
 	}
+	return restoreLotQuantity(ctx, tx, account, lotID, quantity)
+}
+
+func restoreLotQuantity(ctx context.Context, tx pgx.Tx, account, lotID string, quantity int64) error {
 	// The subtraction in the guard keeps the subsequent addition within the
 	// original received quantity, even if that quantity is the bigint maximum.
 	tag, err := tx.Exec(ctx, `UPDATE inventory_lots SET remaining_quantity_milli = remaining_quantity_milli + $3
