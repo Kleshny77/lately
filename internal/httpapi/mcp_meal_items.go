@@ -53,7 +53,7 @@ type preparedMealItem struct {
 	command    *nutrition.CreateMeal
 }
 
-func registerMealItemsTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
+func registerMealItemsTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead bool) {
 	schema, err := jsonschema.For[recordMealItemsInput](nil)
 	if err != nil {
 		panic(err)
@@ -78,7 +78,7 @@ func registerMealItemsTool(server *mcp.Server, store *nutrition.Store, authorize
 			"Use needs_grams when only the grams are missing. That item has no write. Ask for the missing grams and submit only the clarified item with the key, date, and any consumed_at returned for that item, even if the answer arrives on a later day. " +
 			"Report recorded items and explain rejected or unconfirmed items separately. Do not retry a rejected item automatically. " +
 			"After an interruption or an unconfirmed result, retry only on the same verified Lately account with the exact original item arguments and keys. " +
-			"A needs_grams result describes the supplied item. Do not repeat the question for an item already clarified.",
+			"A needs_grams result describes the supplied item. Do not repeat the question for an item already clarified." + foodDayAfterWriteDescription,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ recordMealItemsInput) (*mcp.CallToolResult, recordMealItemsResult, error) {
 		items, err := prepareMealItems(req.Params.Arguments)
@@ -90,10 +90,15 @@ func registerMealItemsTool(server *mcp.Server, store *nutrition.Store, authorize
 			return nil, recordMealItemsResult{}, mcpToolError(apiError{Code: "storage_error"})
 		}
 		result := recordMealItemsResult{Items: make([]mealItemResult, 0, len(items))}
+		var recorded []nutrition.Meal
 		for _, item := range items {
-			result.Items = append(result.Items, recordMealItem(ctx, store, account, item))
+			outcome := recordMealItem(ctx, store, account, item)
+			result.Items = append(result.Items, outcome)
+			if outcome.Recording != nil {
+				recorded = append(recorded, outcome.Recording.Meal)
+			}
 		}
-		return nil, result, nil
+		return foodDayAfterWrite(ctx, store, account, canRead, result, recorded...), result, nil
 	})
 }
 

@@ -81,7 +81,7 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 		registerWakeFoodDayTool(server, store, authorizedAccount)
 	}
 	if canWrite {
-		registerMealWriteTool(server, store, authorizedAccount)
+		registerMealWriteTool(server, store, authorizedAccount, canRead)
 	}
 	if canRead && canWrite {
 		registerRepeatMealTool(server, store, authorizedAccount)
@@ -94,10 +94,10 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 		registerStockLotExpiryTool(server, store, authorizedAccount)
 	}
 	if canWrite && canInventoryWrite {
-		registerPreparedMealPortionTool(server, store, authorizedAccount)
-		registerStockMealTools(server, store, authorizedAccount)
-		registerMealItemsTool(server, store, authorizedAccount)
-		registerRefineStockMealTool(server, store, authorizedAccount)
+		registerPreparedMealPortionTool(server, store, authorizedAccount, canRead)
+		registerStockMealTools(server, store, authorizedAccount, canRead)
+		registerMealItemsTool(server, store, authorizedAccount, canRead)
+		registerRefineStockMealTool(server, store, authorizedAccount, canRead)
 	}
 }
 
@@ -130,10 +130,10 @@ func registerMealReadTool(server *mcp.Server, store *nutrition.Store, authorized
 	})
 }
 
-func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
+func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead bool) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "correct_meal_portion",
-		Description: "Change the portion of an existing meal. For a retry, send the same meal ID, revision, grams and idempotency key. Resolve a revision conflict before sending a new correction.",
+		Description: "Change the portion of an existing meal. For a retry, send the same meal ID, revision, grams and idempotency key. Resolve a revision conflict before sending a new correction." + foodDayAfterWriteDescription,
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ correctMealPortionInput) (*mcp.CallToolResult, nutrition.Meal, error) {
 		// The SDK normalizes JSON numbers through float64. Read the original
@@ -170,7 +170,7 @@ func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorize
 			_, response := apiErrorResponse(err)
 			return nil, nutrition.Meal{}, mcpToolError(response)
 		}
-		return nil, meal, nil
+		return foodDayAfterWrite(ctx, store, account, canRead, meal, meal), meal, nil
 	})
 }
 
