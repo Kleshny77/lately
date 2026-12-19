@@ -201,6 +201,10 @@ func apiErrorResponse(err error) (int, apiError) {
 		return http.StatusConflict, apiError{Code: "manual_product_unresolved"}
 	case errors.Is(err, nutrition.ErrStockLotNotFound):
 		return http.StatusNotFound, apiError{Code: "stock_lot_not_found"}
+	case errors.Is(err, nutrition.ErrStockLotNeedsCountCheck):
+		return http.StatusConflict, apiError{Code: "stock_lot_needs_count_check"}
+	case errors.Is(err, nutrition.ErrStockLotAlreadyFinished):
+		return http.StatusConflict, apiError{Code: "stock_lot_already_finished"}
 	case errors.Is(err, nutrition.ErrStockLotExpiryConflict):
 		return http.StatusConflict, apiError{Code: "stock_lot_expiry_conflict"}
 	case errors.Is(err, nutrition.ErrStockCountNotFound):

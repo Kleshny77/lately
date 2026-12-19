@@ -101,7 +101,7 @@ LEFT JOIN food_products p ON p.account_id = l.account_id AND p.id = COALESCE(i.p
 
 const currentStockLotsQuery = `SELECT ` + stockLotEvidenceColumns + `,
 	l.id::text, l.quantity_unit, l.remaining_quantity_milli,
-	` + stockLotPurchaseTime + `, l.received_at, to_char(l.expires_on, 'YYYY-MM-DD'), ` + receiptPackageEvidenceColumns + `
+	` + stockLotPurchaseTime + `, l.received_at, to_char(l.expires_on, 'YYYY-MM-DD'), l.bundle_parent_lot_id IS NOT NULL, ` + receiptPackageEvidenceColumns + `
 ` + stockLotEvidenceSources + `
 ` + receiptBarcodeCard + `
 WHERE l.account_id = $1 AND l.remaining_quantity_milli > 0
@@ -215,12 +215,13 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 	for rows.Next() {
 		var evidence stockProductEvidence
 		var packageEvidence receiptPackageEvidence
+		var bundleComponent bool
 		var lot CurrentStockLot
 		var quantity int64
 		var purchasedAt, receivedAt time.Time
 		p := &evidence.product
 		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity,
-			&lot.LotID, &lot.QuantityUnit, &quantity, &purchasedAt, &receivedAt, &lot.ExpiresOn,
+			&lot.LotID, &lot.QuantityUnit, &quantity, &purchasedAt, &receivedAt, &lot.ExpiresOn, &bundleComponent,
 			&packageEvidence.barcodeCardID, &packageEvidence.barcodeIdentity, &packageEvidence.labelVariants); err != nil {
 			return err
 		}
@@ -234,7 +235,7 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 		} else if !evidence.matches(search) {
 			continue
 		}
-		result.HasPurchaseHistory = true
+		result.HasPurchaseHistory = result.HasPurchaseHistory || !bundleComponent
 		lot.QuantityMilli = strconv.FormatInt(quantity, 10)
 		lot.ExpiryStatus = stockExpiryStatus(lot.ExpiresOn, result.ExpiryAsOf)
 		expired := lot.ExpiryStatus == "expired"
@@ -249,7 +250,7 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 			}
 			continue
 		}
-		if p.Identity == nil {
+		if p.Identity == nil && !bundleComponent {
 			result.NeedsCheck = true
 			continue
 		}
@@ -356,7 +357,7 @@ func matchingPurchaseHistory(ctx context.Context, tx pgx.Tx, account string, sea
 		SELECT p.id::text, p.name, p.identity, l.manual_name, NULL::jsonb
 		FROM inventory_lots l
 		JOIN food_products p ON (p.account_id, p.id) = (l.account_id, l.manual_product_id)
-	WHERE l.account_id = $1 AND l.manual_purchased_at <= transaction_timestamp()`, account)
+	WHERE l.account_id = $1 AND l.manual_purchased_at <= transaction_timestamp() AND l.bundle_parent_lot_id IS NULL`, account)
 	if err != nil {
 		return false, err
 	}

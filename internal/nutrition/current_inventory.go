@@ -21,10 +21,11 @@ type CurrentInventory struct {
 
 // Group debits in PostgreSQL so a lot contributes one row regardless of the size of its history.
 // The aggregates are numeric rather than bigint, so intermediate sums do not overflow.
-// Restoring a debit cancels its consumption while keeping the confirmed physical count baseline.
+// A lot confirmed finished stays empty even if an earlier meal is corrected or deleted.
+// Keep those earlier debits in the balance used with historical counts.
 const inventoryLotsQuery = `WITH lots AS (
 	SELECT l.id, COALESCE(i.name, l.manual_name) AS name, COALESCE(r.purchased_at, l.manual_purchased_at) AS purchased_at,
-		l.received_at, l.remaining_quantity_milli, l.expires_on
+		l.received_at, l.remaining_quantity_milli, l.expires_on, l.finished_at
 	FROM inventory_lots l
 	LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
 	LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
@@ -38,25 +39,32 @@ const inventoryLotsQuery = `WITH lots AS (
 		bool_or(d.count_covers_lot) AS count_covers_lot
 	FROM lots l
 	JOIN LATERAL (
-		SELECT d.lot_id, d.quantity_milli, d.spent_not_before, d.restored_at IS NULL AS is_active,
+		SELECT d.lot_id, d.quantity_milli, d.spent_not_before, (d.restored_at IS NULL OR d.restored_at > l.finished_at) AS is_active,
 			COALESCE(d.spent_not_after, d.debited_at) AS latest_spent_at,
 			d.spent_not_before > $3::timestamptz OR
 				(d.spent_not_before = $3::timestamptz AND d.count_position IS NOT DISTINCT FROM 'after'
 					AND anchor.counted_at = $3::timestamptz) AS definitely_after_count,
 			anchor.counted_at <= $3::timestamptz OR
-				(d.restored_at IS NULL AND d.spent_not_after <= $3::timestamptz) AS count_covers_lot
+				((d.restored_at IS NULL OR d.restored_at > l.finished_at) AND d.spent_not_after <= $3::timestamptz) AS count_covers_lot
 		FROM meal_stock_debits d
 		LEFT JOIN inventory_counts anchor ON (anchor.account_id, anchor.id) = (d.account_id, d.time_count_id)
 		WHERE $3::timestamptz IS NOT NULL AND d.account_id = $1 AND d.lot_id = l.id
-			AND (d.restored_at IS NULL OR d.time_count_id IS NOT NULL)
+			AND (d.restored_at IS NULL OR d.restored_at > l.finished_at OR d.time_count_id IS NOT NULL)
 			AND (d.spent_not_after IS NOT NULL OR d.debited_at > $3::timestamptz)
 	) d ON true
 	GROUP BY d.lot_id
 ), adjustments AS (
-	SELECT a.lot_id, sum(a.quantity_milli) AS quantity
-	FROM inventory_lot_adjustments a JOIN lots l ON l.id = a.lot_id
-	WHERE a.account_id = $1 AND a.adjusted_at > $3::timestamptz
-	GROUP BY a.lot_id
+	SELECT movements.lot_id, sum(movements.quantity_milli) AS quantity
+	FROM (
+		SELECT a.lot_id, a.quantity_milli
+		FROM inventory_lot_adjustments a JOIN lots l ON l.id = a.lot_id
+		WHERE a.account_id = $1 AND a.adjusted_at > $3::timestamptz
+		UNION ALL
+		SELECT p.lot_id, p.removed_quantity_milli
+		FROM stock_package_operations p JOIN lots l ON l.id = p.lot_id
+		WHERE p.account_id = $1 AND p.applied_at > $3::timestamptz
+	) movements
+	GROUP BY movements.lot_id
 ), preparations AS (
 	SELECT i.lot_id, sum(i.quantity_milli) AS quantity
 	FROM prepared_batch_ingredients i
