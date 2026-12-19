@@ -35,7 +35,7 @@ type refinedStockMeal struct {
 	RequiresExactTime bool                         `json:"requires_exact_time,omitempty"`
 }
 
-func registerRefineStockMealTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
+func registerRefineStockMealTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead bool) {
 	schema, err := jsonschema.For[refineStockMealInput](nil)
 	if err != nil {
 		panic(err)
@@ -60,7 +60,7 @@ func registerRefineStockMealTool(server *mcp.Server, store *nutrition.Store, aut
 			"When requires_exact_time is true, the count cannot be assigned to this lot by label and unit. Only use a known physical timestamp to confirm the debit in that case. " +
 			"Use a confirmed physical timestamp or the confirmed relation to the specific count, never an invented time or the meal's entry time. " +
 			"A confirmed date alone establishes the relation only when the entire day in the owner's known timezone lies on one side of the count. " +
-			"If the owner cannot establish the order, keep the pending debit. Reuse identical arguments and key to retry. Use a fresh key and the returned meal revision when adding new evidence.",
+			"If the owner cannot establish the order, keep the pending debit. Reuse identical arguments and key to retry. Use a fresh key and the returned meal revision when adding new evidence." + foodDayAfterWriteDescription,
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ refineStockMealInput) (*mcp.CallToolResult, refinedStockMeal, error) {
 		// Read integer fields before the SDK converts JSON numbers to float64.
@@ -95,7 +95,7 @@ func registerRefineStockMealTool(server *mcp.Server, store *nutrition.Store, aut
 		if result.TimeCount != nil {
 			reply.TimeCount = new(nutrition.StockCountObservation(*result.TimeCount))
 		}
-		return nil, reply, nil
+		return foodDayAfterWrite(ctx, store, account, canRead, reply, result.Meal), reply, nil
 	})
 }
 

@@ -40,16 +40,7 @@ func (s *Store) ReadWakeFoodDay(ctx context.Context, account, date string) (Wake
 	}
 	var result WakeFoodDayOverview
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		preferences, err := readFoodDayPreferences(ctx, tx, account)
-		if err != nil {
-			return err
-		}
-		result.Preferences = preferences
-		fallback, err := preferences.fallbackRule()
-		if err != nil {
-			return err
-		}
-		windows, err := readWakeFoodDayWindows(ctx, tx, account)
+		preferences, fallback, windows, err := readWakeFoodDayInputs(ctx, tx, account)
 		if err != nil {
 			return err
 		}
@@ -57,24 +48,46 @@ func (s *Store) ReadWakeFoodDay(ctx context.Context, account, date string) (Wake
 		if err != nil {
 			return err
 		}
-		result.Summary, err = summarizeWakeFoodDay(ctx, tx, account, date, ids)
-		if err != nil {
-			return err
-		}
-		portions, err := readDayMealPortions(ctx, tx, account, wakeFoodDayMealIDs, ids)
-		if err != nil {
-			return err
-		}
-		result.Meals = make([]WakeFoodDayMeal, 0, len(portions))
-		for _, portion := range portions {
-			meal := projected[portion.ID]
-			meal.DayMealPortion = portion
-			result.Meals = append(result.Meals, meal)
-		}
-		return nil
+		result, err = buildWakeFoodDayOverview(ctx, tx, account, date, preferences, ids, projected)
+		return err
 	})
 	if err != nil {
 		return WakeFoodDayOverview{}, err
+	}
+	return result, nil
+}
+
+func readWakeFoodDayInputs(ctx context.Context, tx pgx.Tx, account string) (FoodDayPreferences, *FoodDayBoundaryRule, []confirmedWakeWindow, error) {
+	preferences, err := readFoodDayPreferences(ctx, tx, account)
+	if err != nil {
+		return FoodDayPreferences{}, nil, nil, err
+	}
+	fallback, err := preferences.fallbackRule()
+	if err != nil {
+		return FoodDayPreferences{}, nil, nil, err
+	}
+	windows, err := readWakeFoodDayWindows(ctx, tx, account)
+	return preferences, fallback, windows, err
+}
+
+func buildWakeFoodDayOverview(ctx context.Context, tx pgx.Tx, account, date string, preferences FoodDayPreferences,
+	ids []pgtype.UUID, projected map[string]WakeFoodDayMeal,
+) (WakeFoodDayOverview, error) {
+	summary, err := summarizeWakeFoodDay(ctx, tx, account, date, ids)
+	if err != nil {
+		return WakeFoodDayOverview{}, err
+	}
+	portions, err := readDayMealPortions(ctx, tx, account, wakeFoodDayMealIDs, ids)
+	if err != nil {
+		return WakeFoodDayOverview{}, err
+	}
+	result := WakeFoodDayOverview{
+		Summary: summary, Preferences: preferences, Meals: make([]WakeFoodDayMeal, 0, len(portions)),
+	}
+	for _, portion := range portions {
+		meal := projected[portion.ID]
+		meal.DayMealPortion = portion
+		result.Meals = append(result.Meals, meal)
 	}
 	return result, nil
 }
