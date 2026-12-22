@@ -35,7 +35,7 @@ func TestManualPurchaseRequiresInventoryScopeInAccessToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tool := range tools.Tools {
-		if tool.Name == "record_manual_purchase" || tool.Name == "resolve_current_stock" {
+		if tool.Name == "record_manual_purchase" || tool.Name == "resolve_current_stock" || tool.Name == currentInventoryToolName {
 			t.Fatalf("grant alone opened %s without inventory scope in the token", tool.Name)
 		}
 	}
@@ -74,7 +74,7 @@ func TestManualPurchaseSchemaAndExactNumbers(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"explain_current_stock", "record_manual_purchase", "resolve_current_stock", preparedBatchRepeatToolName, "set_stock_lot_expiry"}) || purchase == nil {
+	if !slices.Equal(names, []string{"explain_current_stock", currentInventoryToolName, "record_manual_purchase", "resolve_current_stock", preparedBatchRepeatToolName, "set_stock_lot_expiry"}) || purchase == nil {
 		t.Fatalf("unexpected inventory-only tools %+v", tools.Tools)
 	}
 	encoded, err := json.Marshal(purchase.InputSchema)
