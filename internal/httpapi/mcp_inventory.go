@@ -28,7 +28,7 @@ type resolveCurrentStockInput struct {
 func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "resolve_current_stock",
-		Description: "Find a confirmed product and its lots with positive recorded stock. " +
+		Description: "Find supporting lot evidence for a named product. For the compact current list and category search, use get_current_inventory first. " +
 			"Matched identifies the product, not the lot physically used. If multiple lots remain, ask which lot before recording a debit. " +
 			"For an unresolved receipt package, request one label photo only if the current request requires that exact package for a debit. " +
 			"Count observations are the latest dated physical counts for their labels and units, not guaranteed current quantities or lot assignments. " +

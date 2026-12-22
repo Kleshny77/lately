@@ -99,14 +99,18 @@ LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.
 LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
 LEFT JOIN food_products p ON p.account_id = l.account_id AND p.id = COALESCE(i.product_id, l.manual_product_id)`
 
-const currentStockLotsQuery = `SELECT ` + stockLotEvidenceColumns + `,
+const currentStockLotColumns = stockLotEvidenceColumns + `,
 	l.id::text, l.quantity_unit, l.remaining_quantity_milli,
-	` + stockLotPurchaseTime + `, l.received_at, to_char(l.expires_on, 'YYYY-MM-DD'), ` + receiptPackageEvidenceColumns + `
-` + stockLotEvidenceSources + `
+	` + stockLotPurchaseTime + `, l.received_at, to_char(l.expires_on, 'YYYY-MM-DD'), ` + receiptPackageEvidenceColumns
+
+const currentStockLotSources = stockLotEvidenceSources + `
 ` + receiptBarcodeCard + `
 WHERE l.account_id = $1 AND l.remaining_quantity_milli > 0
 	AND ` + stockLotPurchaseTime + ` <= transaction_timestamp()
-	AND l.received_at <= transaction_timestamp()
+	AND l.received_at <= transaction_timestamp()`
+
+const currentStockLotsQuery = `SELECT ` + currentStockLotColumns + `
+` + currentStockLotSources + `
 ORDER BY p.name, p.id, l.id`
 
 func (s *Store) ResolveCurrentStock(ctx context.Context, account, query string) (CurrentStockResolution, error) {
