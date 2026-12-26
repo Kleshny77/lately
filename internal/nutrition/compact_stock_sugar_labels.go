@@ -1,0 +1,117 @@
+package nutrition
+
+import "slices"
+
+// The marker cannot appear in tokenized product text. It describes a name or
+// variant label for matching only and carries no evidence about nutrition.
+const sugarFreeStockLabel = "\x00sugar_free"
+
+func compactStockTextMatches(terms []string, name string, variant *ProductVariant, fallbackBrand string) bool {
+	query := stockSugarLabelTerms(terms, true)
+	if !slices.Contains(terms, "энергетик") || !slices.Contains(query, sugarFreeStockLabel) {
+		return containsStockTerms(terms, normalizeStockWords(productWords(withProductVariant(name+" "+fallbackBrand, variant))))
+	}
+
+	nameWords := stockLabelNameWords(name)
+	var variantWords, brandWords []string
+	if variant != nil {
+		variantWords = stockLabelNameWords(variant.Name)
+		brandWords = productWords(variant.Brand)
+	} else {
+		brandWords = productWords(fallbackBrand)
+	}
+	if !slices.Contains(nameWords, "энергетик") && !slices.Contains(variantWords, "энергетик") {
+		return false
+	}
+	if contradictsSugarFreeLabel(nameWords) || contradictsSugarFreeLabel(variantWords) {
+		return false
+	}
+	// The brand contributes ordinary search words only. When the brand itself
+	// uses zero, a bare instance in a display name cannot establish the label.
+	allowShorthand := !hasZeroLabelWord(brandWords) && !hasCaffeineWord(nameWords) && !hasCaffeineWord(variantWords)
+	if slices.Contains(stockSugarLabelTerms(brandWords, false), sugarFreeStockLabel) {
+		nameWords = removeStockBrandPhrase(nameWords, brandWords)
+		variantWords = removeStockBrandPhrase(variantWords, brandWords)
+	}
+	evidence := append(stockSugarLabelTerms(nameWords, allowShorthand),
+		stockSugarLabelTerms(variantWords, allowShorthand)...)
+	return containsStockTerms(query, append(evidence, brandWords...))
+}
+
+func stockLabelNameWords(name string) []string {
+	if parsed, err := parseStockCountName(name); err == nil && parsed.packageUnit != "" {
+		return normalizeStockWords(parsed.terms)
+	}
+	return normalizeStockWords(productWords(name))
+}
+
+func removeStockBrandPhrase(words, brand []string) []string {
+	for i := 0; i+len(brand) <= len(words); i++ {
+		if slices.Equal(words[i:i+len(brand)], brand) {
+			return append(slices.Clone(words[:i]), words[i+len(brand):]...)
+		}
+	}
+	return words
+}
+
+func hasZeroLabelWord(words []string) bool {
+	return slices.Contains(words, "zero") || slices.Contains(words, "зеро")
+}
+
+func hasCaffeineWord(words []string) bool {
+	for _, word := range words {
+		switch word {
+		case "caffeine", "кофеин", "кофеина", "кофеином":
+			return true
+		}
+	}
+	return false
+}
+func contradictsSugarFreeLabel(words []string) bool {
+	if slices.Contains(words, "не") || slices.Contains(words, "not") {
+		return true
+	}
+	for i := 1; i < len(words); i++ {
+		switch {
+		case words[i-1] == "с" && words[i] == "сахаром",
+			words[i-1] == "with" && words[i] == "sugar":
+			return true
+		}
+	}
+	return false
+}
+
+func stockSugarLabelTerms(words []string, allowShorthand bool) []string {
+	if contradictsSugarFreeLabel(words) {
+		return words
+	}
+	for i := 1; i < len(words); i++ {
+		switch {
+		case words[i-1] == "без" && words[i] == "сахара",
+			(words[i-1] == "zero" || words[i-1] == "зеро") && (words[i] == "sugar" || words[i] == "сахара"),
+			words[i-1] == "sugar" && words[i] == "free":
+			return replaceStockSugarLabel(words, i-1, i+1)
+		}
+	}
+	if allowShorthand && len(words) > 0 && (words[len(words)-1] == "zero" || words[len(words)-1] == "зеро") {
+		if hasCaffeineWord(words) {
+			return words
+		}
+		return replaceStockSugarLabel(words, len(words)-1, len(words))
+	}
+	return words
+}
+
+func replaceStockSugarLabel(words []string, start, end int) []string {
+	result := make([]string, 0, len(words)-(end-start)+1)
+	result = append(result, words[:start]...)
+	result = append(result, sugarFreeStockLabel)
+	return append(result, words[end:]...)
+}
+
+func withProductVariantName(name string, variant *ProductVariant) string {
+	if variant == nil {
+		return name
+	}
+	return name + " " + variant.Name
+}

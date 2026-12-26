@@ -81,3 +81,69 @@ func TestCompactEnergyDrinkAliasesExcludeOtherProducts(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactEnergyDrinkSugarLabels(t *testing.T) {
+	sugarFree := func(name string) stockProductEvidence { return stockProductEvidence{lotName: name} }
+	variant := func(brand, name string) stockProductEvidence {
+		var product Product
+		product.Name = "Энергетик Ягода"
+		product.Identity = &ProductIdentity{Variant: &ProductVariant{
+			Brand: brand, Name: name, PackageUnit: "ml", PackageQuantityMilli: 450000,
+		}}
+		return stockProductEvidence{product: product}
+	}
+	contradictory := variant("Проба", "Ягода Zero")
+	contradictory.lotName = "Энергетик Ягода с сахаром"
+	brandOnly := variant("Zero Sugar", "Ягода")
+	brandOnly.product.Name = "Энергетик Ягода Zero Sugar"
+	caffeineVariant := variant("Проба", "Zero Caffeine")
+	caffeineVariant.product.Name = "Энергетик Ягода Zero"
+	for _, spec := range []struct {
+		query string
+		row   stockProductEvidence
+		match bool
+	}{
+		{"энергос без сахара", sugarFree("Энергетик Ягода зеро"), true},
+		{"энергос без сахара", sugarFree("Энергетик Ягода Zero 450 мл"), true},
+		{"энергос зеро", sugarFree("Энергетик Ягода без сахара"), true},
+		{"энергетик без сахара", sugarFree("Энергетический напиток Sugar Free"), true},
+		{"энергетик без сахара", sugarFree("Энергетический напиток Zero Sugar"), true},
+		{"энергос ягода без сахара 450 мл", variant("Проба", "Ягода Zero"), true},
+		{"энергос вишня без сахара 450 мл", variant("Проба", "Ягода Zero"), false},
+		{"энергос ягода без сахара 500 мл", variant("Проба", "Ягода Zero"), false},
+		{"энергос без сахара", sugarFree("Энергетик Ягода с сахаром"), false},
+		{"энергос без сахара", sugarFree("Энергетик Ягода Zero Caffeine"), false},
+		{"энергос без сахара", sugarFree("Энергетик Ягода Caffeine Zero"), false},
+		{"энергос без сахара", variant("Zero", "Ягода"), false},
+		{"энергос без сахара", variant("Zero", "Ягода Zero"), false},
+		{"энергос без сахара", sugarFree("Энергетик Ягода не без сахара"), false},
+		{"энергос не без сахара", sugarFree("Энергетик Ягода Zero"), false},
+		{"энергос без сахара", contradictory, false},
+		{"энергос без сахара", brandOnly, false},
+		{"энергос без сахара", caffeineVariant, false},
+		{"мармелад zero", sugarFree("Мармелад Zero"), true},
+		{"мармелад без сахара", sugarFree("Мармелад Zero"), false},
+	} {
+		query, err := parsePurchasedProductQuery(spec.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		query.terms = normalizeStockWords(query.terms)
+		if got := compactStockMatches(query, spec.row); got != spec.match {
+			t.Errorf("%q / %+v: matched=%v, want %v", spec.query, spec.row, got, spec.match)
+		}
+	}
+}
+
+func TestCompactEnergyDrinkSugarLabelsRespectPhysicalCount(t *testing.T) {
+	f := openInventoryFixture(t)
+	at := time.Now().Add(-time.Hour)
+	old := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый энергетик зеро", "piece", 2000, at), at)
+	f.count("Тестовый энергетик без сахара", 0, at.Add(time.Minute))
+	got, err := f.store.ReadCurrentInventory(t.Context(), inventoryOwner, CurrentInventoryRequest{
+		Query: "энергос без сахара",
+	})
+	if err != nil || len(got.Items) != 0 || got.Status != "needs_check" {
+		t.Fatalf("zero-count lot %s must not return to available stock: %+v, %v", old.ID, got, err)
+	}
+}

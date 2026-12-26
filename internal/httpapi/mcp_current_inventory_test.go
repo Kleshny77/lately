@@ -88,6 +88,16 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 	if both := read(map[string]any{"query": "энергетик"}); both.Status != "ambiguous" || len(both.Items) != 2 {
 		t.Fatalf("two verified variants must stay ambiguous: %+v", both)
 	}
+	for _, query := range []string{"энергос без сахара", "энергетика без сахара 450 мл", "энергетик zero"} {
+		sugarFree := read(map[string]any{"query": query})
+		if sugarFree.Revision != read(map[string]any{}).Revision || sugarFree.Status != "matched" ||
+			len(sugarFree.Items) != 1 || sugarFree.Items[0].LotID != fresh.ID {
+			t.Fatalf("%q must select only the explicitly labelled variant: %+v", query, sugarFree)
+		}
+	}
+	if wrongSize := read(map[string]any{"query": "энергос без сахара 330 мл"}); len(wrongSize.Items) != 0 {
+		t.Fatalf("sugar-free search substituted another size: %+v", wrongSize)
+	}
 	page := read(map[string]any{"limit": 1})
 	if !page.HasMore || page.NextOffset == nil || len(page.Items) != 1 {
 		t.Fatalf("expected a bounded page: %+v", page)
@@ -135,6 +145,10 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 	if unlinked.Status != "needs_check" || len(unlinked.Items) != 1 || unlinked.Items[0].LotID != unknown.ID ||
 		unlinked.Items[0].QuantityMilli != "2000" || unlinked.Items[0].ProductID != "" {
 		t.Fatalf("known receipt quantity must not imply a verified identity: %+v", unlinked)
+	}
+	secondZero := receive("55", "Киви без сахара", now.Add(-time.Minute), 500000, true)
+	if both := read(map[string]any{"query": "энергетик без сахара"}); both.Status != "ambiguous" || len(both.Items) != 2 {
+		t.Fatalf("sugar-free search guessed between %s and %s: %+v", fresh.ID, secondZero.ID, both)
 	}
 	ingredient, err := store.CreateProduct(ctx, owner, "Синтетическая крупа")
 	if err != nil {

@@ -11,7 +11,7 @@ import (
 const currentInventoryToolName = "get_current_inventory"
 
 type currentInventoryInput struct {
-	Query            string `json:"query,omitempty" jsonschema:"Leave empty for the current list. Use a product name, common category, or exact variant with package size for search."`
+	Query            string `json:"query,omitempty" jsonschema:"Leave empty for the current list. Use a product name, common category, or exact variant, such as a labelled sugar-free drink and its package size."`
 	Limit            int    `json:"limit,omitempty" jsonschema:"Maximum number of rows to return. Omit for the default."`
 	Offset           int    `json:"offset,omitempty" jsonschema:"Use next_offset from the previous page. Compare revision before combining pages."`
 	ExpectedRevision string `json:"expected_revision,omitempty" jsonschema:"Revision from the previous page. If stock changed, restart the list."`

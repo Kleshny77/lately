@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -95,7 +96,7 @@ func (s *Store) ReadCurrentInventory(ctx context.Context, account string, input 
 	page := inventoryPage{items: result.Items, variants: make(map[string]bool), reasons: make(map[string]bool)}
 	revision := sha256.New()
 	encode := json.NewEncoder(revision)
-	if err := encode.Encode(result.AsOf); err != nil {
+	if err := encode.Encode([2]string{"compact-stock-v2", result.AsOf}); err != nil {
 		return CurrentInventorySnapshot{}, err
 	}
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
@@ -279,7 +280,7 @@ func compactStockCountMatches(query purchasedProductQuery, count stockCountEvide
 		(query.packageUnit != count.query.packageUnit || query.packageQuantityMilli != count.query.packageQuantityMilli) {
 		return false
 	}
-	return containsStockWords(query.terms, count.count.Name)
+	return compactStockTextMatches(query.terms, strings.Join(count.query.terms, " "), nil, "")
 }
 
 // A conflicting label can warn about a possible match, but the lot remains
@@ -300,15 +301,21 @@ func compactStockMatches(query purchasedProductQuery, evidence stockProductEvide
 	if query.packageUnit != "" && ((card == nil && receipt == nil) || !query.compatiblePackage(card) || !query.compatiblePackage(receipt)) {
 		return false
 	}
+	var receiptBrand string
 	if receipt == nil && card != nil {
-		evidence.lotName += " " + card.Brand
+		receiptBrand = card.Brand
 	}
-	return containsStockWords(query.terms, withProductVariant(evidence.product.Name, card)) ||
-		containsStockWords(query.terms, withProductVariant(evidence.lotName, receipt))
+	matchCard := compactStockTextMatches(query.terms, evidence.product.Name, card, "")
+	matchReceipt := compactStockTextMatches(query.terms, evidence.lotName, receipt, receiptBrand)
+	if slices.Contains(query.terms, "энергетик") && slices.Contains(stockSugarLabelTerms(query.terms, true), sugarFreeStockLabel) {
+		// One matching label does not override an explicit opposite claim.
+		return matchCard && !contradictsSugarFreeLabel(productWords(withProductVariantName(evidence.lotName, receipt))) ||
+			matchReceipt && !contradictsSugarFreeLabel(productWords(withProductVariantName(evidence.product.Name, card)))
+	}
+	return matchCard || matchReceipt
 }
 
-func containsStockWords(terms []string, text string) bool {
-	words := normalizeStockWords(productWords(text))
+func containsStockTerms(terms, words []string) bool {
 	for _, term := range terms {
 		found := false
 		for _, word := range words {
