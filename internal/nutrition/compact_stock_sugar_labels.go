@@ -12,20 +12,35 @@ func compactStockTextMatches(terms []string, name string, variant *ProductVarian
 		return containsStockTerms(terms, normalizeStockWords(productWords(withProductVariant(name+" "+fallbackBrand, variant))))
 	}
 
-	nameWords := stockLabelNameWords(name)
-	var variantWords, brandWords []string
+	nameWords, variantWords, brandWords := compactStockLabelWords(name, variant, fallbackBrand)
+	if !energyDrinkLabel(nameWords, variantWords) {
+		return false
+	}
+	if contradictsSugarFreeLabel(nameWords) || contradictsSugarFreeLabel(variantWords) {
+		return false
+	}
+	nameWords, variantWords, allowShorthand := guardedStockLabelWords(nameWords, variantWords, brandWords)
+	evidence := append(stockSugarLabelTerms(nameWords, allowShorthand),
+		stockSugarLabelTerms(variantWords, allowShorthand)...)
+	return containsStockTerms(query, append(evidence, brandWords...))
+}
+
+func compactStockLabelWords(name string, variant *ProductVariant, fallbackBrand string) (nameWords, variantWords, brandWords []string) {
+	nameWords = stockLabelNameWords(name)
 	if variant != nil {
 		variantWords = stockLabelNameWords(variant.Name)
 		brandWords = productWords(variant.Brand)
 	} else {
 		brandWords = productWords(fallbackBrand)
 	}
-	if !slices.Contains(nameWords, "энергетик") && !slices.Contains(variantWords, "энергетик") {
-		return false
-	}
-	if contradictsSugarFreeLabel(nameWords) || contradictsSugarFreeLabel(variantWords) {
-		return false
-	}
+	return
+}
+
+func energyDrinkLabel(nameWords, variantWords []string) bool {
+	return slices.Contains(nameWords, "энергетик") || slices.Contains(variantWords, "энергетик")
+}
+
+func guardedStockLabelWords(nameWords, variantWords, brandWords []string) ([]string, []string, bool) {
 	// The brand contributes ordinary search words only. When the brand itself
 	// uses zero, a bare instance in a display name cannot establish the label.
 	allowShorthand := !hasZeroLabelWord(brandWords) && !hasCaffeineWord(nameWords) && !hasCaffeineWord(variantWords)
@@ -33,9 +48,21 @@ func compactStockTextMatches(terms []string, name string, variant *ProductVarian
 		nameWords = removeStockBrandPhrase(nameWords, brandWords)
 		variantWords = removeStockBrandPhrase(variantWords, brandWords)
 	}
-	evidence := append(stockSugarLabelTerms(nameWords, allowShorthand),
-		stockSugarLabelTerms(variantWords, allowShorthand)...)
-	return containsStockTerms(query, append(evidence, brandWords...))
+	return nameWords, variantWords, allowShorthand
+}
+
+func compactStockSugarConflictWithinSource(name string, variant *ProductVariant) bool {
+	if variant == nil {
+		return false
+	}
+	nameWords, variantWords, brandWords := compactStockLabelWords(name, variant, "")
+	if !energyDrinkLabel(nameWords, variantWords) {
+		return false
+	}
+	nameWords, variantWords, allowShorthand := guardedStockLabelWords(nameWords, variantWords, brandWords)
+	nameFree := slices.Contains(stockSugarLabelTerms(nameWords, allowShorthand), sugarFreeStockLabel)
+	variantFree := slices.Contains(stockSugarLabelTerms(variantWords, allowShorthand), sugarFreeStockLabel)
+	return nameFree && explicitlyContainsSugar(variantWords) || variantFree && explicitlyContainsSugar(nameWords)
 }
 
 func stockLabelNameWords(name string) []string {
@@ -54,10 +81,13 @@ func removeStockBrandPhrase(words, brand []string) []string {
 	return words
 }
 
-// A positive label on one source and an explicit sugar claim on the other
-// prevent this lot from being proposed as a verified variant for any query.
+// Opposing explicit labels within or across sources prevent the lot from
+// being proposed as a verified variant for any query.
 func compactStockSugarConflict(evidence stockProductEvidence) bool {
 	card, receipt := productVariant(evidence.product.Identity), productVariant(evidence.receiptIdentity)
+	if compactStockSugarConflictWithinSource(evidence.product.Name, card) || compactStockSugarConflictWithinSource(evidence.lotName, receipt) {
+		return true
+	}
 	terms := []string{"энергетик", "без", "сахара"}
 	cardFree := compactStockTextMatches(terms, evidence.product.Name, card, "")
 	var receiptBrand string

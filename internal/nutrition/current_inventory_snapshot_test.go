@@ -2,6 +2,7 @@ package nutrition
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 )
@@ -148,5 +149,69 @@ func TestCompactEnergyDrinkSugarLabelsRespectPhysicalCount(t *testing.T) {
 	})
 	if err != nil || len(got.Items) != 0 || got.Status != "needs_check" {
 		t.Fatalf("zero-count lot %s must not return to available stock: %+v, %v", old.ID, got, err)
+	}
+}
+
+func TestCompactEnergyDrinkSugarConflictWithinSource(t *testing.T) {
+	variant := func(brand, name string) *ProductVariant {
+		return &ProductVariant{Brand: brand, Name: name, PackageUnit: "ml", PackageQuantityMilli: 450000}
+	}
+	for _, spec := range []struct {
+		name     string
+		variant  *ProductVariant
+		conflict bool
+	}{
+		{"Энергетик Ягода без сахара", variant("Проба", "Ягода с сахаром"), true},
+		{"Энергетик Ягода с сахаром", variant("Проба", "Ягода без сахара"), true},
+		{"Энергетик Ягода Zero", variant("Проба", "Ягода с сахаром"), true},
+		{"Энергетик Ягода с сахаром", variant("Проба", "Ягода Zero"), true},
+		{"Энергетик Ягода Zero", variant("Проба", "Ягода с сахаром, Zero Caffeine"), false},
+		{"Энергетик Ягода Zero Sugar", variant("Zero Sugar", "Ягода с сахаром"), false},
+		{"Энергетик Ягода без сахара", variant("Проба", "Ягода без сахара"), false},
+		{"Мармелад без сахара", variant("Проба", "Ягода с сахаром"), false},
+	} {
+		if got := compactStockSugarConflictWithinSource(spec.name, spec.variant); got != spec.conflict {
+			t.Errorf("%q / %+v: conflict=%v, want %v", spec.name, spec.variant, got, spec.conflict)
+		}
+	}
+}
+
+func TestCompactEnergyDrinkConflictingSourceExcludedFromStock(t *testing.T) {
+	f := openInventoryFixture(t)
+	ctx := t.Context()
+	at := time.Now().Add(-time.Hour)
+	cardInput := CreateProduct{
+		Name: "Тестовый энергетик ягодный без сахара",
+		Identity: &ProductIdentity{Variant: &ProductVariant{
+			Brand: "Проба", Name: "Ягода с сахаром", PackageUnit: "ml", PackageQuantityMilli: 450000,
+		}},
+	}
+	cardLot := requireManualPurchase(t, f, "conflicting-card", manualPurchaseInput(&cardInput, at))
+	receipt, created, err := f.store.CreateReceipt(ctx, inventoryOwner, CreateReceipt{
+		FiscalIdentity: FiscalReceiptIdentity{FN: "1", FD: "1", FP: "3"},
+		PurchasedAt:    at,
+		Items: []ReceiptItem{{
+			Name:          "Тестовый энергетик вишневый с сахаром",
+			QuantityMilli: 1000, QuantityUnit: "piece", LineTotalKopecks: new(int64(10000)),
+			Identity: &ProductIdentity{Variant: &ProductVariant{
+				Brand: "Проба", Name: "Вишня Zero", PackageUnit: "ml", PackageQuantityMilli: 330000,
+			}},
+		}},
+	})
+	if err != nil || !created {
+		t.Fatalf("seed receipt: created=%t: %v", created, err)
+	}
+	receiptLot := f.receive(inventoryOwner, receipt, at)
+	for _, command := range []CurrentInventoryRequest{{}, {Query: "энергос"}} {
+		got, err := f.store.ReadCurrentInventory(ctx, inventoryOwner, command)
+		if err != nil || len(got.Items) != 0 || got.Status != "needs_check" || !slices.Contains(got.CheckReasons, "package_conflict") {
+			t.Fatalf("conflicting lots must be excluded for %+v: %+v, %v", command, got, err)
+		}
+	}
+	for _, lot := range []StockLot{cardLot, receiptLot} {
+		stored, err := f.store.StockLot(ctx, inventoryOwner, lot.ID)
+		if err != nil || stored.RemainingQuantityMilli != lot.RemainingQuantityMilli {
+			t.Fatalf("read must preserve physical quantity for %s: %+v, %v", lot.ID, stored, err)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -169,4 +170,32 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 	if afterCooking.Revision == beforeCooking.Revision || len(afterCooking.Items) != 1 || afterCooking.Items[0].QuantityMilli != "50000" {
 		t.Fatalf("cooking and retry did not yield one stock debit: %+v", afterCooking)
 	}
+	contradictory, err := store.CreateProductCard(ctx, owner, nutrition.CreateProduct{
+		Name: "Энергетик Морошка без сахара",
+		Identity: &nutrition.ProductIdentity{Variant: &nutrition.ProductVariant{
+			Brand: "Вымышленная марка", Name: "Морошка с сахаром", PackageQuantityMilli: 600000, PackageUnit: "ml",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, created, err := store.CreateReceipt(ctx, owner, nutrition.CreateReceipt{
+		FiscalIdentity: nutrition.FiscalReceiptIdentity{FN: "1", FD: "56", FP: "3"},
+		PurchasedAt:    now.Add(-time.Hour), Items: []nutrition.ReceiptItem{{
+			Name: "Энергетик Морошка", Identity: contradictory.Identity, QuantityUnit: "piece", QuantityMilli: 1000,
+		}},
+	})
+	if err != nil || !created || len(receipt.Items) != 1 || receipt.Items[0].ProductID == nil || *receipt.Items[0].ProductID != contradictory.ID {
+		t.Fatalf("seed contradicting card receipt: %+v, created=%t, err=%v", receipt, created, err)
+	}
+	conflictLot := decode[nutrition.StockLot](t, request(rest, http.MethodPost, lotsPath, "", stockReceiptBody(receipt.ID, 1)), http.StatusCreated)
+	for _, query := range []string{"", "энергос", "морошка", "морошка 600 мл"} {
+		got := read(map[string]any{"query": query})
+		if slices.ContainsFunc(got.Items, func(item nutrition.CurrentInventoryItem) bool {
+			return item.LotID == conflictLot.ID
+		}) || !slices.Contains(got.CheckReasons, "package_conflict") {
+			t.Fatalf("query %q presented a conflict as available: %+v", query, got)
+		}
+	}
+	expectStockBalance(t, rest, conflictLot.ID, 1000)
 }
