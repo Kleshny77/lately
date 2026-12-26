@@ -201,7 +201,7 @@ func readCompactStockLot(row pgx.Row, counts []stockCountEvidence, day string) (
 		decision.Reason = "expired_lot"
 	case exact || possible:
 		decision.Reason = "physical_count_covers_lot"
-	case variantConflict || packageEvidence.unresolved(p.ID, item.QuantityUnit, evidence.receiptIdentity):
+	case variantConflict || compactStockSugarConflict(evidence) || packageEvidence.unresolved(p.ID, item.QuantityUnit, evidence.receiptIdentity):
 		decision.Reason = "package_conflict"
 	default:
 		decision.Available = true

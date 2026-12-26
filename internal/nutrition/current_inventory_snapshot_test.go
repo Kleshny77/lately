@@ -94,6 +94,9 @@ func TestCompactEnergyDrinkSugarLabels(t *testing.T) {
 	}
 	contradictory := variant("Проба", "Ягода Zero")
 	contradictory.lotName = "Энергетик Ягода с сахаром"
+	if !compactStockSugarConflict(contradictory) {
+		t.Fatal("contradictory sources must keep the lot unavailable in generic search")
+	}
 	brandOnly := variant("Zero Sugar", "Ягода")
 	brandOnly.product.Name = "Энергетик Ягода Zero Sugar"
 	caffeineVariant := variant("Проба", "Zero Caffeine")

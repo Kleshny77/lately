@@ -54,6 +54,30 @@ func removeStockBrandPhrase(words, brand []string) []string {
 	return words
 }
 
+// A positive label on one source and an explicit sugar claim on the other
+// prevent this lot from being proposed as a verified variant for any query.
+func compactStockSugarConflict(evidence stockProductEvidence) bool {
+	card, receipt := productVariant(evidence.product.Identity), productVariant(evidence.receiptIdentity)
+	terms := []string{"энергетик", "без", "сахара"}
+	cardFree := compactStockTextMatches(terms, evidence.product.Name, card, "")
+	var receiptBrand string
+	if receipt == nil && card != nil {
+		receiptBrand = card.Brand
+	}
+	receiptFree := compactStockTextMatches(terms, evidence.lotName, receipt, receiptBrand)
+	return cardFree && explicitlyContainsSugar(productWords(withProductVariantName(evidence.lotName, receipt))) ||
+		receiptFree && explicitlyContainsSugar(productWords(withProductVariantName(evidence.product.Name, card)))
+}
+
+func explicitlyContainsSugar(words []string) bool {
+	for i := 1; i < len(words); i++ {
+		if words[i-1] == "с" && words[i] == "сахаром" ||
+			words[i-1] == "with" && words[i] == "sugar" {
+			return true
+		}
+	}
+	return false
+}
 func hasZeroLabelWord(words []string) bool {
 	return slices.Contains(words, "zero") || slices.Contains(words, "зеро")
 }
@@ -71,14 +95,7 @@ func contradictsSugarFreeLabel(words []string) bool {
 	if slices.Contains(words, "не") || slices.Contains(words, "not") {
 		return true
 	}
-	for i := 1; i < len(words); i++ {
-		switch {
-		case words[i-1] == "с" && words[i] == "сахаром",
-			words[i-1] == "with" && words[i] == "sugar":
-			return true
-		}
-	}
-	return false
+	return explicitlyContainsSugar(words)
 }
 
 func stockSugarLabelTerms(words []string, allowShorthand bool) []string {
