@@ -20,6 +20,7 @@ const (
 )
 
 type CurrentInventoryRequest struct {
+	Mode             string
 	Query            string
 	Limit            int
 	Offset           int
@@ -27,15 +28,17 @@ type CurrentInventoryRequest struct {
 }
 
 type CurrentInventorySnapshot struct {
-	Revision             string                 `json:"revision"`
-	Status               string                 `json:"status"`
-	AsOf                 string                 `json:"as_of"`
-	Items                []CurrentInventoryItem `json:"items"`
-	HasMore              bool                   `json:"has_more"`
-	NextOffset           *int                   `json:"next_offset,omitempty"`
-	NeedsCheck           bool                   `json:"needs_check"`
-	CheckReasons         []string               `json:"check_reasons,omitempty"`
-	LotSelectionRequired bool                   `json:"lot_selection_required,omitempty"`
+	Mode                 string                       `json:"mode,omitempty"`
+	ReviewItems          []CurrentInventoryReviewItem `json:"review_items,omitempty"`
+	Revision             string                       `json:"revision"`
+	Status               string                       `json:"status"`
+	AsOf                 string                       `json:"as_of"`
+	Items                []CurrentInventoryItem       `json:"items"`
+	HasMore              bool                         `json:"has_more"`
+	NextOffset           *int                         `json:"next_offset,omitempty"`
+	NeedsCheck           bool                         `json:"needs_check"`
+	CheckReasons         []string                     `json:"check_reasons,omitempty"`
+	LotSelectionRequired bool                         `json:"lot_selection_required,omitempty"`
 }
 
 type CurrentInventoryItem struct {
@@ -54,6 +57,19 @@ type CurrentInventoryItem struct {
 	ObservedAt           time.Time `json:"observed_at"`
 }
 
+// Review rows identify evidence to check, not stock available for consumption.
+// QuantityMilli is the original measured count, present only for observations.
+type CurrentInventoryReviewItem struct {
+	Reason        string    `json:"reason"`
+	Source        string    `json:"source"`
+	Name          string    `json:"name"`
+	CountID       string    `json:"count_id,omitempty"`
+	LotID         string    `json:"lot_id,omitempty"`
+	QuantityMilli string    `json:"quantity_milli,omitempty"`
+	QuantityUnit  string    `json:"quantity_unit"`
+	ObservedAt    time.Time `json:"observed_at"`
+}
+
 const compactStockLotsQuery = `SELECT ` + currentStockLotColumns + `, l.receipt_id IS NOT NULL
 ` + currentStockLotSources + `
 ORDER BY l.received_at DESC, l.id`
@@ -65,13 +81,17 @@ type compactStockDecision struct {
 }
 
 type inventoryPage struct {
-	items    []CurrentInventoryItem
-	matches  int
-	variants map[string]bool
-	reasons  map[string]bool
+	items       []CurrentInventoryItem
+	reviewItems []CurrentInventoryReviewItem
+	matches     int
+	variants    map[string]bool
+	reasons     map[string]bool
 }
 
 func (s *Store) ReadCurrentInventory(ctx context.Context, account string, input CurrentInventoryRequest) (CurrentInventorySnapshot, error) {
+	if input.Mode != "" && input.Mode != "available" && input.Mode != "review" {
+		return CurrentInventorySnapshot{}, InvalidStockInput{Field: "mode"}
+	}
 	if input.Limit == 0 {
 		input.Limit = DefaultCurrentInventoryLimit
 	}
@@ -93,6 +113,9 @@ func (s *Store) ReadCurrentInventory(ctx context.Context, account string, input 
 	}
 
 	result := CurrentInventorySnapshot{AsOf: s.inventoryDay(time.Now()), Items: []CurrentInventoryItem{}}
+	if input.Mode == "review" {
+		result.Mode = input.Mode
+	}
 	page := inventoryPage{items: result.Items, variants: make(map[string]bool), reasons: make(map[string]bool)}
 	revision := sha256.New()
 	encode := json.NewEncoder(revision)
@@ -110,8 +133,21 @@ func (s *Store) ReadCurrentInventory(ctx context.Context, account string, input 
 			if err := encode.Encode(evidence.count); err != nil {
 				return err
 			}
-			if evidence.count.QuantityMilli > 0 && compactStockCountMatches(search, *evidence) {
-				page.reasons["unallocated_count"] = true
+			if !compactStockCountMatches(search, *evidence) {
+				continue
+			}
+			count := evidence.count
+			reason := "count_observation"
+			if count.QuantityMilli > 0 {
+				reason = "unallocated_count"
+				page.reasons[reason] = true
+			}
+			if input.Mode == "review" {
+				page.addReview(CurrentInventoryReviewItem{
+					Reason: reason, Source: "physical_count", Name: count.Name, CountID: count.ID,
+					QuantityMilli: strconv.FormatInt(count.QuantityMilli, 10), QuantityUnit: count.QuantityUnit,
+					ObservedAt: count.CountedAt.UTC(),
+				}, input)
 			}
 		}
 
@@ -216,6 +252,20 @@ func (p *inventoryPage) add(decision compactStockDecision, input CurrentInventor
 	if decision.Reason != "" {
 		p.reasons[decision.Reason] = true
 	}
+	if input.Mode == "review" {
+		if decision.Reason != "" {
+			item := decision.Item
+			name := item.ReceiptName
+			if name == "" {
+				name = item.Name
+			}
+			p.addReview(CurrentInventoryReviewItem{
+				Reason: decision.Reason, Source: item.Source, Name: name, LotID: item.LotID,
+				QuantityUnit: item.QuantityUnit, ObservedAt: item.ObservedAt,
+			}, input)
+		}
+		return
+	}
 	if !decision.Available {
 		return
 	}
@@ -231,6 +281,13 @@ func (p *inventoryPage) add(decision compactStockDecision, input CurrentInventor
 	p.matches++
 }
 
+func (p *inventoryPage) addReview(item CurrentInventoryReviewItem, input CurrentInventoryRequest) {
+	if p.matches >= input.Offset && len(p.reviewItems) < input.Limit {
+		p.reviewItems = append(p.reviewItems, item)
+	}
+	p.matches++
+}
+
 func (p *inventoryPage) finish(result *CurrentInventorySnapshot, input CurrentInventoryRequest, search bool) {
 	result.Items = p.items
 	for _, reason := range []string{"identity_unverified", "package_conflict", "physical_count_covers_lot", "unallocated_count", "expired_lot"} {
@@ -239,9 +296,27 @@ func (p *inventoryPage) finish(result *CurrentInventorySnapshot, input CurrentIn
 		}
 	}
 	result.NeedsCheck = len(result.CheckReasons) > 0
-	result.HasMore = input.Offset+len(p.items) < p.matches
+	pageSize := len(p.items)
+	if input.Mode == "review" {
+		result.ReviewItems = p.reviewItems
+		pageSize = len(p.reviewItems)
+	}
+	result.HasMore = input.Offset+pageSize < p.matches
 	if result.HasMore {
-		result.NextOffset = new(input.Offset + len(p.items))
+		result.NextOffset = new(input.Offset + pageSize)
+	}
+	if input.Mode == "review" {
+		switch {
+		case result.NeedsCheck:
+			result.Status = "needs_check"
+		case p.matches > 0:
+			result.Status = "observations"
+		case search:
+			result.Status = "no_match"
+		default:
+			result.Status = "empty"
+		}
+		return
 	}
 	switch {
 	case search && len(p.variants) > 1:

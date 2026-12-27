@@ -215,3 +215,107 @@ func TestCompactEnergyDrinkConflictingSourceExcludedFromStock(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactInventoryReviewMode(t *testing.T) {
+	f := openInventoryFixture(t)
+	at := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	old := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый энергетик ягодный", "piece", 1000, at), at)
+	count := f.count("Тестовый энергетик ягодный", 2500, at.Add(time.Minute))
+	fresh := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый энергетик цитрусовый", "piece", 3000, at.Add(time.Minute)), at.Add(time.Minute))
+	closed := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый энергетик закрытый", "piece", 1000, at), at)
+	f.spend(closed, "close-review-lot", 1000)
+	f.receive("other-owner", f.receipt("other-owner", "Тестовый энергетик чужой", "piece", 1000, at), at)
+
+	read := func(command CurrentInventoryRequest) CurrentInventorySnapshot {
+		t.Helper()
+		got, err := f.store.ReadCurrentInventory(t.Context(), inventoryOwner, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	query := "энергос"
+	available := read(CurrentInventoryRequest{Query: query})
+	if available.Mode != "" || len(available.Items) != 1 || available.Items[0].LotID != fresh.ID || len(available.ReviewItems) != 0 {
+		t.Fatalf("available output changed: %+v", available)
+	}
+	first := read(CurrentInventoryRequest{Mode: "review", Query: query, Limit: 1, ExpectedRevision: available.Revision})
+	if first.Mode != "review" || first.Status != "needs_check" || first.Revision != available.Revision ||
+		len(first.Items) != 0 || len(first.ReviewItems) != 1 || !first.HasMore || first.NextOffset == nil || *first.NextOffset != 1 {
+		t.Fatalf("unexpected review first page: %+v", first)
+	}
+	observation := first.ReviewItems[0]
+	if observation.Source != "physical_count" || observation.Reason != "unallocated_count" || observation.Name != count.Name ||
+		observation.CountID != count.ID || observation.LotID != "" || observation.QuantityMilli != "2500" ||
+		observation.QuantityUnit != count.QuantityUnit || !observation.ObservedAt.Equal(count.CountedAt) {
+		t.Fatalf("unexpected review observation: %+v", observation)
+	}
+	second := read(CurrentInventoryRequest{Mode: "review", Query: query, Limit: 30, Offset: *first.NextOffset, ExpectedRevision: first.Revision})
+	if len(second.Items) != 0 || len(second.ReviewItems) != 2 || second.HasMore || second.NextOffset != nil {
+		t.Fatalf("unexpected review lots page: %+v", second)
+	}
+	for _, spec := range []struct {
+		id, name, reason string
+	}{
+		{old.ID, "Тестовый энергетик ягодный", "physical_count_covers_lot"},
+		{fresh.ID, "Тестовый энергетик цитрусовый", "identity_unverified"},
+	} {
+		if !slices.ContainsFunc(second.ReviewItems, func(item CurrentInventoryReviewItem) bool {
+			return item.LotID == spec.id && item.Name == spec.name && item.Reason == spec.reason &&
+				item.CountID == "" && item.QuantityMilli == "" && item.Source == "receipt"
+		}) {
+			t.Fatalf("missing review lot evidence for %+v: %+v", spec, second)
+		}
+	}
+	encoded, err := json.Marshal(second.ReviewItems)
+	if err != nil || len(encoded) > 1024 {
+		t.Fatalf("review evidence must stay compact: %s (%v)", encoded, err)
+	}
+	stored, err := f.store.StockLot(t.Context(), inventoryOwner, old.ID)
+	if err != nil || stored.RemainingQuantityMilli != 1000 {
+		t.Fatalf("review must not change recorded lot: %+v (%v)", stored, err)
+	}
+	noMatch := read(CurrentInventoryRequest{Mode: "review", Query: "мармелад"})
+	if len(noMatch.ReviewItems) != 0 || noMatch.Status != "no_match" {
+		t.Fatalf("review search must filter evidence: %+v", noMatch)
+	}
+	f.count("Тестовый энергетик ягодный", 1000, at.Add(2*time.Minute))
+	stale := read(CurrentInventoryRequest{Mode: "review", ExpectedRevision: first.Revision})
+	if stale.Status != "revision_changed" || len(stale.Items) != 0 || len(stale.ReviewItems) != 0 || stale.Revision == first.Revision {
+		t.Fatalf("review must reject stale pagination: %+v", stale)
+	}
+	if _, err := f.store.ReadCurrentInventory(t.Context(), inventoryOwner, CurrentInventoryRequest{Mode: "other"}); err == nil {
+		t.Fatal("unknown mode must be rejected")
+	}
+}
+
+func TestCompactInventoryReviewModeZeroObservation(t *testing.T) {
+	f := openInventoryFixture(t)
+	at := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	count := f.count("Тестовая крупа", 0, at)
+	read := func(command CurrentInventoryRequest) CurrentInventorySnapshot {
+		t.Helper()
+		got, err := f.store.ReadCurrentInventory(t.Context(), inventoryOwner, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	available := read(CurrentInventoryRequest{Query: "крупа"})
+	if available.Status != "no_match" || available.NeedsCheck || len(available.Items) != 0 {
+		t.Fatalf("zero observation altered availability: %+v", available)
+	}
+	got := read(CurrentInventoryRequest{Mode: "review", Query: "крупа", ExpectedRevision: available.Revision})
+	if got.Status != "observations" || got.NeedsCheck || len(got.CheckReasons) != 0 || len(got.ReviewItems) != 1 || len(got.Items) != 0 {
+		t.Fatalf("zero observation must not itself require a check: %+v", got)
+	}
+	item := got.ReviewItems[0]
+	if item.CountID != count.ID || item.Reason != "count_observation" || item.QuantityMilli != "0" || item.LotID != "" {
+		t.Fatalf("zero observation not preserved: %+v", item)
+	}
+	fresh := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовая крупа", "piece", 2000, at.Add(time.Minute)), at.Add(time.Minute))
+	list := read(CurrentInventoryRequest{Query: "крупа"})
+	if len(list.Items) != 1 || list.Items[0].LotID != fresh.ID || list.Items[0].QuantityMilli != "2000" {
+		t.Fatalf("zero count must not suppress a later receipt: %+v", list)
+	}
+}

@@ -198,4 +198,68 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 		}
 	}
 	expectStockBalance(t, rest, conflictLot.ID, 1000)
+	availableConflict := read(map[string]any{"query": "морошка"})
+	reviewConflict := read(map[string]any{"query": "морошка", "mode": "review"})
+	if reviewConflict.Revision != availableConflict.Revision || len(reviewConflict.Items) != 0 ||
+		len(reviewConflict.ReviewItems) != 1 || reviewConflict.ReviewItems[0].LotID != conflictLot.ID ||
+		reviewConflict.ReviewItems[0].Reason != "package_conflict" || reviewConflict.ReviewItems[0].QuantityMilli != "" {
+		t.Fatalf("conflicting receipt must be review-only: %+v", reviewConflict)
+	}
+	count, created, err := store.CreateStockCount(ctx, owner, nutrition.CreateStockCount{
+		Name: ingredient.Name, QuantityMilli: new(int64(25000)), QuantityUnit: "g", CountedAt: time.Now().UTC(),
+	})
+	if err != nil || !created {
+		t.Fatalf("seed count: %+v created=%t err=%v", count, created, err)
+	}
+	availableCount := read(map[string]any{"query": "крупа"})
+	if len(availableCount.Items) != 0 || !availableCount.NeedsCheck {
+		t.Fatalf("unallocated count must not duplicate the old lot: %+v", availableCount)
+	}
+	reviewCount := read(map[string]any{"mode": "review", "query": "крупа", "limit": 1})
+	if reviewCount.Revision != availableCount.Revision || !reviewCount.HasMore || reviewCount.NextOffset == nil ||
+		len(reviewCount.ReviewItems) != 1 || len(reviewCount.Items) != 0 {
+		t.Fatalf("review count is not a bounded disjoint view: %+v", reviewCount)
+	}
+	secondReview := read(map[string]any{"mode": "review", "query": "крупа", "limit": 1,
+		"offset": *reviewCount.NextOffset, "expected_revision": reviewCount.Revision})
+	if secondReview.Revision != reviewCount.Revision || len(secondReview.ReviewItems) != 1 || secondReview.HasMore {
+		t.Fatalf("invalid review second page: %+v", secondReview)
+	}
+	rows := append(append([]nutrition.CurrentInventoryReviewItem{}, reviewCount.ReviewItems...), secondReview.ReviewItems...)
+	observation := slices.ContainsFunc(rows, func(row nutrition.CurrentInventoryReviewItem) bool {
+		return row.CountID == count.ID && row.Source == "physical_count" && row.QuantityMilli == "25000" &&
+			row.QuantityUnit == "g" && row.ObservedAt.Equal(count.CountedAt) && row.LotID == ""
+	})
+	covered := slices.ContainsFunc(rows, func(row nutrition.CurrentInventoryReviewItem) bool {
+		return row.LotID == grain.ID && row.Reason == "physical_count_covers_lot" && row.QuantityMilli == ""
+	})
+	if !observation || !covered {
+		t.Fatalf("observed count and covered lot must stay distinct: %+v", rows)
+	}
+	if _, _, err := store.CreateStockCount(ctx, owner, nutrition.CreateStockCount{
+		Name: ingredient.Name, QuantityMilli: new(int64(24000)), QuantityUnit: "g", CountedAt: count.CountedAt.Add(time.Microsecond),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stale := read(map[string]any{"mode": "review", "query": "крупа", "expected_revision": reviewCount.Revision})
+	if stale.Status != "revision_changed" || len(stale.ReviewItems) != 0 || len(stale.Items) != 0 {
+		t.Fatalf("stale review page accepted: %+v", stale)
+	}
+	expectMCPToolError(t, callMCPTool(t, client, currentInventoryToolName, map[string]any{"mode": "unknown"}),
+		apiError{Code: "invalid_request", Field: "mode"})
+	zeroObservation, created, err := store.CreateStockCount(ctx, owner, nutrition.CreateStockCount{
+		Name: "Вымышленный лимон", QuantityMilli: new(int64(0)), QuantityUnit: "piece", CountedAt: time.Now().UTC(),
+	})
+	if err != nil || !created {
+		t.Fatalf("seed zero count: %+v created=%t err=%v", zeroObservation, created, err)
+	}
+	zeroReview := read(map[string]any{"mode": "review", "query": "лимон"})
+	if zeroReview.NeedsCheck || zeroReview.Status != "observations" || len(zeroReview.ReviewItems) != 1 ||
+		zeroReview.ReviewItems[0].CountID != zeroObservation.ID || zeroReview.ReviewItems[0].QuantityMilli != "0" {
+		t.Fatalf("known zero must stay an observation without becoming stock: %+v", zeroReview)
+	}
+	if zeroAvailable := read(map[string]any{"query": "лимон"}); zeroAvailable.NeedsCheck ||
+		len(zeroAvailable.Items) != 0 || zeroAvailable.Revision != zeroReview.Revision {
+		t.Fatalf("zero observation changed available stock: %+v", zeroAvailable)
+	}
 }
