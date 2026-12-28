@@ -95,9 +95,9 @@ func TestCorrectMealPortionThroughOAuthMCP(t *testing.T) {
 	both := connect("synthetic-both")
 	readOnly := connect("synthetic-read")
 	writeOnly := connect("synthetic-write")
-	assertTools(both, write, dailyProteinChangeTool, wakeFoodDayToolName, read, listMealsForDateTool, repeatMealTool)
+	assertTools(both, write, dailyProteinChangeTool, wakeFoodDayToolName, read, listMealsForDateTool, recordPieceMealTool, repeatMealTool)
 	assertTools(readOnly, dailyProteinChangeTool, wakeFoodDayToolName, read, listMealsForDateTool)
-	assertTools(writeOnly, write)
+	assertTools(writeOnly, write, recordPieceMealTool)
 
 	const operation = "oauth-correct-portion"
 	path := "/v1/meals/" + meal.ID

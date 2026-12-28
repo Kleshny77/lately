@@ -21,7 +21,7 @@ type correctPreparedMealPortionInput struct {
 	IdempotencyKey string                          `json:"idempotency_key" jsonschema:"Key for this correction. Reuse it to retry the same correction through MCP or REST."`
 }
 
-func registerPreparedMealPortionTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
+func registerPreparedMealPortionTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead bool) {
 	schema, err := jsonschema.For[correctPreparedMealPortionInput](nil)
 	if err != nil {
 		panic(err)
@@ -58,7 +58,7 @@ func registerPreparedMealPortionTool(server *mcp.Server, store *nutrition.Store,
 		Description: "Correct an existing meal linked to a prepared batch by its known ID and current revision. " +
 			"Use confirmed eaten grams with a known finished batch yield, or an explicitly confirmed fraction of the original whole batch. " +
 			"Clarify unclear quantities, fractions of the remaining batch, or household measures before recording. " +
-			"Reuse the same idempotency key to retry the same correction through MCP or REST. Resolve a revision conflict before sending a new correction.",
+			"Reuse the same idempotency key to retry the same correction through MCP or REST. Resolve a revision conflict before sending a new correction." + foodDayAfterWriteDescription,
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ correctPreparedMealPortionInput) (*mcp.CallToolResult, nutrition.Meal, error) {
 		// Read exact integers before the SDK's float64 normalization can round them.
@@ -91,6 +91,6 @@ func registerPreparedMealPortionTool(server *mcp.Server, store *nutrition.Store,
 			_, response := apiErrorResponse(err)
 			return nil, nutrition.Meal{}, mcpToolError(response)
 		}
-		return nil, meal, nil
+		return foodDayAfterWrite(ctx, store, account, canRead, meal, meal), meal, nil
 	})
 }

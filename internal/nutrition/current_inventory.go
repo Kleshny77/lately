@@ -21,13 +21,13 @@ type CurrentInventory struct {
 
 // Group debits in PostgreSQL so a lot contributes one row regardless of the size of its history.
 // The aggregates are numeric rather than bigint, so intermediate sums do not overflow.
-// Restoring a debit cancels its consumption while keeping the confirmed physical count baseline.
+// A lot confirmed finished stays empty even if an earlier meal is corrected or deleted.
+// Keep those earlier debits in the balance used with historical counts.
 const inventoryLotsQuery = `WITH lots AS (
-	SELECT l.id, COALESCE(i.name, l.manual_name) AS name, COALESCE(r.purchased_at, l.manual_purchased_at) AS purchased_at,
-		l.received_at, l.remaining_quantity_milli, l.expires_on
-	FROM inventory_lots l
-	LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
-	LEFT JOIN food_receipts r ON (r.account_id, r.id) = (l.account_id, l.receipt_id)
+	SELECT l.id, COALESCE(i.name, l.manual_name) AS name, ` + stockLotPurchaseTime + ` AS purchased_at,
+		l.received_at, l.remaining_quantity_milli, l.expires_on, l.finished_at,
+		COALESCE(p.name, '') AS product_name, p.identity AS product_identity, i.identity AS receipt_identity
+	` + stockLotEvidenceSources + `
 	WHERE l.account_id = $1 AND l.quantity_unit = $2
 ), meal_debits AS (
 	SELECT d.lot_id,
@@ -38,25 +38,38 @@ const inventoryLotsQuery = `WITH lots AS (
 		bool_or(d.count_covers_lot) AS count_covers_lot
 	FROM lots l
 	JOIN LATERAL (
-		SELECT d.lot_id, d.quantity_milli, d.spent_not_before, d.restored_at IS NULL AS is_active,
+		SELECT d.lot_id, d.quantity_milli, d.spent_not_before, (d.restored_at IS NULL OR d.restored_at > l.finished_at) AS is_active,
 			COALESCE(d.spent_not_after, d.debited_at) AS latest_spent_at,
 			d.spent_not_before > $3::timestamptz OR
 				(d.spent_not_before = $3::timestamptz AND d.count_position IS NOT DISTINCT FROM 'after'
 					AND anchor.counted_at = $3::timestamptz) AS definitely_after_count,
 			anchor.counted_at <= $3::timestamptz OR
-				(d.restored_at IS NULL AND d.spent_not_after <= $3::timestamptz) AS count_covers_lot
+				((d.restored_at IS NULL OR d.restored_at > l.finished_at) AND d.spent_not_after <= $3::timestamptz) AS count_covers_lot
 		FROM meal_stock_debits d
 		LEFT JOIN inventory_counts anchor ON (anchor.account_id, anchor.id) = (d.account_id, d.time_count_id)
 		WHERE $3::timestamptz IS NOT NULL AND d.account_id = $1 AND d.lot_id = l.id
-			AND (d.restored_at IS NULL OR d.time_count_id IS NOT NULL)
+			AND (d.restored_at IS NULL OR d.restored_at > l.finished_at OR d.time_count_id IS NOT NULL)
 			AND (d.spent_not_after IS NOT NULL OR d.debited_at > $3::timestamptz)
+		UNION ALL
+		SELECT c.lot_id, c.quantity_milli, c.spent_not_before, true, c.spent_not_after,
+			c.spent_not_before > $3::timestamptz, c.spent_not_after <= $3::timestamptz
+		FROM meal_component_stock c
+		WHERE $3::timestamptz IS NOT NULL AND c.account_id = $1 AND c.lot_id = l.id
+			AND (c.restored_at IS NULL OR c.restored_at > l.finished_at)
 	) d ON true
 	GROUP BY d.lot_id
 ), adjustments AS (
-	SELECT a.lot_id, sum(a.quantity_milli) AS quantity
-	FROM inventory_lot_adjustments a JOIN lots l ON l.id = a.lot_id
-	WHERE a.account_id = $1 AND a.adjusted_at > $3::timestamptz
-	GROUP BY a.lot_id
+	SELECT movements.lot_id, sum(movements.quantity_milli) AS quantity
+	FROM (
+		SELECT a.lot_id, a.quantity_milli
+		FROM inventory_lot_adjustments a JOIN lots l ON l.id = a.lot_id
+		WHERE a.account_id = $1 AND a.adjusted_at > $3::timestamptz
+		UNION ALL
+		SELECT p.lot_id, p.removed_quantity_milli
+		FROM stock_package_operations p JOIN lots l ON l.id = p.lot_id
+		WHERE p.account_id = $1 AND p.applied_at > $3::timestamptz
+	) movements
+	GROUP BY movements.lot_id
 ), preparations AS (
 	SELECT i.lot_id, sum(i.quantity_milli) AS quantity
 	FROM prepared_batch_ingredients i
@@ -65,7 +78,7 @@ const inventoryLotsQuery = `WITH lots AS (
 	WHERE i.account_id = $1 AND b.prepared_at > $3::timestamptz
 	GROUP BY i.lot_id
 )
-SELECT l.name, l.purchased_at, l.received_at, l.remaining_quantity_milli,
+SELECT l.name, l.purchased_at, l.received_at, l.remaining_quantity_milli, l.product_name, l.product_identity, l.receipt_identity,
 	COALESCE(l.expires_on < $4::text::date, false),
 	COALESCE(d.count_covers_lot, false), COALESCE(d.possible_quantity, 0)::text,
 	COALESCE(d.exact_quantity, 0)::text, COALESCE(a.quantity, 0)::text, COALESCE(p.quantity, 0)::text
@@ -109,29 +122,51 @@ func (s *Store) calculateCurrentInventory(ctx context.Context, account, rawName,
 		case !errors.Is(err, ErrStockCountNotFound):
 			return err
 		}
+		counts, err := currentStockCountEvidence(ctx, tx, account, purchasedProductQuery{})
+		if err != nil {
+			return err
+		}
+		if countedAt != nil {
+			replaced, err := countSupersededByGroup(ctx, tx, account, count, counts)
+			if err != nil {
+				return err
+			}
+			if replaced {
+				// The newer group count replaces the old per-variant baseline
+				// without assigning any of its quantity to this variant.
+				countedAt, result.LastCount = nil, nil
+				lower.SetInt64(0)
+				upper.SetInt64(0)
+			}
+		}
 		rows, err := tx.Query(ctx, inventoryLotsQuery, account, unit, countedAt, day)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 
-		hasLot, adjusted := false, false
+		hasLot, adjusted, unattributed := false, false, false
 		for rows.Next() {
-			var lotName string
+			var evidence stockProductEvidence
 			var debits inventoryDebits
 			var purchasedAt, receivedAt time.Time
 			var remaining int64
 			var expired, countCoversLot bool
-			if err := rows.Scan(&lotName, &purchasedAt, &receivedAt, &remaining, &expired, &countCoversLot,
+			if err := rows.Scan(&evidence.lotName, &purchasedAt, &receivedAt, &remaining,
+				&evidence.product.Name, &evidence.product.Identity, &evidence.receiptIdentity, &expired, &countCoversLot,
 				&debits.possibleMeal, &debits.meal, &debits.adjustment, &debits.preparation); err != nil {
 				return err
 			}
-			if stockCountNameKey(lotName) != key {
+			if stockCountNameKey(evidence.lotName) != key {
 				continue
 			}
 			hasLot = true
 			switch {
 			case countedAt == nil:
+				if group := latestBroaderCount(counts, evidence, unit, purchasedAt, receivedAt); group != nil {
+					unattributed = unattributed || group.QuantityMilli > 0 || receivedAt.After(group.CountedAt)
+					continue
+				}
 				quantity := big.NewInt(remaining)
 				balance.apply(movementTrackedLotBalances, quantity, quantity)
 				if expired {
@@ -163,6 +198,11 @@ func (s *Store) calculateCurrentInventory(ctx context.Context, account, rawName,
 			if err := details.readPendingTiming(ctx, tx, account, key, unit); err != nil {
 				return err
 			}
+		}
+		if unattributed {
+			// A broader observation cannot establish this variant's balance.
+			// The separate lot resolver still reports proven new arrivals.
+			return nil
 		}
 		if countedAt == nil && !hasLot {
 			return nil
@@ -212,6 +252,64 @@ func (s *Store) calculateCurrentInventory(ctx context.Context, account, rawName,
 		return CurrentInventory{}, err
 	}
 	return result, nil
+}
+
+func countSupersededByGroup(ctx context.Context, tx pgx.Tx, account string, exact StockCount, counts []stockCountEvidence) (bool, error) {
+	var newer []stockCountEvidence
+	for _, row := range counts {
+		if row.count.QuantityUnit == exact.QuantityUnit && row.count.CountedAt.After(exact.CountedAt) {
+			newer = append(newer, row)
+		}
+	}
+	if len(newer) == 0 {
+		return false, nil
+	}
+	if latestBroaderCount(newer, stockProductEvidence{lotName: exact.Name}, exact.QuantityUnit, time.Time{}, time.Time{}) != nil {
+		return true, nil
+	}
+	// The count may refer to a short receipt label while the group refers
+	// to the linked product's name. Check both using the same snapshot.
+	rows, err := tx.Query(ctx, `SELECT `+stockLotEvidenceColumns+`
+		`+stockLotEvidenceSources+`
+		WHERE l.account_id=$1 AND l.quantity_unit=$2`, account, exact.QuantityUnit)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	key := stockCountNameKey(exact.Name)
+	for rows.Next() {
+		var evidence stockProductEvidence
+		p := &evidence.product
+		if err := rows.Scan(&p.ID, &p.Name, &p.Identity, &evidence.lotName, &evidence.receiptIdentity); err != nil {
+			return false, err
+		}
+		if stockCountNameKey(evidence.lotName) == key &&
+			latestBroaderCount(newer, evidence, exact.QuantityUnit, time.Time{}, time.Time{}) != nil {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// A group count can exclude an old lot without allocating the total to a
+// variant. A lot is provably newer only when bought and registered later.
+func latestBroaderCount(counts []stockCountEvidence, evidence stockProductEvidence, unit string, purchasedAt, receivedAt time.Time) *StockCount {
+	var latest *StockCount
+	lotKey := stockCountNameKey(evidence.lotName)
+	for i := range counts {
+		row := &counts[i]
+		count := &row.count
+		if count.QuantityUnit != unit || row.key == lotKey ||
+			purchasedAt.After(count.CountedAt) && receivedAt.After(count.CountedAt) ||
+			len(row.query.terms) == 0 || !evidence.matches(row.query) {
+			continue
+		}
+		if latest == nil || count.CountedAt.After(latest.CountedAt) ||
+			count.CountedAt.Equal(latest.CountedAt) && count.QuantityMilli > latest.QuantityMilli {
+			latest = count
+		}
+	}
+	return latest
 }
 
 func countMayIncludeExpiredLots(ctx context.Context, tx pgx.Tx, account, key string, count StockCount, day string) (bool, error) {

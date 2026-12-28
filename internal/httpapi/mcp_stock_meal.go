@@ -84,7 +84,7 @@ func stockMealRecordingSchema(requireStockDebit bool) *jsonschema.Schema {
 	return recordSchema
 }
 
-func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
+func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead bool) {
 	recordSchema := stockMealRecordingSchema(true)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "record_stock_meal",
@@ -94,7 +94,7 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 			"Use only an explicitly identified lot. If the lot or unit is unknown, record the corresponding pending reason. Never choose between lots or infer an expiry date. " +
 			"After interruption, use check_stock_meal_recording or retry only after confirming that the same Lately account is connected. " +
 			"Send the exact original arguments, including the original idempotency key. If the account, arguments or key are uncertain, do not retry. " +
-			"The returned stock status describes this original command.",
+			"The returned stock status describes this original command." + foodDayAfterWriteDescription,
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ recordStockMealInput) (*mcp.CallToolResult, recordedStockMeal, error) {
 		operation, command, err := parseStockMealRecording(req.Params.Arguments)
@@ -110,7 +110,8 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 			_, response := apiErrorResponse(err)
 			return nil, recordedStockMeal{}, mcpToolError(response)
 		}
-		return nil, stockMealRecording(meal, command), nil
+		recording := stockMealRecording(meal, command)
+		return foodDayAfterWrite(ctx, store, account, canRead, recording, meal), recording, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -121,7 +122,7 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 			"If the account, original arguments or key are unknown, do not guess or automatically submit another recording. " +
 			"A confirmed result contains the original receipt, including the stock state when it was saved. " +
 			"An unconfirmed result means the server has no receipt yet; the original request may still commit. " +
-			"Only retry on the same account with the exact same arguments and key.",
+			"Only retry on the same account with the exact same arguments and key." + foodDayAfterWriteDescription,
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ recordStockMealInput) (*mcp.CallToolResult, checkedStockMealRecording, error) {
 		operation, command, err := parseStockMealRecording(req.Params.Arguments)
@@ -141,7 +142,8 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 			return nil, checkedStockMealRecording{Status: "unconfirmed"}, nil
 		}
 		recording := stockMealRecording(*meal, command)
-		return nil, checkedStockMealRecording{Status: "confirmed", Recording: &recording}, nil
+		result := checkedStockMealRecording{Status: "confirmed", Recording: &recording}
+		return foodDayAfterWrite(ctx, store, account, canRead, result, *meal), result, nil
 	})
 
 	completeSchema, err := jsonschema.For[completeStockMealInput](nil)
