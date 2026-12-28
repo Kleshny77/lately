@@ -2417,6 +2417,59 @@ paths:
                       revision: 2
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/meals/{id}/time:
+    parameters:
+      - $ref: '#/components/parameters/MealId'
+    patch:
+      operationId: correctMealTime
+      summary: Исправить фактическое время приёма пищи
+      description: |
+        Сохраняет тот же ID и увеличивает ревизию. Календарная дата определяется
+        по локальному времени в переданном смещении, момент сохраняется в UTC
+        с точностью до микросекунды. Пищевой день пересчитывается по существующим
+        правилам. При наличии списаний сервер сверяет их с исправленным временем
+        и возвращает результат по каждому компоненту, включая прямое списание.
+        Если допустимая партия неоднозначна или отсутствует, списание может
+        перейти в ожидающее подтверждения состояние.
+        Повтор той же команды возвращает исходную квитанцию. Для обновления
+        текущих итогов прочитайте оба затронутых пищевых дня.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: Один объект JSON размером до 4096 байт.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CorrectMealTime'
+            example: {revision: 1, consumed_at: '2026-12-04T01:00:00+03:00'}
+      responses:
+        '200':
+          description: Исправленный приём с результатами списаний или сохранённая квитанция той же команды.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CorrectMealTimeResult'
+        '400':
+          description: Некорректный ключ, тело, ревизия или точное время.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/MealNotFound'
+        '409':
+          description: Ключ использован для другой команды или версия записи изменилась.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/OperationKeyReusedError'
+                  - $ref: '#/components/schemas/RevisionConflictError'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/meals/{id}/prepared-portion:
     parameters:
       - $ref: '#/components/parameters/MealId'
@@ -5778,6 +5831,57 @@ components:
         Исходная расшифровка после подтверждения. Принимается текст до 2000 кодовых точек Unicode,
         без нулевого символа и хотя бы с одним непробельным символом. Пробелы и переносы сохраняются.
         При отсутствии поля или значении null выполняется обычная команда.
+    CorrectMealTime:
+      type: object
+      required: [revision, consumed_at]
+      additionalProperties: false
+      properties:
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740990
+        consumed_at:
+          type: string
+          format: date-time
+          description: Подтверждённое фактическое время со смещением или Z; локальная дата этого времени определяет календарную дату записи.
+    CorrectMealTimeResult:
+      type: object
+      required: [meal, components]
+      additionalProperties: false
+      properties:
+        meal:
+          $ref: '#/components/schemas/Meal'
+        components:
+          type: array
+          description: Исходы списаний; пустой массив, если списаний нет.
+          items:
+            type: object
+            required: [name, status]
+            additionalProperties: false
+            properties:
+              name: {type: string}
+              status: {type: string, enum: [completed, pending]}
+              reason: {type: string, enum: [quantity_unknown, stock_needs_check]}
+              debit:
+                type: object
+                required: [lot_id, quantity_milli, quantity_unit]
+                additionalProperties: false
+                properties:
+                  lot_id: {type: string, format: uuid}
+                  quantity_milli:
+                    type: string
+                    pattern: '^[1-9][0-9]{0,18}$'
+                    description: Точное количество в тысячных долях единицы, представленное десятичной строкой.
+                  quantity_unit:
+                    $ref: '#/components/schemas/StockQuantityUnit'
+            if:
+              properties:
+                status: {const: completed}
+            then:
+              required: [debit]
+            else:
+              required: [reason]
     CorrectMealPortion:
       type: object
       required: [grams, revision]

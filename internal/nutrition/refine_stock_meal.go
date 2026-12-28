@@ -141,7 +141,7 @@ func refineStockMeal(ctx context.Context, tx pgx.Tx, account, id string, input R
 			replacementName = &name
 		}
 	} else {
-		debit, question, err = refineMealDebit(ctx, tx, account, id, input)
+		debit, question, err = refineMealDebit(ctx, tx, account, id, input, current.ConsumedAt)
 	}
 	if err != nil {
 		return RefinedStockMeal{}, err
@@ -173,7 +173,7 @@ func refineStockMeal(ctx context.Context, tx pgx.Tx, account, id string, input R
 	return result, nil
 }
 
-func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, input RefineStockMeal) (StockDebitState, *stockTimingQuestion, error) {
+func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, input RefineStockMeal, mealTime *time.Time) (StockDebitState, *stockTimingQuestion, error) {
 	record, err := readMealStockDebit(tx.QueryRow(ctx, mealStockDebitQuery, account, mealID))
 	if err != nil {
 		return StockDebitState{}, nil, err
@@ -184,6 +184,9 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 		}
 		_, err := readRefinementLot(ctx, tx, account, input.ProductID, record.debit.LotID)
 		return record.state(), nil, err
+	}
+	if record.reason == "" {
+		mealTime = nil
 	}
 	var question *stockTimingQuestion
 	if record.reason == stockTimingUnknown {
@@ -218,6 +221,14 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 	if lot.remaining < debit.QuantityMilli {
 		return StockDebitState{}, nil, ErrInsufficientStock
 	}
+	if mealTime != nil {
+		if mealTime.Before(lot.purchasedAt) || (input.ConsumedAt != nil && !input.ConsumedAt.Equal(*mealTime)) {
+			return StockDebitState{}, nil, InvalidStockInput{Field: "stock_debit.consumed_at"}
+		}
+		if input.CountID == nil {
+			input.ConsumedAt = mealTime
+		}
+	}
 	if input.ConsumedAt == nil && input.CountID == nil {
 		if question == nil {
 			question, err = affectedStockCount(ctx, tx, account, lot)
@@ -241,6 +252,15 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 		return StockDebitState{}, nil, err
 	}
 	countID, position := input.CountID, input.CountPosition
+	if mealTime != nil && input.CountID != nil {
+		// Respect an explicitly chosen count only when it agrees with the
+		// meal's already confirmed exact time.
+		if mealTime.Before(first) || mealTime.After(last) ||
+			(position == "after" && mealTime.Equal(first)) {
+			return StockDebitState{}, nil, InvalidStockInput{Field: "stock_debit.position"}
+		}
+		first, last = *mealTime, *mealTime
+	}
 	if input.ConsumedAt != nil {
 		count, err := readStockCount(tx.QueryRow(ctx, latestStockCountQuery, account, stockCountNameKey(lot.evidence.lotName), lot.unit))
 		switch {
