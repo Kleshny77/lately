@@ -5310,12 +5310,24 @@ components:
       additionalProperties: false
       oneOf:
         - required: [receipt_id, item_position]
-          not: {required: [manual_purchase]}
+          not:
+            anyOf:
+              - required: [manual_purchase]
+              - required: [bundle_parent_lot_id]
+              - required: [bundle_component]
         - required: [manual_purchase]
           not:
             anyOf:
               - required: [receipt_id]
               - required: [item_position]
+              - required: [bundle_parent_lot_id]
+              - required: [bundle_component]
+        - required: [bundle_parent_lot_id, bundle_component]
+          not:
+            anyOf:
+              - required: [receipt_id]
+              - required: [item_position]
+              - required: [manual_purchase]
       properties:
         id: {type: string, format: uuid}
         receipt_id: {type: string, format: uuid}
@@ -5329,6 +5341,22 @@ components:
             name:
               $ref: '#/components/schemas/ProductName'
             purchased_at: {type: string, format: date-time}
+        bundle_parent_lot_id:
+          type: string
+          format: uuid
+          description: ID исходной партии набора.
+        bundle_component:
+          type: object
+          required: [product_id, name]
+          additionalProperties: false
+          properties:
+            product_id: {type: string, format: uuid}
+            name:
+              $ref: '#/components/schemas/ProductName'
+        finished_at:
+          type: string
+          format: date-time
+          description: Момент подтверждённого окончания партии.
         received_quantity_milli:
           $ref: '#/components/schemas/StockQuantityMilli'
         remaining_quantity_milli:

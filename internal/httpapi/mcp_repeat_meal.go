@@ -55,7 +55,7 @@ func registerRepeatMealTool(server *mcp.Server, store *nutrition.Store, authoriz
 			"Omit grams to use the source weight. Use the source revision shown to the user. " +
 			"Keep the original meal and its stock records intact. Handle any new stock debit separately with a confirmed lot. " +
 			"After an interruption or an unconfirmed result, retry only on the same verified Lately account with the same source, revision, date, grams and idempotency key. " +
-			"Refresh the selection after a revision conflict.",
+			"Refresh the selection after a revision conflict." + foodDayAfterWriteDescription,
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ repeatMealInput) (*mcp.CallToolResult, nutrition.Meal, error) {
 		// The SDK's float64 normalization can round a revision used for compare-and-set.
@@ -84,6 +84,6 @@ func registerRepeatMealTool(server *mcp.Server, store *nutrition.Store, authoriz
 			_, response := apiErrorResponse(err)
 			return nil, nutrition.Meal{}, mcpToolError(response)
 		}
-		return nil, meal, nil
+		return foodDayAfterWrite(ctx, store, account, true, meal, meal), meal, nil
 	})
 }

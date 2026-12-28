@@ -74,19 +74,29 @@ func (e receiptPackageEvidence) unresolved(productID, unit string, receipt *Prod
 }
 
 func checkReceiptPackageForDebit(ctx context.Context, tx pgx.Tx, account, lotID string) error {
-	var productID, unit string
-	var identity *ProductIdentity
+	var unit string
+	var stock stockProductEvidence
 	var evidence receiptPackageEvidence
-	err := tx.QueryRow(ctx, `SELECT COALESCE(i.product_id::text, ''), l.quantity_unit, i.identity, `+receiptBarcodeCardColumns+`
+	p := &stock.product
+	// A pre-manual-lot schema can still accept food debits during an upgrade.
+	// Missing manual fields there are equivalent to NULL; receipt evidence
+	// remains available, and current manual lots still join their exact card.
+	err := tx.QueryRow(ctx, `SELECT COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity,
+		COALESCE(i.name, to_jsonb(l)->>'manual_name'), i.identity, l.quantity_unit, `+receiptBarcodeCardColumns+`
 		FROM inventory_lots l
-		JOIN food_receipt_items i ON (i.account_id,i.receipt_id,i.position)=(l.account_id,l.receipt_id,l.item_position)
+		LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
+		LEFT JOIN food_products p ON p.account_id=l.account_id AND p.id=COALESCE(i.product_id, (to_jsonb(l)->>'manual_product_id')::uuid)
 		`+receiptBarcodeCard+` WHERE l.account_id=$1 AND l.id=$2`, account, lotID).
-		Scan(&productID, &unit, &identity, &evidence.barcodeCardID, &evidence.barcodeIdentity)
+		Scan(&p.ID, &p.Name, &p.Identity, &stock.lotName, &stock.receiptIdentity, &unit, &evidence.barcodeCardID, &evidence.barcodeIdentity)
+	productID, identity := p.ID, stock.receiptIdentity
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if stockIdentityConflict(stock) {
+		return ErrStockProductMismatch
 	}
 	if evidence.appliesTo(productID, identity) && evidence.barcodeIdentity.Variant == nil &&
 		(identity.Variant != nil || unit != "piece") {

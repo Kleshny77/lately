@@ -1,0 +1,27 @@
+CREATE TABLE meal_component_stock (
+    account_id text NOT NULL,
+    meal_id uuid NOT NULL,
+    position smallint NOT NULL CHECK (position BETWEEN 1 AND 100),
+    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 160),
+    requested_debit jsonb,
+    expected_remaining_milli bigint CHECK (expected_remaining_milli >= 0),
+    pending_reason text CHECK (pending_reason IN ('quantity_unknown', 'stock_needs_check')),
+    lot_id uuid,
+    quantity_milli bigint CHECK (quantity_milli > 0),
+    debited_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    spent_not_before timestamptz,
+    spent_not_after timestamptz,
+    restored_at timestamptz,
+    PRIMARY KEY (account_id, meal_id, position),
+    FOREIGN KEY (account_id, meal_id) REFERENCES meals (account_id, id),
+    FOREIGN KEY (account_id, lot_id) REFERENCES inventory_lots (account_id, id),
+    CHECK ((requested_debit IS NULL) = (expected_remaining_milli IS NULL)),
+    CHECK ((requested_debit IS NULL) = (pending_reason IS NOT DISTINCT FROM 'quantity_unknown')),
+    CHECK ((pending_reason IS NULL) = (lot_id IS NOT NULL)),
+    CHECK ((lot_id IS NOT NULL) = (quantity_milli IS NOT NULL)),
+    CHECK ((lot_id IS NOT NULL) = (spent_not_before IS NOT NULL)),
+    CHECK ((lot_id IS NOT NULL) = (spent_not_after IS NOT NULL)),
+    CHECK (restored_at IS NULL OR lot_id IS NOT NULL),
+    CHECK (spent_not_before <= spent_not_after)
+);
+CREATE INDEX meal_component_stock_by_lot ON meal_component_stock (account_id, lot_id) WHERE lot_id IS NOT NULL;
