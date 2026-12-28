@@ -3,6 +3,7 @@ package nutrition
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -93,8 +94,47 @@ func (s *Store) completeStockDebit(ctx context.Context, account, mealID string, 
 		case record.reason == "":
 			return ErrStockDebitNotPending
 		case record.debit.LotID == "":
-			if err := recordStockDebit(ctx, tx, account, mealID, debit, checkLotProduct); err != nil {
+			var at *time.Time
+			if err := tx.QueryRow(ctx, `SELECT (to_jsonb(m)->>'consumed_at')::timestamptz FROM meals m
+				WHERE account_id=$1 AND id=$2`, account, mealID).Scan(&at); err != nil {
 				return err
+			}
+			if at == nil {
+				if err := recordStockDebit(ctx, tx, account, mealID, debit, checkLotProduct); err != nil {
+					return err
+				}
+			} else {
+				lot, err := readMealTimeLot(ctx, tx, account, debit.LotID)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrStockLotNotFound
+				}
+				if err != nil {
+					return err
+				}
+				if lot.purchased.After(*at) {
+					return InvalidStockInput{Field: "stock_debit.consumed_at"}
+				}
+				if checkLotProduct {
+					if err := checkStockMealProduct(ctx, tx, account, mealID, debit.LotID); err != nil {
+						return err
+					}
+				}
+				var countID *string
+				var position string
+				count, err := readStockCount(tx.QueryRow(ctx, latestStockCountQuery, account, stockCountNameKey(lot.evidence.lotName), lot.unit))
+				switch {
+				case errors.Is(err, ErrStockCountNotFound):
+				case err != nil:
+					return err
+				case !count.CountedAt.Before(lot.purchased):
+					countID, position = &count.ID, "before"
+					if at.After(count.CountedAt) {
+						position = "after"
+					}
+				}
+				if err := recordTimedStockDebit(ctx, tx, account, mealID, debit, *at, *at, countID, position); err != nil {
+					return err
+				}
 			}
 			record.debit = debit
 		case record.debit != debit:

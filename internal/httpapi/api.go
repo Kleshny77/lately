@@ -71,6 +71,7 @@ func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitSto
 	mux.HandleFunc("GET /v1/meals/{id}", api.withSession(api.getMeal))
 	mux.HandleFunc("DELETE /v1/meals/{id}", api.withSession(api.deleteMeal))
 	mux.HandleFunc("PATCH /v1/meals/{id}/portion", api.withSession(api.correctPortion))
+	mux.HandleFunc("PATCH /v1/meals/{id}/time", api.withSession(api.correctMealTime))
 	mux.HandleFunc("PATCH /v1/meals/{id}/prepared-portion", api.withSession(api.correctPreparedPortion))
 	mux.HandleFunc("GET /v1/meals/{id}/prepared-nutrients", api.withSession(api.getPreparedPortionNutrients))
 	mux.HandleFunc("GET /v1/meals/{id}/revisions", api.withSession(api.getHistory))

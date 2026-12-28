@@ -100,6 +100,7 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 		registerPreparedMealPortionTool(server, store, authorizedAccount, canRead)
 		registerStockMealTools(server, store, authorizedAccount, canRead)
 		registerComponentStockMealTools(server, store, authorizedAccount, canRead)
+		registerMealTimeCorrectionTool(server, store, authorizedAccount, canRead)
 		registerMealItemsTool(server, store, authorizedAccount, canRead)
 		registerRefineStockMealTool(server, store, authorizedAccount, canRead)
 	}
