@@ -218,7 +218,7 @@ func (s *Store) planComponentLot(ctx context.Context, tx pgx.Tx, account string,
 		at.After(now) || stockExpiryStatus(expiry, s.inventoryDay(at)) == "expired" {
 		return componentLotPlan{}, nil
 	}
-	if exact, possible := stockCountCoverage(counts, evidence, unit, purchased, received); exact || possible {
+	if exact, possible := stockAvailabilityCountCoverage(counts, evidence, unit, purchased, received); exact || possible || stockIdentityConflict(evidence) {
 		return componentLotPlan{}, nil
 	}
 	first := purchased

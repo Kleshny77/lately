@@ -2,6 +2,7 @@ package nutrition
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -150,6 +151,10 @@ func TestCompactEnergyDrinkSugarLabelsRespectPhysicalCount(t *testing.T) {
 	if err != nil || len(got.Items) != 0 || got.Status != "needs_check" {
 		t.Fatalf("zero-count lot %s must not return to available stock: %+v, %v", old.ID, got, err)
 	}
+	legacy, err := f.store.CurrentInventory(t.Context(), inventoryOwner, "Тестовый энергетик зеро", "piece")
+	if err != nil || legacy.RecipeAvailableMilli != nil {
+		t.Fatalf("legacy recipe balance returned the covered alias: %+v %v", legacy, err)
+	}
 }
 
 func TestCompactEnergyDrinkSugarConflictWithinSource(t *testing.T) {
@@ -209,6 +214,9 @@ func TestCompactEnergyDrinkConflictingSourceExcludedFromStock(t *testing.T) {
 		}
 	}
 	for _, lot := range []StockLot{cardLot, receiptLot} {
+		if _, err := f.store.Create(ctx, inventoryOwner, "consume-conflict-"+lot.ID, CreateMeal{Name: "Тестовая порция", Date: "2026-11-24", Grams: 180, StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 1000, QuantityUnit: "piece"}}); !errors.Is(err, ErrStockProductMismatch) {
+			t.Fatalf("direct food debit of conflicting %s: %v", lot.ID, err)
+		}
 		stored, err := f.store.StockLot(ctx, inventoryOwner, lot.ID)
 		if err != nil || stored.RemainingQuantityMilli != lot.RemainingQuantityMilli {
 			t.Fatalf("read must preserve physical quantity for %s: %+v, %v", lot.ID, stored, err)

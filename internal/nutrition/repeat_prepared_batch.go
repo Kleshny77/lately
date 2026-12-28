@@ -346,8 +346,8 @@ func readRepeatCurrentLots(ctx context.Context, tx pgx.Tx, account string, produ
 			continue
 		}
 		lot.expiryStatus = stockExpiryStatus(expiresOn, localDay)
-		exact, possible := stockCountCoverage(counts, evidence, unit, purchased, received)
-		if lot.expiryStatus != "expired" && !exact && !possible {
+		exact, possible := stockAvailabilityCountCoverage(counts, evidence, unit, purchased, received)
+		if lot.expiryStatus != "expired" && !exact && !possible && !stockIdentityConflict(evidence) {
 			result[key] = append(result[key], lot)
 		}
 	}

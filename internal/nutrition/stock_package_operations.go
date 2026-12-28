@@ -101,6 +101,12 @@ func (s *Store) OpenStockBundle(ctx context.Context, account, operation, lotID s
 			if lot.parentID != nil || stockExpiryStatus(lot.expiry, s.inventoryDay(at)) == "expired" {
 				return OpenedStockBundle{}, 0, InvalidStockInput{Field: "lot_id"}
 			}
+			if exact, possible := stockAvailabilityCountCoverage(counts, lot.evidence, lot.unit, lot.purchasedAt, lot.receivedAt); exact || possible {
+				return OpenedStockBundle{}, 0, ErrStockLotNeedsCountCheck
+			}
+			if stockIdentityConflict(lot.evidence) {
+				return OpenedStockBundle{}, 0, ErrStockProductMismatch
+			}
 			quantity, err := bundleOpeningQuantity(lot, input.Components)
 			if err != nil {
 				return OpenedStockBundle{}, 0, err
@@ -120,7 +126,7 @@ func (s *Store) OpenStockBundle(ctx context.Context, account, operation, lotID s
 					return OpenedStockBundle{}, 0, err
 				}
 				evidence := stockProductEvidence{product: product, lotName: product.Name}
-				if exact, possible := stockCountCoverage(counts, evidence, component.QuantityUnit, lot.purchasedAt, at); exact || possible {
+				if exact, possible := stockAvailabilityCountCoverage(counts, evidence, component.QuantityUnit, lot.purchasedAt, at); exact || possible {
 					return OpenedStockBundle{}, 0, ErrStockLotNeedsCountCheck
 				}
 				// Opening makes the component separately trackable but does not buy it again.

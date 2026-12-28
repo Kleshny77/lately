@@ -78,3 +78,30 @@ func TestFinishedStockLotStaysEmptyAfterDeletingEarlierMeal(t *testing.T) {
 		t.Fatalf("second finish: created=%t err=%v", created, err)
 	}
 }
+
+func TestStockBundleAliasCountBlocksOpeningButAllowsFinish(t *testing.T) {
+	f := openInventoryFixture(t)
+	ctx := t.Context()
+	at := time.Now().Add(-time.Hour)
+	lot := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый энергетик зеро", "piece", 2000, at), at)
+	f.count("Тестовый энергетик без сахара", 0, at.Add(time.Minute))
+	first, err := f.store.CreateProduct(ctx, inventoryOwner, "Тестовый компонент один")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.store.CreateProduct(ctx, inventoryOwner, "Тестовый компонент два")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := OpenStockBundleInput{Components: []StockBundleComponent{{ProductID: first.ID, QuantityMilli: 1000, QuantityUnit: "piece"}, {ProductID: second.ID, QuantityMilli: 1000, QuantityUnit: "piece"}}}
+	if _, created, err := f.store.OpenStockBundle(ctx, inventoryOwner, "open-alias", lot.ID, input); created || !errors.Is(err, ErrStockLotNeedsCountCheck) {
+		t.Fatalf("covered lot opened: %t %v", created, err)
+	}
+	saved, err := f.store.StockLot(ctx, inventoryOwner, lot.ID)
+	if err != nil || saved.RemainingQuantityMilli != 2000 {
+		t.Fatalf("changed covered lot: %+v %v", saved, err)
+	}
+	if _, created, err := f.store.FinishStockLot(ctx, inventoryOwner, "finish-alias", lot.ID); err != nil || !created {
+		t.Fatalf("could not close covered lot: %t %v", created, err)
+	}
+}

@@ -220,7 +220,6 @@ func readCompactStockLot(row pgx.Row, counts []stockCountEvidence, day string) (
 	item.IdentityStatus = "unverified"
 	variant := productVariant(evidence.receiptIdentity)
 	card := productVariant(p.Identity)
-	variantConflict := card != nil && variant != nil && *variantKey(card) != *variantKey(variant)
 	if p.Identity != nil || bundleComponent && p.ID != "" {
 		item.ProductID = p.ID
 		item.IdentityStatus = "verified_card"
@@ -232,16 +231,13 @@ func readCompactStockLot(row pgx.Row, counts []stockCountEvidence, day string) (
 		item.Brand, item.Variant = variant.Brand, variant.Name
 		item.PackageQuantityMilli, item.PackageUnit = strconv.FormatInt(variant.PackageQuantityMilli, 10), variant.PackageUnit
 	}
-	exact, possible := stockCountCoverage(counts, evidence, item.QuantityUnit, item.PurchasedAt, item.ObservedAt)
-	if !exact && !possible {
-		possible = compactStockCoveredByAlias(counts, evidence, *item)
-	}
+	exact, possible := stockAvailabilityCountCoverage(counts, evidence, item.QuantityUnit, item.PurchasedAt, item.ObservedAt)
 	switch {
 	case item.ExpiryStatus == "expired":
 		decision.Reason = "expired_lot"
 	case exact || possible:
 		decision.Reason = "physical_count_covers_lot"
-	case variantConflict || compactStockSugarConflict(evidence) || packageEvidence.unresolved(p.ID, item.QuantityUnit, evidence.receiptIdentity):
+	case stockIdentityConflict(evidence) || packageEvidence.unresolved(p.ID, item.QuantityUnit, evidence.receiptIdentity):
 		decision.Reason = "package_conflict"
 	default:
 		decision.Available = true
@@ -342,18 +338,6 @@ func (p *inventoryPage) finish(result *CurrentInventorySnapshot, input CurrentIn
 	}
 }
 
-// Alias expansion can hide an uncertain old lot but cannot allocate a count
-// to one package or make that lot available.
-func compactStockCoveredByAlias(counts []stockCountEvidence, evidence stockProductEvidence, lot CurrentInventoryItem) bool {
-	for _, count := range counts {
-		if count.count.QuantityUnit == lot.QuantityUnit && len(count.query.terms) != 0 &&
-			(!lot.PurchasedAt.After(count.count.CountedAt) || !lot.ObservedAt.After(count.count.CountedAt)) &&
-			compactStockMatches(count.query, evidence) {
-			return true
-		}
-	}
-	return false
-}
 func compactStockCountMatches(query purchasedProductQuery, count stockCountEvidence) bool {
 	if query.packageUnit != "" && count.query.packageUnit != "" &&
 		(query.packageUnit != count.query.packageUnit || query.packageQuantityMilli != count.query.packageQuantityMilli) {

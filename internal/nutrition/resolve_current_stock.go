@@ -137,6 +137,7 @@ func (s *Store) resolveCurrentStock(ctx context.Context, account, query string, 
 	if err != nil {
 		return CurrentStockResolution{}, err
 	}
+	search.terms = normalizeStockWords(search.terms)
 	result := CurrentStockResolution{
 		Candidates: []CurrentStockProduct{}, CountObservations: []CurrentStockCount{},
 		ExpiryAsOf: s.inventoryDay(at),
@@ -250,13 +251,14 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 			return err
 		}
 		unresolvedPackage := packageEvidence.unresolved(p.ID, lot.QuantityUnit, evidence.receiptIdentity)
+		identityConflict := stockIdentityConflict(evidence)
 		if unresolvedPackage && evidence.receiptIdentity.Variant == nil {
 			// A total weight line could be relevant to any size of this product.
 			nameOnly := purchasedProductQuery{terms: search.terms}
-			if !evidence.matches(nameOnly) {
+			if !evidence.matches(nameOnly) && !compactStockMatches(nameOnly, evidence) {
 				continue
 			}
-		} else if !evidence.matches(search) {
+		} else if !compactStockMatches(search, evidence) && !(identityConflict && evidence.matches(search)) {
 			continue
 		}
 		result.HasPurchaseHistory = result.HasPurchaseHistory || !bundleComponent
@@ -266,15 +268,15 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 		if expired {
 			appendStockExpiryCheck(result, evidence, lot)
 		}
-		if unresolvedPackage {
-			exact, possible := stockCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
+		if unresolvedPackage || identityConflict {
+			exact, possible := stockAvailabilityCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
 			if !expired && !exact && !possible {
 				result.NeedsCheck = true
 				result.NeedsPackagePhoto = true
 			}
 			continue
 		}
-		exact, possible := stockCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
+		exact, possible := stockAvailabilityCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
 		if p.Identity == nil && !bundleComponent {
 			result.NeedsCheck = true
 			if quantity > 0 && !expired && !exact && !possible && len(result.UnlinkedReceiptLots) < maxCurrentStockLots {
@@ -352,6 +354,36 @@ func appendStockSearchLot(products *[]CurrentStockProduct, positions map[string]
 	}
 	candidate.Lots = append(candidate.Lots, lot)
 	return true
+}
+
+// Alias expansion can hide an uncertain old lot but cannot allocate a count
+// to one package or make that lot available.
+func stockAvailabilityCountCoverage(counts []stockCountEvidence, evidence stockProductEvidence, unit string, purchasedAt, receivedAt time.Time) (exact, possible bool) {
+	exact, possible = stockCountCoverage(counts, evidence, unit, purchasedAt, receivedAt)
+	if exact || possible {
+		return exact, possible
+	}
+	for i := range counts {
+		count := &counts[i]
+		if count.count.QuantityUnit != unit || len(count.query.terms) == 0 ||
+			(purchasedAt.After(count.count.CountedAt) && receivedAt.After(count.count.CountedAt)) {
+			continue
+		}
+		query := count.query
+		query.terms = normalizeStockWords(slices.Clone(query.terms))
+		if compactStockMatches(query, evidence) {
+			possible = true
+			if count.compatiblePackage {
+				count.shown = true
+			}
+		}
+	}
+	return exact, possible
+}
+
+func stockIdentityConflict(evidence stockProductEvidence) bool {
+	card, receipt := productVariant(evidence.product.Identity), productVariant(evidence.receiptIdentity)
+	return card != nil && receipt != nil && *variantKey(card) != *variantKey(receipt) || compactStockSugarConflict(evidence)
 }
 
 func stockCountCoverage(counts []stockCountEvidence, evidence stockProductEvidence, unit string, purchasedAt, receivedAt time.Time) (exact, possible bool) {

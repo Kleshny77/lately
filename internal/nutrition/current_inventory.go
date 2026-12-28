@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -161,6 +162,10 @@ func (s *Store) calculateCurrentInventory(ctx context.Context, account, rawName,
 				continue
 			}
 			hasLot = true
+			if remaining > 0 && stockIdentityConflict(evidence) {
+				unattributed = true
+				continue
+			}
 			switch {
 			case countedAt == nil:
 				if group := latestBroaderCount(counts, evidence, unit, purchasedAt, receivedAt); group != nil {
@@ -301,7 +306,12 @@ func latestBroaderCount(counts []stockCountEvidence, evidence stockProductEviden
 		count := &row.count
 		if count.QuantityUnit != unit || row.key == lotKey ||
 			purchasedAt.After(count.CountedAt) && receivedAt.After(count.CountedAt) ||
-			len(row.query.terms) == 0 || !evidence.matches(row.query) {
+			len(row.query.terms) == 0 {
+			continue
+		}
+		query := row.query
+		query.terms = normalizeStockWords(slices.Clone(query.terms))
+		if !evidence.matches(row.query) && !compactStockMatches(query, evidence) {
 			continue
 		}
 		if latest == nil || count.CountedAt.After(latest.CountedAt) ||
@@ -333,7 +343,7 @@ func countMayIncludeExpiredLots(ctx context.Context, tx pgx.Tx, account, key str
 			&unit, &purchasedAt, &receivedAt); err != nil {
 			return false, err
 		}
-		if exact, possible := stockCountCoverage(counts, evidence, unit, purchasedAt, receivedAt); exact || possible {
+		if exact, possible := stockAvailabilityCountCoverage(counts, evidence, unit, purchasedAt, receivedAt); exact || possible {
 			return true, nil
 		}
 	}
