@@ -41,6 +41,7 @@ func normalizeMealProduct(productID *string, estimate *ProteinEstimate, exact *i
 }
 
 type mealProductProtein struct {
+	sourceLot string
 	versionID *string
 	exact     *int
 	estimate  *ProteinEstimate
@@ -70,7 +71,7 @@ func readMealProductProtein(ctx context.Context, tx pgx.Tx, account, productID s
 			FROM food_product_composition_versions version
 			JOIN food_product_nutrients nutrient
 				ON (nutrient.account_id, nutrient.product_id, nutrient.composition_version_id) = (version.account_id, version.product_id, version.id)
-			WHERE version.account_id=$1 AND version.product_id=$2 AND nutrient.nutrient_code='protein'
+			WHERE version.source_lot_id IS NULL AND version.account_id=$1 AND version.product_id=$2 AND nutrient.nutrient_code='protein'
 				AND nutrient.basis_unit='g' AND nutrient.basis_milli=$3 AND nutrient.amount_milli <= CASE nutrient.unit
 					WHEN 'g' THEN $3::bigint WHEN 'mg' THEN $3::bigint*1000 END
 			ORDER BY version.recorded_at DESC, version.id DESC LIMIT 1
@@ -96,7 +97,7 @@ func readMealProductProtein(ctx context.Context, tx pgx.Tx, account, productID s
 		return mealProductProtein{}, err
 	}
 	if search.PackageReadingID != nil {
-		reading, err := readPackageReading(tx.QueryRow(ctx, packageReadingByID, account, productID, *search.PackageReadingID))
+		reading, err := readPackageReading(tx.QueryRow(ctx, packageReadingByID+" AND source_lot_id IS NULL", account, productID, *search.PackageReadingID))
 		if err != nil && !errors.Is(err, ErrPackageReadingNotFound) {
 			return mealProductProtein{}, err
 		}
@@ -169,7 +170,7 @@ func confirmPendingMealProtein(ctx context.Context, tx pgx.Tx, account string, c
 		return nil
 	}
 	rows, err := tx.Query(ctx, `SELECT id::text, household_portion FROM meals
-		WHERE account_id=$1 AND product_id=$2 AND composition_version_id IS NULL AND deleted_at IS NULL ORDER BY id`,
+		WHERE account_id=$1 AND product_id=$2 AND composition_version_id IS NULL AND source_lot_id IS NULL AND deleted_at IS NULL ORDER BY id`,
 		account, composition.ProductID)
 	if err != nil {
 		return err

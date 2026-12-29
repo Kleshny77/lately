@@ -230,7 +230,7 @@ func savePackageReading(ctx context.Context, tx pgx.Tx, account, operation, prod
 	if input.CompositionVersionID != nil {
 		var exists bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_product_composition_versions
-			WHERE account_id=$1 AND product_id=$2 AND id=$3)`, account, productID, *input.CompositionVersionID).Scan(&exists)
+			WHERE account_id=$1 AND product_id=$2 AND id=$3 AND source_lot_id IS NULL)`, account, productID, *input.CompositionVersionID).Scan(&exists)
 		if err != nil {
 			return err
 		}

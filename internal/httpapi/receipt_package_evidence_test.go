@@ -17,11 +17,13 @@ import (
 )
 
 func TestConflictingReceiptPackageWaitsForVerifiedLabel(t *testing.T) {
-	t.Run("REST", func(t *testing.T) { checkReceiptPackage(t, false) })
-	t.Run("OAuth MCP", func(t *testing.T) { checkReceiptPackage(t, true) })
+	t.Run("REST", func(t *testing.T) { checkReceiptPackage(t, false, false) })
+	t.Run("OAuth MCP", func(t *testing.T) { checkReceiptPackage(t, true, false) })
 }
 
-func checkReceiptPackage(t *testing.T, viaChat bool) {
+func TestScopedReceiptComposition(t *testing.T) { checkReceiptPackage(t, true, true) }
+
+func checkReceiptPackage(t *testing.T, viaChat, fullLabel bool) {
 	store, pool := openStore(t, testDatabase(t))
 	ctx := t.Context()
 	const foreign = "other-account"
@@ -125,8 +127,12 @@ func checkReceiptPackage(t *testing.T, viaChat bool) {
 	}
 	const labelTool = "record_receipt_label"
 	labelArgs := func(lot, code string, v nutrition.ProductVariant) map[string]any {
+		text := "Белок 8 г на 100 г"
+		if fullLabel {
+			text = "Пищевая ценность на 100 г: жира - 0 г: белка - 8 г: углеводов - 4 г.\nЭнергетическая ценность на 100 г: 48 ккал"
+		}
 		return map[string]any{"lot_id": lot, "idempotency_key": "chat-label", "identity": nutrition.ProductIdentity{GTIN: code, Variant: &v},
-			"panels": []map[string]string{{"side": "back", "text": "Белок 8 г на 100 г"}}}
+			"panels": []map[string]string{{"side": "back", "text": text}}}
 	}
 	good := labelArgs(lotA.ID, barcode, small)
 	var savedLabel receiptLabelResult
@@ -271,6 +277,133 @@ func checkReceiptPackage(t *testing.T, viaChat bool) {
 		t.Fatalf("unexpected counts after retries: receipts=%d lots=%d labels=%d debits=%d err=%v", receipts, lots, labels, debits, err)
 	}
 
+	if viaChat {
+		finish := func() nutrition.FinishedStockLot {
+			return decodeStockMealTool[nutrition.FinishedStockLot](t, callMCPTool(t, client, finishStockLotTool, map[string]any{"lot_id": lotA.ID, "confirmed": true, "idempotency_key": "close-small"}))
+		}
+		closed := finish()
+		fresh, err := mealMCPClient(ctx, server.URL+"/mcp", "stock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fresh.Close()
+		lookup := func(q string) packageResult {
+			return decodeStockMealTool[packageResult](t, callMCPTool(t, fresh, packageTool, map[string]any{"query": q}))
+		}
+		h := lookup("йогурта 150 г?")
+		if len(h.ReceiptLots) != 1 || h.ReceiptLots[0].LotID != lotA.ID || h.ReceiptLots[0].ReceiptID != a.ID || h.LotsHasMore || h.PortionGrams != 0 {
+			t.Fatal(h)
+		}
+		if l := lookup("йогурта 300 г"); len(l.ReceiptLots)+len(l.Candidates) != 0 {
+			t.Fatal(l)
+		}
+		third := func(id string) map[string]any { return map[string]any{"lot_id": id, "fraction": packageFraction{1, 3}} }
+		expectMCPToolError(t, callMCPTool(t, fresh, packageTool, third(lotB.ID)), apiError{Code: "stock_product_mismatch"})
+		part := decodeStockMealTool[packageResult](t, callMCPTool(t, fresh, packageTool, third(h.ReceiptLots[0].LotID)))
+		if part.PortionGrams != 50 || part.Lot == nil || part.Lot.Product.ID != card.ID {
+			t.Fatal(part)
+		}
+		input := map[string]any{"name": name, "idempotency_key": "last-third", "date": purchasedAt.Format(time.DateOnly), "grams": part.PortionGrams, "source_lot_id": part.Lot.LotID, "product_id": part.Lot.Product.ID}
+		record := func() recordedStockMeal {
+			result := decodeStockMealTool[recordMealItemsResult](t, callMCPTool(t, fresh, "record_meal_items", map[string]any{"items": []any{map[string]any{"recording": input}}}))
+			if len(result.Items) != 1 || result.Items[0].Recording == nil {
+				t.Fatal(result)
+			}
+			return *result.Items[0].Recording
+		}
+		last := record()
+		if !reflect.DeepEqual(last, record()) || !reflect.DeepEqual(closed, finish()) || last.Meal.ID == recording.Meal.ID || last.StockDebit.Status != "not_requested" {
+			t.Fatal(last)
+		}
+		expectStockBalance(t, rest, lotA.ID, 0)
+		expectStockBalance(t, rest, lotB.ID, 1000)
+		snap, err := store.Snapshot(ctx, owner)
+		if err != nil || len(snap.Meals) != 2 || snap.Cursor != 2 {
+			t.Fatal(snap, err)
+		}
+		days, err := store.ReadMealsFoodDayNutrition(ctx, owner, []string{last.Meal.ID})
+		if err != nil || len(days) != 1 {
+			t.Fatal(days, err)
+		}
+		search := decode[nutrition.NutrientSearch](t, request(rest, http.MethodGet, "/v1/products/"+card.ID+"/nutrient-search", "", ""), http.StatusOK)
+		if search.PackageReadingID != nil || days[0].MealCount != 2 {
+			t.Fatal("missing reading or meal")
+		}
+		day := days[0]
+
+		if !fullLabel {
+			if day.ProteinMg.Estimated == nil || day.ProteinMg.Estimated.Min != 16000 || day.ProteinMg.Known != nil || day.EnergyKcal.Known != nil {
+				t.Fatal(day)
+			}
+		} else {
+			if search.CompositionVersionID != nil || day.ProteinMg.Known == nil || *day.ProteinMg.Known != "16000" || day.EnergyKcal.Known == nil || *day.EnergyKcal.Known != "96" || day.FatG.Known == nil || *day.FatG.Known != "0" || day.CarbohydrateG.Known == nil || *day.CarbohydrateG.Known != "8" {
+				t.Fatal(day)
+			}
+			date := last.Meal.Date
+			for _, n := range []int{7, 30} {
+				report, err := store.NutrientReport(ctx, owner, date, n)
+				var parsed nutrition.NutrientReport
+				if err != nil || json.Unmarshal([]byte(report.JSON), &parsed) != nil || len(parsed.Days) != n {
+					t.Fatal(err)
+				}
+				d := parsed.Days[n-1]
+				if d.KnownEnergyKcal == nil || *d.KnownEnergyKcal != "96" || d.MealsWithEnergy != 2 {
+					t.Fatal(d)
+				}
+			}
+			entries, err := store.MealsForExport(ctx, owner, date, date)
+			if err != nil || len(entries) != 2 || entries[0].EnergyKcal != "72" || entries[1].EnergyKcal != "24" {
+				t.Fatal(entries, err)
+			}
+			if last.Meal.CompositionVersionID == nil {
+				t.Fatal("missing version")
+			}
+			if _, err := store.Create(ctx, owner, "unbound-version", nutrition.CreateMeal{Name: name, Date: date, Grams: 50, CompositionVersionID: last.Meal.CompositionVersionID}); err == nil {
+				t.Fatal("accepted scoped version without lot")
+			}
+		}
+		if _, err := store.RepeatMeal(ctx, owner, "unbound-copy", last.Meal.ID, nutrition.RepeatMeal{SourceRevision: last.Meal.Revision, Date: last.Meal.Date}); err != nutrition.ErrStockProductMismatch {
+			t.Fatalf("unbound copy: %v", err)
+		}
+		input["source_lot_id"] = lotB.ID
+		conflict := decodeStockMealTool[recordMealItemsResult](t, callMCPTool(t, fresh, "record_meal_items", map[string]any{"items": []any{map[string]any{"recording": input}}}))
+		if len(conflict.Items) != 1 || conflict.Items[0].Error == nil || conflict.Items[0].Error.Code != "operation_id_reused" {
+			t.Fatal(conflict)
+		}
+		bad := nutrition.CreateMeal{Name: name, Date: last.Meal.Date, Grams: 50, ProductID: &card.ID, SourceLotID: lotB.ID}
+		if _, err := store.Create(ctx, owner, "wrong-package", bad); err == nil {
+			t.Fatal("accepted conflicting lot")
+		}
+		bad.SourceLotID = ""
+		generic, err := store.Create(ctx, owner, "generic-card", bad)
+		if err != nil || generic.CompositionVersionID != nil || generic.ProteinEstimate != nil || generic.ProteinMg != nil {
+			t.Fatal(generic, err)
+		}
+
+		if fullLabel {
+			// Moving the meal before this purchase must not transplant its label to an older lot.
+			older, _, err := store.CreateReceipt(ctx, owner, nutrition.CreateReceipt{FiscalIdentity: nutrition.FiscalReceiptIdentity{FN: "7", FD: "88", FP: "9"}, PurchasedAt: purchasedAt.Add(-2 * time.Hour), Items: []nutrition.ReceiptItem{{Name: name, QuantityMilli: 1000, QuantityUnit: "piece", Identity: &nutrition.ProductIdentity{GTIN: barcode, Variant: &small}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			alternative := receive(older, http.StatusCreated)
+			before, err := store.Snapshot(ctx, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = store.CorrectMealTime(ctx, owner, "move-before-purchase", recording.Meal.ID, nutrition.CorrectMealTime{Revision: recording.Meal.Revision, ConsumedAt: purchasedAt.Add(-time.Hour)})
+			if err != nutrition.ErrStockProductMismatch {
+				t.Fatalf("expected lot mismatch, got %v", err)
+			}
+			after, err := store.Snapshot(ctx, owner)
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("changed after rejection: %v", err)
+			}
+			expectStockBalance(t, rest, lotA.ID, 0)
+			expectStockBalance(t, rest, alternative.ID, 1000)
+			return
+		}
+	}
 	totalBody := encode(nutrition.CreateReceipt{
 		FiscalIdentity: nutrition.FiscalReceiptIdentity{FN: "7", FD: "3", FP: "9"}, PurchasedAt: purchasedAt,
 		Items: []nutrition.ReceiptItem{{Name: name, QuantityMilli: 300_000, QuantityUnit: "g",

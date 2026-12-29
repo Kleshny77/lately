@@ -29,8 +29,8 @@ func TestUpgradeClosedStockPackageToComponentMeals(t *testing.T) {
 		}
 	}
 	var version int
-	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 42 {
-		t.Fatalf("schema version = %d, want 42, err=%v", version, err)
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != latestNutritionTestSchema {
+		t.Fatalf("schema version = %d, want latest, err=%v", version, err)
 	}
 	live, err := store.StockLot(ctx, inventoryOwner, pack.ID)
 	if err != nil || live.RemainingQuantityMilli != 0 || live.FinishedAt == nil || !live.FinishedAt.Equal(finished.FinishedAt) {

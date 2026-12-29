@@ -143,6 +143,9 @@ var stockPackageOperationsSchema string
 //go:embed schema_component_stock_meals.sql
 var componentStockMealsSchema string
 
+//go:embed schema_lot_composition.sql
+var lotCompositionSchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -174,6 +177,7 @@ type Meal struct {
 }
 
 type CreateMeal struct {
+	SourceLotID             string           `json:"-"`
 	Name                    string           `json:"name"`
 	Date                    string           `json:"date"`
 	ConsumedAt              *time.Time       `json:"consumed_at,omitempty"`
@@ -240,7 +244,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema,
 			replaceMealStockDebitSchema, mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema,
 			preparedPortionNutrientsSchema, mcpRepeatCookingGrantSchema, nutrientConfirmationSchema, stockPackageOperationsSchema,
-			componentStockMealsSchema,
+			componentStockMealsSchema, lotCompositionSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -412,7 +416,19 @@ func (s *Store) createMeal(ctx context.Context, account, operation string, input
 	if err != nil {
 		return Meal{}, err
 	}
-	return s.apply(ctx, account, operation, createMealOperation, input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+	var intent any = input
+	if input.SourceLotID != "" {
+		id, ok := canonicalUUID(input.SourceLotID)
+		if !ok || input.StockDebit != nil || input.StockDebitPendingReason != nil || input.ProductID == nil {
+			return Meal{}, InvalidStockInput{Field: "source_lot_id"}
+		}
+		input.SourceLotID = id
+		intent = struct {
+			CreateMeal
+			Lot string `json:"source_lot_id"`
+		}{input, id}
+	}
+	return s.apply(ctx, account, operation, createMealOperation, intent, syncUpsert, func(tx pgx.Tx) (Meal, error) {
 		meal, err := insertRecordedWeightMeal(ctx, tx, account, input, version)
 		if err != nil {
 			return Meal{}, err
@@ -456,16 +472,20 @@ func insertRecordedWeightMeal(ctx context.Context, tx pgx.Tx, account string, in
 
 func insertWeightMeal(ctx context.Context, tx pgx.Tx, account string, input CreateMeal, version pgtype.UUID) (Meal, error) {
 	if input.ProductID != nil {
-		source, err := readMealProductProtein(ctx, tx, account, *input.ProductID, input.ProteinEstimate)
+		source, err := mealLabelSource(ctx, tx, account, input)
 		if err != nil {
 			return Meal{}, err
 		}
 		density, estimateURL := source.estimateFields()
-		return readMeal(tx.QueryRow(ctx, `INSERT INTO meals
+		meal, err := readMeal(tx.QueryRow(ctx, `INSERT INTO meals
 			(account_id, name, event_date, grams, protein_mg_per_100g, composition_version_id,
 				product_id, protein_estimate_mg_per_100g, protein_estimate_source_url)
 			VALUES ($1,$2,$3::text::date,$4,$5,$6,$7,$8,$9) RETURNING `+productMealColumns+absentMealConsumedAtColumn,
 			account, input.Name, input.Date, input.Grams, source.exact, source.versionID, input.ProductID, density, estimateURL))
+		if err == nil && source.sourceLot != "" {
+			_, err = tx.Exec(ctx, `UPDATE meals SET source_lot_id=$3 WHERE account_id=$1 AND id=$2`, account, meal.ID, source.sourceLot)
+		}
+		return meal, err
 	}
 	protein := input.ProteinMgPer100g
 	if version.Valid {
