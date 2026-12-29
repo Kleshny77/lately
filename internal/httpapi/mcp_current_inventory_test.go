@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"slices"
 	"testing"
@@ -89,7 +90,29 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 	if both := read(map[string]any{"query": "энергетик"}); both.Status != "ambiguous" || len(both.Items) != 2 {
 		t.Fatalf("two verified variants must stay ambiguous: %+v", both)
 	}
-	for _, query := range []string{"энергос без сахара", "энергетика без сахара 450 мл", "энергетик zero"} {
+	history := func(q string) packageResult {
+		t.Helper()
+		h := decodeStockMealTool[packageResult](t, callMCPTool(t, client, packageTool, map[string]any{"query": q}))
+		r := decode[nutrition.PurchasedProductResolution](t, request(rest, http.MethodGet, purchasedProductsPath+"?q="+url.QueryEscape(q), "", ""), http.StatusOK)
+		if h.Evidence != "history_"+r.Status || len(h.Candidates) != len(r.Candidates) || len(r.Candidates) > 0 && !reflect.DeepEqual(h.Candidates, r.Candidates) || h.PortionGrams != 0 {
+			t.Fatalf("history mismatch %q: %+v %+v", q, h, r)
+		}
+		return h
+	}
+	exact := history("Энергетик Ягода зеро 450 мл")
+	if len(exact.ReceiptLots) != 1 || exact.ReceiptLots[0].LotID != fresh.ID || len(exact.Candidates) != 1 {
+		t.Fatal(exact)
+	}
+	if h := history("энергоса"); len(h.ReceiptLots) != 3 || h.Evidence != "history_ambiguous" {
+		t.Errorf("history lost purchases: %+v", h)
+	}
+	if h := history("энергос без сахара 330 мл"); len(h.ReceiptLots)+len(h.Candidates) != 0 {
+		t.Fatal(h)
+	}
+	for _, query := range []string{"энергетический напиток зеро 450 мл?", "энергос без сахара", "энергетика без сахара 450 мл", "энергетик zero"} {
+		if h := history(query); !reflect.DeepEqual(h, exact) || !reflect.DeepEqual(history(query), h) {
+			t.Errorf("receipt mismatch %q: %+v", query, h)
+		}
 		sugarFree := read(map[string]any{"query": query})
 		if sugarFree.Revision != read(map[string]any{}).Revision || sugarFree.Status != "matched" ||
 			len(sugarFree.Items) != 1 || sugarFree.Items[0].LotID != fresh.ID {
@@ -189,6 +212,14 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 		t.Fatalf("seed contradicting card receipt: %+v, created=%t, err=%v", receipt, created, err)
 	}
 	conflictLot := decode[nutrition.StockLot](t, request(rest, http.MethodPost, lotsPath, "", stockReceiptBody(receipt.ID, 1)), http.StatusCreated)
+	for _, q := range []string{"морошка", "энергетик морошка без сахара", "энергос 600 мл"} {
+		if h := history(q); len(h.Candidates)+len(h.ReceiptLots) != 0 {
+			t.Fatalf("conflicting receipt %q: %+v", q, h)
+		}
+	}
+	if h := history("энергос без сахара"); h.Evidence != "history_ambiguous" || len(h.ReceiptLots) != 2 || len(h.Candidates) != 2 {
+		t.Fatal(h)
+	}
 	for _, query := range []string{"", "энергос", "морошка", "морошка 600 мл"} {
 		got := read(map[string]any{"query": query})
 		if slices.ContainsFunc(got.Items, func(item nutrition.CurrentInventoryItem) bool {
