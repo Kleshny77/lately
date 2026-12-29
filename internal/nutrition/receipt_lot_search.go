@@ -25,6 +25,7 @@ func (s *Store) SearchReceiptLots(ctx context.Context, account, query string) ([
 	if err != nil {
 		return nil, false, err
 	}
+	search.terms = normalizeStockWords(search.terms)
 	rows, err := s.db.Query(ctx, `SELECT l.id::text, i.receipt_id::text, i.position, i.name, r.purchased_at, i.quantity_milli, i.quantity_unit,
 		COALESCE(p.id::text, ''), COALESCE(p.name, ''), p.identity, i.identity, l.quantity_unit,
 		`+receiptPackageEvidenceColumns+`
@@ -52,7 +53,7 @@ func (s *Store) SearchReceiptLots(ctx context.Context, account, query string) ([
 			return nil, false, err
 		}
 		stock.lotName = ref.ReceiptName
-		if receiptLotConflict(stock, evidence, unit) || !search.matches(*p, ref.ReceiptName, productVariant(stock.receiptIdentity)) {
+		if receiptLotConflict(stock, evidence, unit) || !compactStockMatches(search, stock) {
 			continue
 		}
 		if len(result) == maxPurchasedProductCandidates {

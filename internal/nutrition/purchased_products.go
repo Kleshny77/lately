@@ -36,6 +36,8 @@ func (s *Store) ResolvePurchasedProduct(ctx context.Context, account, query stri
 		return PurchasedProductResolution{}, err
 	}
 
+	search.terms = normalizeStockWords(search.terms)
+
 	// Use the stored receipt link as evidence and retain distinct receipt names
 	// because a product can be described differently in different stores.
 	rows, err := s.db.Query(ctx, `WITH evidence AS (
@@ -67,11 +69,12 @@ func (s *Store) ResolvePurchasedProduct(ctx context.Context, account, query stri
 			&packageEvidence.barcodeCardID, &packageEvidence.barcodeIdentity, &packageEvidence.labelVariants); err != nil {
 			return PurchasedProductResolution{}, err
 		}
-		if packageEvidence.unresolved(product.ID, quantityUnit, receiptIdentity) {
+		stock := stockProductEvidence{product: *product, lotName: candidate.ReceiptName, receiptIdentity: receiptIdentity}
+		if receiptLotConflict(stock, packageEvidence, quantityUnit) {
 			continue
 		}
 		receiptVariant := productVariant(receiptIdentity)
-		if _, matched := seen[product.ID]; matched || !search.matches(*product, candidate.ReceiptName, receiptVariant) {
+		if _, matched := seen[product.ID]; matched || !compactStockMatches(search, stock) {
 			continue
 		}
 		if len(result.Candidates) == maxPurchasedProductCandidates {
