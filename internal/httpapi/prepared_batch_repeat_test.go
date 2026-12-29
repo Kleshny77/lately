@@ -282,10 +282,62 @@ func TestRepeatPreparedBatchHTTPAndOAuthMCP(t *testing.T) {
 	if implied.Sources != nil || implied.Preview == nil || implied.Preview.Source.ID != batch.ID {
 		t.Fatalf("explicit same recipe should reuse proven identical history: %+v", implied)
 	}
+	// A repeated confirmation does not count as another preparation.
+	short := func() preparedBatchRepeatResult {
+		t.Helper()
+		return decodeStockMealTool[preparedBatchRepeatResult](t, callMCPTool(t, stockClient, preparedBatchRepeatToolName, nameArgs))
+	}
+	if got := short(); got.Preview != nil || got.Sources == nil || len(*got.Sources) != 2 {
+		t.Fatalf("two preparations should still require a question: %+v", got)
+	}
+	if _, err := store.SetStockLotExpiry(ctx, owner, fresh.ID, nutrition.SetStockLotExpiry{ExpiresOn: &yesterday}); err != nil {
+		t.Fatal(err)
+	}
+	thirdLot := lot(owner, product, "third-tvorog", qty)
+	thirdPreview := decodeStockMealTool[preparedBatchRepeatResult](t, callMCPTool(t, stockClient, preparedBatchRepeatToolName, sameRecipe))
+	if thirdPreview.Preview == nil || thirdPreview.Preview.Source.ID != batch.ID || len(thirdPreview.Preview.Ingredients) != 1 ||
+		thirdPreview.Preview.Ingredients[0].LotID != thirdLot.ID || thirdPreview.Preview.Ingredients[0].Status != "matched" {
+		t.Fatalf("explicit third preparation did not resolve: %+v", thirdPreview)
+	}
+	thirdArgs := map[string]any{"source_batch_id": batch.ID, "confirmed": true, "idempotency_key": "third-cook",
+		"ingredients": []mcpStockDebit{{LotID: thirdLot.ID, QuantityMilli: "250000", QuantityUnit: "g"}}}
+	third := decodeStockMealTool[confirmedPreparedBatchRepeat](t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, thirdArgs))
+	if repeated := decodeStockMealTool[confirmedPreparedBatchRepeat](t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, thirdArgs)); !reflect.DeepEqual(repeated, third) {
+		t.Fatalf("third confirmation retry changed receipt: %+v", repeated)
+	}
+	expectStockBalance(t, ownerREST, thirdLot.ID, 0)
+	fourthLot := lot(owner, product, "fourth-tvorog", qty)
+	familiar := short()
+	if familiar.Sources != nil || familiar.Preview == nil || familiar.Preview.Source.ID != third.ID || len(familiar.Preview.Ingredients) != 1 ||
+		familiar.Preview.Ingredients[0].LotID != fourthLot.ID || familiar.Preview.Ingredients[0].QuantityMilli != "250000" || familiar.Preview.Ingredients[0].Status != "matched" {
+		t.Fatalf("short fourth request should preview a proven familiar recipe: %+v", familiar)
+	}
+	expectStockBalance(t, ownerREST, fourthLot.ID, qty)
+	if got := decode[[]nutrition.PreparedBatchSource](t, request(ownerREST, http.MethodGet, listPath, "", ""), http.StatusOK); len(got) != 3 || got[0].ID != third.ID {
+		t.Fatalf("preview should leave exactly three preparations: %+v", got)
+	}
+	fourthArgs := map[string]any{"source_batch_id": third.ID, "confirmed": true, "idempotency_key": "fourth-cook",
+		"ingredients": []mcpStockDebit{{LotID: fourthLot.ID, QuantityMilli: "250000", QuantityUnit: "g"}}}
+	fourth := decodeStockMealTool[confirmedPreparedBatchRepeat](t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, fourthArgs))
+	if repeated := decodeStockMealTool[confirmedPreparedBatchRepeat](t, callMCPTool(t, stockClient, confirmPreparedBatchRepeatToolName, fourthArgs)); !reflect.DeepEqual(repeated, fourth) {
+		t.Fatalf("fourth confirmation retry changed receipt: %+v", repeated)
+	}
+	expectStockBalance(t, ownerREST, fourthLot.ID, 0)
+	if !reflect.DeepEqual(snapshot(), before) || !reflect.DeepEqual(summary(), beforeSummary) {
+		t.Fatal("familiar cooking changed food records")
+	}
+	decode[nutrition.PreparedBatch](t, request(ownerREST, http.MethodPost, preparedBatchesPath, "different-cook",
+		preparedBatchBody(t, dish, nil, debit(differentVariant))), http.StatusCreated)
+	if got := short(); got.Preview != nil || got.Sources == nil || len(*got.Sources) != 5 {
+		t.Fatalf("different variant must require source clarification: %+v", got)
+	}
+	if got := decodeStockMealTool[preparedBatchRepeatResult](t, callMCPTool(t, stockClient, preparedBatchRepeatToolName, sameRecipe)); got.Preview != nil || got.Sources == nil {
+		t.Fatalf("explicit repeat must not choose when recipes differ: %+v", got)
+	}
 	cookingAllowed.Store(false)
 	expectMCPToolUnavailable(t, stockClient, confirmPreparedBatchRepeatToolName, confirmArgs)
 	readAfterRevocation := decodeStockMealTool[preparedBatchRepeatResult](t, callMCPTool(t, stockClient, preparedBatchRepeatToolName, nameArgs))
-	if readAfterRevocation.Sources == nil || len(*readAfterRevocation.Sources) != 2 {
+	if readAfterRevocation.Sources == nil || len(*readAfterRevocation.Sources) != 5 {
 		t.Fatalf("removing permission to cook should leave preview available: %+v", readAfterRevocation)
 	}
 	if _, err := grants.Set(ctx, owner, binding, []string{mcpauth.ScopeRead}); err != nil {
