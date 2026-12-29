@@ -23,6 +23,8 @@ type packageInput struct {
 	Fraction *packageFraction `json:"fraction,omitempty"`
 }
 type packageResult struct {
+	ReceiptLots  []nutrition.ReceiptLotRef             `json:"receipt_lots,omitempty"`
+	LotsHasMore  bool                                  `json:"lots_has_more,omitempty"`
 	Lot          *nutrition.LotPackage                 `json:"lot,omitempty"`
 	Evidence     string                                `json:"evidence"`
 	Candidates   []nutrition.PurchasedProductCandidate `json:"candidates,omitempty"`
@@ -48,7 +50,7 @@ func exactPackageGrams(c nutrition.PurchasedProductCandidate, f *packageFraction
 
 func registerPackageTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string) {
 	mcp.AddTool(server, &mcp.Tool{Name: packageTool, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)},
-		Description: "Check saved package size before asking for weight. Use either query for historical receipt candidates only, or lot_id for a specific receipt lot even after closure. history_matched identifies a product, not a unique purchase or pack. Neither proves availability. Package quantities are thousandths of one package unit. Only with lot_id supply fraction of ONE pack known from explicit context or verified prior portions. Finished alone or an old balance does not prove a fraction. Missing portion_grams means no exact whole grams calculated. Never duplicate a saved meal or debit."},
+		Description: "Check saved package size before asking for weight. Use query to recover receipt_lots, including closed lots. History status and candidates describe product cards only. Separate purchases may share a card. Never infer availability, choose by recency alone or assume uniqueness when lots_has_more. Match the exact purchase to the conversation, then use its lot_id in a separate call. Package quantities are thousandths of one package unit. Only with lot_id supply fraction of ONE pack known from explicit context or verified prior portions. Finished alone or an old balance does not prove a fraction. Missing portion_grams means no exact whole grams calculated. Never duplicate a saved meal or debit."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in packageInput) (*mcp.CallToolResult, packageResult, error) {
 			var out packageResult
 			account := authorizedAccount(ctx)
@@ -70,7 +72,12 @@ func registerPackageTool(server *mcp.Server, store *nutrition.Store, authorizedA
 					_, e := apiErrorResponse(err)
 					return nil, out, mcpToolError(e)
 				}
-				return nil, packageResult{Evidence: "history_" + r.Status, Candidates: r.Candidates, HasMore: r.HasMore}, nil
+				lots, more, err := store.SearchReceiptLots(ctx, account, in.Query)
+				if err != nil {
+					_, e := apiErrorResponse(err)
+					return nil, out, mcpToolError(e)
+				}
+				return nil, packageResult{ReceiptLots: lots, LotsHasMore: more, Evidence: "history_" + r.Status, Candidates: r.Candidates, HasMore: r.HasMore}, nil
 			}
 			c, err := store.ReceiptLotPackage(ctx, account, in.LotID)
 			if err != nil {

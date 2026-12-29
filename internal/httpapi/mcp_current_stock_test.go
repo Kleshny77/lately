@@ -145,7 +145,25 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 			return v
 		}
 		before := snapshot()
-		q := map[string]any{"lot_id": lot.ID}
+		rest := NewHandler(store, testSessions{account: owner})
+		expectStockBalance(t, rest, lot.ID, 0)
+		fresh := connect("stock-only")
+		search := func(query string) packageResult {
+			t.Helper()
+			return decodeStockMealTool[packageResult](t, callMCPTool(t, fresh, packageTool, map[string]any{"query": query}))
+		}
+		history := search("Халва")
+		if len(history.ReceiptLots) != 1 || history.ReceiptLots[0].LotID != lot.ID || history.ReceiptLots[0].ReceiptID != row.ID || history.PortionGrams != 0 || history.LotsHasMore {
+			t.Fatal(history)
+		}
+		if u := search("Конфета"); len(u.ReceiptLots) != 1 || u.ReceiptLots[0].LotID != unknown.ID {
+			t.Fatal(u)
+		}
+		if foreign := decodeStockMealTool[packageResult](t, callMCPTool(t, other, packageTool, map[string]any{"query": "Халва"})); len(foreign.ReceiptLots) != 0 || len(foreign.Candidates) != 0 {
+			t.Fatal(foreign)
+		}
+		expectMCPToolError(t, callMCPTool(t, fresh, packageTool, map[string]any{"query": "Халва", "fraction": packageFraction{1, 3}}), apiError{Code: "invalid_request", Field: "fraction"})
+		q := map[string]any{"lot_id": history.ReceiptLots[0].LotID}
 		if lookup(q).PortionGrams != 0 {
 			t.Fatal("guessed portion")
 		}
@@ -160,10 +178,37 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		if !reflect.DeepEqual(before, snapshot()) {
 			t.Fatal("lookup changed snapshot")
 		}
+		expectStockBalance(t, rest, lot.ID, 0)
 		second := product(owner, "Халва другая", "Пример", "Ваниль", 200000, "g")
-		receipt(second.Name, second.Identity)
-		if h := lookup(map[string]any{"query": "Халва"}); len(h.Candidates) != 2 || h.PortionGrams != 0 {
+		closeReceipt := func(card nutrition.Product) string {
+			t.Helper()
+			l := receive(receipt(card.Name, card.Identity))
+			result := decodeStockMealTool[nutrition.FinishedStockLot](t, callMCPTool(t, stock, finishStockLotTool, map[string]any{"lot_id": l.ID, "confirmed": true, "idempotency_key": "close-" + l.ID}))
+			return result.LotID
+		}
+		otherSize := closeReceipt(second)
+		duplicate := closeReceipt(item)
+		if h := search("Халва 200 г"); len(h.ReceiptLots) != 1 || h.ReceiptLots[0].LotID != otherSize {
 			t.Fatal(h)
+		}
+		same := search("Халва 180 г")
+		if len(same.Candidates) != 1 || len(same.ReceiptLots) != 2 || same.LotsHasMore || same.ReceiptLots[0].LotID == same.ReceiptLots[1].LotID {
+			t.Fatal(same)
+		}
+		for _, ref := range same.ReceiptLots {
+			if ref.LotID != lot.ID && ref.LotID != duplicate {
+				t.Fatal(ref)
+			}
+		}
+		if h := lookup(map[string]any{"query": "Халва"}); len(h.Candidates) != 2 || len(h.ReceiptLots) != 3 || h.PortionGrams != 0 {
+			t.Fatal(h)
+		}
+		for range 4 {
+			closeReceipt(item)
+		}
+		limited := search("Халва 180 г")
+		if len(limited.ReceiptLots) != 5 || !limited.LotsHasMore || limited.HasMore || !reflect.DeepEqual(limited, search("Халва 180 г")) {
+			t.Fatal(limited)
 		}
 		if r := decodeStockMealTool[nutrition.CurrentStockResolution](t, callMCPTool(t, stock, tool, map[string]any{"query": "Халва"})); r.Status != "history_only" {
 			t.Fatal(r)
