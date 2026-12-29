@@ -81,7 +81,7 @@ func TestManualPurchaseThroughOAuthMCP(t *testing.T) {
 			want = append(want, repeatMealTool)
 		}
 		if slices.Contains(principal.Scopes, mcpauth.ScopeInventoryWrite) {
-			want = append(want, tool, "explain_current_stock", "resolve_current_stock", preparedBatchRepeatToolName, "set_stock_lot_expiry", openStockBundleTool, finishStockLotTool, currentInventoryToolName)
+			want = append(want, tool, recordReceiptLabelTool, "explain_current_stock", "resolve_current_stock", preparedBatchRepeatToolName, "set_stock_lot_expiry", openStockBundleTool, finishStockLotTool, currentInventoryToolName)
 			if slices.Contains(principal.Scopes, mcpauth.ScopeWrite) {
 				want = append(want, "check_stock_meal_recording", "complete_meal_stock_debit", "correct_prepared_meal_portion", correctMealTimeTool, "record_meal_items", "record_stock_meal", "refine_stock_meal", recordComponentStockMealTool, checkComponentStockMealTool)
 			}

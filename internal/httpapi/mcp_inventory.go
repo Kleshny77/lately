@@ -32,7 +32,7 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 		Name: "resolve_current_stock",
 		Description: "Find supporting lot evidence for a named product. For the compact current list and category search, use get_current_inventory first. " +
 			"Matched identifies the product, not the lot physically used. If multiple lots remain, ask which lot before recording a debit. " +
-			"For an unresolved receipt package, request one label photo only if the current request requires that exact package for a debit. " +
+			"For an unresolved receipt package, request one label photo only if the current request requires that exact package for a debit. When the owner supplies a photo for a specific receipt lot, use record_receipt_label with the lot ID and the exact details read from the photo. " +
 			"Count observations are the latest dated physical counts for their labels and units, not guaranteed current quantities or lot assignments. " +
 			"Purchase history alone does not establish available stock. Needs_check means the stock remains uncertain. " +
 			"Historical lots are separate evidence for correcting a past meal, never available stock. Do not select among several historical lots without confirmation. " +
@@ -74,6 +74,16 @@ func registerCurrentStockTool(server *mcp.Server, store *nutrition.Store, author
 				if lot.Variant != nil {
 					fmt.Fprintf(&message, ", package size %d %s", lot.Variant.PackageQuantityMilli, lot.Variant.PackageUnit)
 				}
+			}
+			content = append(content, &mcp.TextContent{Text: message.String()})
+		}
+		if len(result.ReceiptLabelLots) > 0 {
+			var message strings.Builder
+			message.WriteString("Receipt-lot identities requiring package-label verification (up to 10). These IDs identify the existing receipt, not available stock. Match the exact photographed variant to the receipt; if several lots could match, ask which lot. Use record_receipt_label only with the verified lot ID and actual details read from the package photo, never copy the receipt identity as photo evidence.")
+			for _, lot := range result.ReceiptLabelLots {
+				variant := lot.Identity.Variant
+				fmt.Fprintf(&message, "\n- %q, lot_id=%s, receipt GTIN=%s, receipt variant=%q %q, package size %d %s (in thousandths)",
+					lot.Name, lot.LotID, lot.Identity.GTIN, variant.Brand, variant.Name, variant.PackageQuantityMilli, variant.PackageUnit)
 			}
 			content = append(content, &mcp.TextContent{Text: message.String()})
 		}

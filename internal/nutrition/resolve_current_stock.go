@@ -23,6 +23,7 @@ type CurrentStockResolution struct {
 	NeedsCheck             bool                      `json:"needs_check"`
 	NeedsPackagePhoto      bool                      `json:"-"`
 	UnlinkedReceiptLots    []UnlinkedReceiptLot      `json:"-"`
+	ReceiptLabelLots       []ReceiptLabelLot         `json:"-"`
 	HistoricalReceiptNames []string                  `json:"-"`
 }
 
@@ -32,6 +33,14 @@ type UnlinkedReceiptLot struct {
 	CurrentStockLot
 	Name    string
 	Variant *ProductVariant
+}
+
+// ReceiptLabelLot identifies a receipt needing package verification without
+// implying that its recorded balance is available for a stock debit.
+type ReceiptLabelLot struct {
+	LotID    string
+	Name     string
+	Identity ProductIdentity
 }
 
 type CurrentStockProduct struct {
@@ -268,15 +277,22 @@ func collectCurrentStockLots(ctx context.Context, tx pgx.Tx, account string, sea
 		if expired {
 			appendStockExpiryCheck(result, evidence, lot)
 		}
+		exact, possible := stockAvailabilityCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
+		if !expired && !exact && !possible && !bundleComponent && evidence.receiptIdentity != nil &&
+			evidence.receiptIdentity.GTIN != "" && evidence.receiptIdentity.Variant != nil &&
+			packageEvidence.barcodeCardID != "" && (p.ID == "" || p.ID == packageEvidence.barcodeCardID) &&
+			(unresolvedPackage || identityConflict || p.Identity == nil) && len(result.ReceiptLabelLots) < maxCurrentStockLots {
+			result.ReceiptLabelLots = append(result.ReceiptLabelLots, ReceiptLabelLot{
+				LotID: lot.LotID, Name: evidence.lotName, Identity: *evidence.receiptIdentity,
+			})
+		}
 		if unresolvedPackage || identityConflict {
-			exact, possible := stockAvailabilityCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
 			if !expired && !exact && !possible {
 				result.NeedsCheck = true
 				result.NeedsPackagePhoto = true
 			}
 			continue
 		}
-		exact, possible := stockAvailabilityCountCoverage(counts, evidence, lot.QuantityUnit, purchasedAt, receivedAt)
 		if p.Identity == nil && !bundleComponent {
 			result.NeedsCheck = true
 			if quantity > 0 && !expired && !exact && !possible && len(result.UnlinkedReceiptLots) < maxCurrentStockLots {
