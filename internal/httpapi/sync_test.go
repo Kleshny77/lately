@@ -178,3 +178,80 @@ func TestSyncCursorRequiresFreshSnapshot(t *testing.T) {
 		t.Fatal(page)
 	}
 }
+
+func TestSyncRequireSnapshotRequestValidation(t *testing.T) {
+	// Use a nil store to prove the guard runs after authorization and validation,
+	// without reading the change journal.
+	handler := NewHandlerWithOptions(nil, testSessions{account: owner}, nil, nil, nil, HandlerOptions{SyncRequireSnapshot: true})
+	for _, query := range []string{"?after=0", "?after=3", "?after=9223372036854775807", "?after=%ZZ"} {
+		expectUnauthorized(t, requestWithToken(handler, "", http.MethodGet, changesPath+query, "", ""))
+	}
+	for _, input := range []struct{ query, field string }{
+		{"?after=%ZZ", "query"},
+		{"", "after"},
+		{"?after=-1", "after"},
+		{"?after=0&after=3", "after"},
+		{"?after=3&limit=0", "limit"},
+		{"?after=3&limit=201", "limit"},
+		{"?after=3&limit=1&limit=2", "limit"},
+	} {
+		got := decode[apiError](t, request(handler, http.MethodGet, changesPath+input.query, "", ""), http.StatusBadRequest)
+		if got.Code != "invalid_request" || got.Field != input.field {
+			t.Errorf("%q: got %+v, want invalid_request on %s", input.query, got, input.field)
+		}
+	}
+	for _, query := range []string{"?after=0", "?after=3&limit=1", "?after=9223372036854775807"} {
+		response := request(handler, http.MethodGet, changesPath+query, "", "")
+		got := decode[apiError](t, response, http.StatusGone)
+		if got.Code != "snapshot_required" || response.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%q: got %+v, headers %v", query, got, response.Header())
+		}
+	}
+	expectStatus(t, request(handler, http.MethodPost, changesPath+"?after=3", "", ""), http.StatusMethodNotAllowed)
+}
+
+func TestSyncRequireSnapshotAfterRestore(t *testing.T) {
+	store, _ := openStore(t, testDatabase(t))
+	sessions := testSessions{account: owner}
+	normal := NewHandler(store, sessions)
+	for i := 1; i <= 3; i++ {
+		decode[nutrition.Meal](t, request(normal, http.MethodPost, "/v1/meals", fmt.Sprintf("restored-%d", i), create), http.StatusCreated)
+	}
+	before := decode[nutrition.SyncSnapshot](t, request(normal, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
+	if before.Cursor != 3 || len(before.Meals) != 3 {
+		t.Fatal(before)
+	}
+	checkSnapshot := func(handler http.Handler, want nutrition.SyncSnapshot) {
+		t.Helper()
+		got := decode[nutrition.SyncSnapshot](t, request(handler, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("snapshot = %+v, want %+v", got, want)
+		}
+		for range 2 {
+			err := decode[apiError](t, request(handler, http.MethodGet, fmt.Sprintf("%s?after=%d", changesPath, want.Cursor), "", ""), http.StatusGone)
+			if err.Code != "snapshot_required" {
+				t.Fatal(err)
+			}
+		}
+	}
+	newProtectedHandler := func() http.Handler {
+		return NewHandlerWithOptions(store, sessions, nil, nil, nil, HandlerOptions{SyncRequireSnapshot: true})
+	}
+	protected := newProtectedHandler()
+	checkSnapshot(protected, before)
+	added := decode[nutrition.Meal](t, request(protected, http.MethodPost, "/v1/meals", "after-restore", create), http.StatusCreated)
+	after := decode[nutrition.SyncSnapshot](t, request(normal, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
+	if after.Cursor != 4 || len(after.Meals) != 4 {
+		t.Fatal(after)
+	}
+	checkSnapshot(protected, after)
+	checkSnapshot(newProtectedHandler(), after)
+	page := decode[nutrition.SyncPage](t, request(normal, http.MethodGet, changesPath+"?after=3", "", ""), http.StatusOK)
+	if page.Cursor != 4 || page.HasMore || !reflect.DeepEqual(page.Changes, []nutrition.SyncChange{{Cursor: 4, Kind: "upsert", MealID: added.ID, Meal: &added}}) {
+		t.Fatal(page)
+	}
+	empty := decode[nutrition.SyncPage](t, request(normal, http.MethodGet, changesPath+"?after=4", "", ""), http.StatusOK)
+	if empty.Cursor != 4 || empty.HasMore || len(empty.Changes) != 0 {
+		t.Fatal(empty)
+	}
+}

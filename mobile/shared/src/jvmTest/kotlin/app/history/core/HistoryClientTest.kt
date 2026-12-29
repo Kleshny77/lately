@@ -1975,6 +1975,49 @@ class HistoryClientTest {
     }
 
     @Test
+    fun refreshReplacesDivergentHistoryAtSameCursorWithoutLosingPendingEdits() = runTest {
+        withDatabase { path ->
+            val scope = CacheScope(origin, accountID)
+            val cache = HistoryCache(path)
+            cache.replace(scope, null, Snapshot("3", listOf(mealBeforeCorrection)))
+            assertTrue(cache.enqueuePortionCorrection(scope, correction))
+            val vault = TestVault()
+            vault.write(historyJson.encodeToString(StoredSession(origin, accountID, token)))
+            val restored = mealBeforeCorrection.copy(id = "restored", name = "Чай")
+            val requests = mutableListOf<String>()
+            withHttp(MockEngine { request ->
+                assertEquals(HttpMethod.Get, request.method)
+                requests += request.url.encodedPath
+                when (request.url.encodedPath) {
+                    "/v1/sync/changes" -> {
+                        assertEquals("3", request.url.parameters["after"])
+                        respond("""{"code":"snapshot_required"}""", HttpStatusCode.Gone)
+                    }
+                    "/v1/sync/snapshot" -> {
+                        if (requests.size == 2) throw IOException("snapshot unavailable")
+                        respond(historyJson.encodeToString(Snapshot("3", listOf(restored))))
+                    }
+                    else -> error("Unexpected request")
+                }
+            }) { http ->
+                val client = historyClient(http, path, vault, allowLocalHttp = true)
+                assertFalse(client.refresh().status == HistoryStatus.READY)
+                assertEquals(listOf(mealBeforeCorrection), client.cached().meals)
+                assertEquals(listOf(correction), client.cached().pendingPortionCorrections)
+                repeat(2) {
+                    val reopened = historyClient(http, path, vault, allowLocalHttp = true)
+                    val state = reopened.refresh()
+                    assertEquals(HistoryStatus.READY, state.status)
+                    assertEquals(listOf(restored), state.meals)
+                    assertEquals(listOf(correction), state.pendingPortionCorrections)
+                    assertEquals("3", cache.cursor(scope))
+                }
+            }
+            assertEquals(List(3) { listOf("/v1/sync/changes", "/v1/sync/snapshot") }.flatten(), requests)
+        }
+    }
+
+    @Test
     fun refreshReplacesExpiredSnapshotAndLocalLogoutWorksOffline() = runTest {
         withDatabase { path ->
             var snapshotCount = 0

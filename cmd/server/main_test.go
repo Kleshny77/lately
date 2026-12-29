@@ -181,3 +181,24 @@ func TestConfiguredTelegramVerifierRequiresOIDCAfterOptIn(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadSyncRequireSnapshot(t *testing.T) {
+	for _, input := range []struct {
+		value                    string
+		present, want, wantError bool
+	}{
+		{"", false, false, false},
+		{"false", true, false, false},
+		{"true", true, true, false},
+		{"", true, false, true},
+		{"ture", true, false, true},
+		{"TRUE", true, false, true},
+		{"1", true, false, true},
+		{" true ", true, false, true},
+	} {
+		got, err := loadSyncRequireSnapshot(input.value, input.present)
+		if got != input.want || (err != nil) != input.wantError || err != nil && !strings.Contains(err.Error(), syncRequireSnapshotSetting) {
+			t.Errorf("loadSyncRequireSnapshot(%q, %t) = %t, %v", input.value, input.present, got, err)
+		}
+	}
+}
