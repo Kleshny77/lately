@@ -44,9 +44,7 @@ func (s *Store) ReceiptLotPackage(ctx context.Context, account, lotID string) (L
 	if err != nil {
 		return LotPackage{}, err
 	}
-	if stockIdentityConflict(stock) || evidence.unresolved(p.ID, unit, stock.receiptIdentity) ||
-		(evidence.barcodeCardID != "" && p.ID != "" && evidence.barcodeCardID != p.ID) ||
-		(p.Identity != nil && stock.receiptIdentity != nil && p.Identity.GTIN != "" && stock.receiptIdentity.GTIN != "" && p.Identity.GTIN != stock.receiptIdentity.GTIN) {
+	if receiptLotConflict(stock, evidence, unit) {
 		return LotPackage{}, ErrStockProductMismatch
 	}
 	candidate.Product = *p
@@ -60,4 +58,11 @@ func (s *Store) ReceiptLotPackage(ctx context.Context, account, lotID string) (L
 		candidate.ReceiptVariant = productVariant(stock.receiptIdentity)
 	}
 	return candidate, nil
+}
+
+func receiptLotConflict(stock stockProductEvidence, evidence receiptPackageEvidence, unit string) bool {
+	p := &stock.product
+	return stockIdentityConflict(stock) || evidence.unresolved(p.ID, unit, stock.receiptIdentity) ||
+		(evidence.barcodeCardID != "" && p.ID != "" && evidence.barcodeCardID != p.ID) ||
+		(p.Identity != nil && stock.receiptIdentity != nil && p.Identity.GTIN != "" && stock.receiptIdentity.GTIN != "" && p.Identity.GTIN != stock.receiptIdentity.GTIN)
 }
