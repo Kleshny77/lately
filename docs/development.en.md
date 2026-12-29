@@ -329,6 +329,10 @@ With an active Lately Bearer token, send `POST /v1/auth/telegram/link` and JSON 
 
 The initial `GET /v1/sync/snapshot` returns the food history and cursor. Pass it as `after` in `GET /v1/sync/changes` to receive new entries, edits, and deletions. The client stores each page and its cursor in one local transaction. On `410 snapshot_required`, fetch a new snapshot.
 
+Restoring an older copy can assign the same cursor to different events. If histories diverge or continuity is uncertain, set `DAILY_SYNC_REQUIRE_SNAPSHOT=true` on every recovered API instance and restart each one before admitting clients. With a test account session, verify that every valid changes request returns `410 snapshot_required` and that the snapshot contains the expected IDs. Clients must replace cached history even when the cursor is unchanged. Keep the previous cache and pending commands if the snapshot fails.
+
+This mode applies to all accounts and increases download volume. Keep it enabled until every client, including offline devices, has reconciled its state. The first successful snapshot is insufficient. The default is off. This setting neither recovers missing operations nor blocks writes. Reconcile accepted commands separately and stop the former server before resuming writes.
+
 Before a schema update, stop older server instances to ensure that every running process logs changes.
 
 ### Reading an entry through local MCP

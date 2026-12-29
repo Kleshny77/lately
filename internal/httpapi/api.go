@@ -26,12 +26,13 @@ type sessions interface {
 }
 
 type api struct {
-	store           *nutrition.Store
-	habitStore      *habits.Store
-	diaryStore      *diary.Store
-	wellbeingStore  *wellbeing.Store
-	sessions        sessions
-	nutrientSources []nutrition.ExternalNutrientSource
+	store               *nutrition.Store
+	habitStore          *habits.Store
+	diaryStore          *diary.Store
+	wellbeingStore      *wellbeing.Store
+	sessions            sessions
+	nutrientSources     []nutrition.ExternalNutrientSource
+	syncRequireSnapshot bool
 }
 
 // The meal name and estimate URL may both use JSON escape sequences.
@@ -60,7 +61,19 @@ func NewHandlerWithDiary(store *nutrition.Store, sessions sessions, habitStore *
 }
 
 func NewHandlerWithWellbeing(store *nutrition.Store, sessions sessions, habitStore *habits.Store, diaryStore *diary.Store, wellbeingStore *wellbeing.Store, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
-	api := api{store: store, habitStore: habitStore, diaryStore: diaryStore, wellbeingStore: wellbeingStore, sessions: sessions, nutrientSources: nutrientSources}
+	return NewHandlerWithOptions(store, sessions, habitStore, diaryStore, wellbeingStore, HandlerOptions{}, nutrientSources...)
+}
+
+// HandlerOptions describes server-side behavior that defaults to the regular API.
+type HandlerOptions struct {
+	SyncRequireSnapshot bool
+}
+
+func NewHandlerWithOptions(store *nutrition.Store, sessions sessions, habitStore *habits.Store, diaryStore *diary.Store, wellbeingStore *wellbeing.Store, options HandlerOptions, nutrientSources ...nutrition.ExternalNutrientSource) http.Handler {
+	api := api{
+		store: store, habitStore: habitStore, diaryStore: diaryStore, wellbeingStore: wellbeingStore,
+		sessions: sessions, nutrientSources: nutrientSources, syncRequireSnapshot: options.SyncRequireSnapshot,
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/auth/challenges", api.challenge)
 	mux.HandleFunc("POST /v1/auth/sessions", api.login)

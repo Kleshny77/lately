@@ -55,6 +55,10 @@ func (a api) syncChanges(w http.ResponseWriter, r *http.Request, account string)
 			return
 		}
 	}
+	if a.syncRequireSnapshot {
+		writeError(w, nutrition.ErrSnapshotRequired)
+		return
+	}
 	page, err := a.store.Changes(r.Context(), account, after, int(limit))
 	if err != nil {
 		writeError(w, err)

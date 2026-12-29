@@ -44,6 +44,7 @@ const (
 	foodDataCentralAPIKeySetting  = "DAILY_FOOD_DATA_CENTRAL_API_KEY"
 	telegramBotTokenSetting       = "DAILY_TELEGRAM_BOT_TOKEN"
 	inventoryTimezoneSetting      = "DAILY_INVENTORY_TIMEZONE"
+	syncRequireSnapshotSetting    = "DAILY_SYNC_REQUIRE_SNAPSHOT"
 )
 
 func main() {
@@ -66,6 +67,10 @@ func run() error {
 		return errors.New("DAILY_HTTP_ADDR must be a loopback address with a port")
 	}
 	stockLocation, err := loadInventoryLocation(os.Getenv(inventoryTimezoneSetting))
+	if err != nil {
+		return err
+	}
+	syncRequireSnapshot, err := loadSyncRequireSnapshot(os.LookupEnv(syncRequireSnapshotSetting))
 	if err != nil {
 		return err
 	}
@@ -174,7 +179,8 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	sessions := accounts.NewService(pool, verifier, devAccount)
-	mux.Handle("/", httpapi.NewHandlerWithWellbeing(store, sessions, habitStore, diaryStore, wellbeingStore, externalNutrients...))
+	mux.Handle("/", httpapi.NewHandlerWithOptions(store, sessions, habitStore, diaryStore, wellbeingStore,
+		httpapi.HandlerOptions{SyncRequireSnapshot: syncRequireSnapshot}, externalNutrients...))
 	weightHandler := httpapi.NewWeightHandler(weightStore, sessions)
 	mux.Handle(httpapi.WeightPath, weightHandler)
 	mux.Handle(httpapi.WeightSyncPath, weightHandler)
@@ -326,6 +332,20 @@ func configuredMCPOAuthClientIDs(authMode, resource, primaryClientID, additional
 		seen[clientID] = struct{}{}
 	}
 	return append(clientIDs, additional...), nil
+}
+
+func loadSyncRequireSnapshot(value string, present bool) (bool, error) {
+	if !present {
+		return false, nil
+	}
+	switch value {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, errors.New(syncRequireSnapshotSetting + " must be true or false")
+	}
 }
 
 func loadInventoryLocation(name string) (*time.Location, error) {
