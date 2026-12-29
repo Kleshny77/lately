@@ -117,6 +117,9 @@ func NewOAuthMCPHandlerWithOptions(store *nutrition.Store, resource, issuer stri
 			}
 			server := newMealMCPServer()
 			registerMealMCPTools(server, store, authorizedAccount, mask&1 != 0, mask&2 != 0, mask&inventoryWriteMask != 0, webOrigin)
+			if mask&inventoryWriteMask != 0 {
+				registerReceiptLabelTool(server, store, authorizedAccount, publicOrigin)
+			}
 			if mask&repeatCookingMask != 0 {
 				registerConfirmPreparedBatchRepeatTool(server, store, authorizedAccount)
 			}

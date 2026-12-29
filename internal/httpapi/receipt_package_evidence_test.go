@@ -17,6 +17,11 @@ import (
 )
 
 func TestConflictingReceiptPackageWaitsForVerifiedLabel(t *testing.T) {
+	t.Run("REST", func(t *testing.T) { checkReceiptPackage(t, false) })
+	t.Run("OAuth MCP", func(t *testing.T) { checkReceiptPackage(t, true) })
+}
+
+func checkReceiptPackage(t *testing.T, viaChat bool) {
 	store, pool := openStore(t, testDatabase(t))
 	ctx := t.Context()
 	const foreign = "other-account"
@@ -74,6 +79,7 @@ func TestConflictingReceiptPackageWaitsForVerifiedLabel(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifier := oauthReadTestVerifier{"stock": {Issuer: issuer, Subject: owner, ClientID: binding.ClientID, Scopes: scopes}}
+	verifier["food-only"] = mcpauth.Principal{Issuer: issuer, Subject: owner, ClientID: binding.ClientID, Scopes: []string{mcpauth.ScopeWrite}}
 	handler, err := NewOAuthMCPHandler(store, resource, issuer, verifier, grants)
 	if err != nil {
 		t.Fatal(err)
@@ -111,10 +117,80 @@ func TestConflictingReceiptPackageWaitsForVerifiedLabel(t *testing.T) {
 			Panels: []packagelabel.Panel{{Side: "back", SourceURL: "https://example.test/yogurt", Text: "Белок 8 г на 100 г"}},
 		})
 	}
-	accepted := decode[nutrition.PackageReading](t, request(rest, http.MethodPost, labelPath, "accepted-package", labelBody(&small)), http.StatusCreated)
-	expectStockError(t, request(rest, http.MethodPost, labelPath, "incorrect-package", labelBody(&large)), http.StatusConflict, "package_identity_mismatch", "")
-	if replay := decode[nutrition.PackageReading](t, request(rest, http.MethodPost, labelPath, "accepted-package", labelBody(&small)), http.StatusCreated); !reflect.DeepEqual(accepted, replay) {
-		t.Fatalf("retry changed the accepted label: %+v", replay)
+	const labelTool = "record_receipt_label"
+	labelArgs := func(lot, code string, v nutrition.ProductVariant) map[string]any {
+		return map[string]any{"lot_id": lot, "idempotency_key": "chat-label", "identity": nutrition.ProductIdentity{GTIN: code, Variant: &v},
+			"panels": []map[string]string{{"side": "back", "text": "Белок 8 г на 100 г"}}}
+	}
+	good := labelArgs(lotA.ID, barcode, small)
+	var savedLabel receiptLabelResult
+	if viaChat {
+		lookup := callMCPTool(t, client, "resolve_current_stock", map[string]any{"query": name + " 150 г"})
+		evidence := encode(lookup.Content)
+		if !strings.Contains(evidence, lotA.ID) || strings.Contains(evidence, lotB.ID) {
+			t.Fatalf("missing or ambiguous label target: %s", evidence)
+		}
+		restricted, err := mealMCPClient(ctx, server.URL+"/mcp", "food-only")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = restricted.Close() })
+		expectMCPToolUnavailable(t, restricted, labelTool, good)
+		foreignLot := decode[nutrition.StockLot](t, request(other, http.MethodPost, lotsPath, "", stockReceiptBody(otherReceipt.ID, 1)), http.StatusCreated)
+		state := func() string {
+			t.Helper()
+			var data string
+			if err := pool.QueryRow(ctx, `SELECT jsonb_build_array(
+				(SELECT count(*) FROM product_package_readings),
+				(SELECT count(*) FROM food_product_composition_versions),
+				(SELECT jsonb_agg(s ORDER BY id) FROM product_nutrient_searches s),
+				(SELECT jsonb_agg(i ORDER BY receipt_id,position) FROM food_receipt_items i)
+			)::text`).Scan(&data); err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		before := state()
+		forged := labelArgs(lotA.ID, barcode, small)
+		forged["product_id"] = card.ID
+		expectMCPToolUnavailable(t, client, labelTool, forged)
+		delete(forged, "product_id")
+		forged["panels"] = []map[string]string{{"side": "back", "text": "Белок 8 г на 100 г", "source_url": "https://example.test/spoof"}}
+		expectMCPToolUnavailable(t, client, labelTool, forged)
+		for _, invalid := range []map[string]any{
+			labelArgs(lotA.ID, barcode, large), labelArgs(lotB.ID, barcode, small),
+			labelArgs(lotA.ID, "4006381333931", small), labelArgs(foreignLot.ID, barcode, small),
+		} {
+			if result := callMCPTool(t, client, labelTool, invalid); !result.IsError || result.StructuredContent != nil {
+				t.Fatalf("unsafe label accepted: %+v", result)
+			}
+		}
+		if before != state() {
+			t.Fatal("rejected label changed receipt, reading, composition or queue")
+		}
+		savedLabel = decodeStockMealTool[receiptLabelResult](t, callMCPTool(t, client, labelTool, good))
+		id := savedLabel.ReadingID
+		if id == "" || savedLabel.ProductID != card.ID || savedLabel.LotID != lotA.ID {
+			t.Fatalf("wrong label receipt: %+v", savedLabel)
+		}
+		reading := decode[nutrition.PackageReading](t, request(rest, http.MethodGet, labelPath+"/"+id, "", ""), http.StatusOK)
+		if len(reading.Panels) != 1 || reading.Panels[0].SourceURL != "https://mcp.example.test"+labelPath+"/"+id || len(reading.Claims) == 0 {
+			t.Fatalf("missing evidence: %+v", reading)
+		}
+		changed := labelArgs(lotA.ID, barcode, small)
+		changed["panels"] = []map[string]string{{"side": "back", "text": "Белок 9 г на 100 г"}}
+		expectMCPToolError(t, callMCPTool(t, client, labelTool, changed), apiError{Code: "operation_id_reused"})
+		expectStockBalance(t, rest, lotA.ID, 2000)
+		expectStockBalance(t, rest, lotB.ID, 1000)
+		if snapshot := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK); len(snapshot.Meals) != 0 || snapshot.Cursor != 0 {
+			t.Fatal("label created meal")
+		}
+	} else {
+		accepted := decode[nutrition.PackageReading](t, request(rest, http.MethodPost, labelPath, "accepted-package", labelBody(&small)), http.StatusCreated)
+		expectStockError(t, request(rest, http.MethodPost, labelPath, "incorrect-package", labelBody(&large)), http.StatusConflict, "package_identity_mismatch", "")
+		if replay := decode[nutrition.PackageReading](t, request(rest, http.MethodPost, labelPath, "accepted-package", labelBody(&small)), http.StatusCreated); !reflect.DeepEqual(accepted, replay) {
+			t.Fatalf("retry changed the accepted label: %+v", replay)
+		}
 	}
 	if result := decode[nutrition.Receipt](t, request(rest, http.MethodGet, "/v1/receipts/"+a.ID, "", ""), http.StatusOK); result.Items[0].ProductID != nil {
 		t.Fatalf("receipt link appeared before background reconciliation: %+v", result)
@@ -125,6 +201,15 @@ func TestConflictingReceiptPackageWaitsForVerifiedLabel(t *testing.T) {
 	}
 	if processed, err := store.ProcessNextNutrientSearch(ctx); err != nil || processed {
 		t.Fatalf("unexpected duplicate background job = %t, %v", processed, err)
+	}
+	if viaChat {
+		replay := decodeStockMealTool[receiptLabelResult](t, callMCPTool(t, client, labelTool, labelArgs(lotA.ID, "00036000291452", small)))
+		if !reflect.DeepEqual(replay, savedLabel) {
+			t.Fatal("retry after reconciliation changed the reading")
+		}
+		if processed, err := store.ProcessNextNutrientSearch(ctx); err != nil || processed {
+			t.Fatalf("retry requeued work: %v %v", processed, err)
+		}
 	}
 	resolvedA := decode[nutrition.Receipt](t, request(rest, http.MethodPost, "/v1/receipts", "", smallBody), http.StatusOK)
 	if resolvedA.ID != a.ID || !reflect.DeepEqual(resolvedA.Items[0].ReceiptItem, a.Items[0].ReceiptItem) || resolvedA.Items[0].ProductID == nil || *resolvedA.Items[0].ProductID != card.ID {
@@ -196,4 +281,77 @@ func TestConflictingReceiptPackageWaitsForVerifiedLabel(t *testing.T) {
 	args["stock_debit"] = map[string]any{"lot_id": lotTotal.ID, "quantity_milli": "150000", "quantity_unit": "g"}
 	expectMCPToolError(t, callMCPTool(t, client, "record_stock_meal", args), apiError{Code: "stock_product_mismatch"})
 	expectStockBalance(t, rest, lotTotal.ID, 300_000)
+
+	if viaChat {
+		missingSize := labelArgs(lotTotal.ID, barcode, large)
+		missingSize["idempotency_key"] = "weight-only"
+		if !callMCPTool(t, client, labelTool, missingSize).IsError {
+			t.Fatal("accepted a total as a package")
+		}
+		same := decode[nutrition.Receipt](t, request(rest, http.MethodPost, "/v1/receipts", "", receiptBody("4", &small, 1000)), http.StatusCreated)
+		sameLot := receive(same, http.StatusCreated)
+		expectMCPToolError(t, callMCPTool(t, client, labelTool, labelArgs(sameLot.ID, barcode, small)), apiError{Code: "operation_id_reused"})
+		// A card with a known single-package variant can fill its missing macros.
+		full := small
+		full.Brand = "Тестовая марка"
+		const exactCode = "4006381333931"
+		fullIdentity := &nutrition.ProductIdentity{GTIN: exactCode, Variant: &full}
+		fullCard := decode[nutrition.Product](t, request(rest, http.MethodPost, "/v1/products", "", encode(nutrition.CreateProduct{Name: name, Identity: fullIdentity})), http.StatusCreated)
+		fullReceipt := decode[nutrition.Receipt](t, request(rest, http.MethodPost, "/v1/receipts", "", encode(nutrition.CreateReceipt{
+			FiscalIdentity: nutrition.FiscalReceiptIdentity{FN: "7", FD: "5", FP: "9"}, PurchasedAt: purchasedAt,
+			Items: []nutrition.ReceiptItem{{Name: name, QuantityMilli: 1000, QuantityUnit: "piece", Identity: fullIdentity}},
+		})), http.StatusCreated)
+		fullLot := receive(fullReceipt, http.StatusCreated)
+		exact := labelArgs(fullLot.ID, exactCode, full)
+		exact["idempotency_key"] = "full-label"
+		exact["panels"] = []map[string]string{{"side": "back", "text": `Пищевая ценность на 100 г: жира - 0 г: белка - 8 г: углеводов - 4 г.
+Энергетическая ценность на 100 г: 48 ккал`}}
+		receipt := decodeStockMealTool[receiptLabelResult](t, callMCPTool(t, client, labelTool, exact))
+		if receipt.ProductID != fullCard.ID || receipt.LotID != fullLot.ID {
+			t.Fatalf("wrong card: %+v", receipt)
+		}
+		for n := 0; n < 5; n++ {
+			processed, err := store.ProcessNextExternalNutrientSearch(ctx, catalog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !processed {
+				break
+			}
+		}
+		base := "/v1/products/" + fullCard.ID
+		search := decode[nutrition.NutrientSearch](t, request(rest, http.MethodGet, base+"/nutrient-search", "", ""), http.StatusOK)
+		if search.CompositionVersionID == nil {
+			t.Fatalf("label did not fill composition: %+v", search)
+		}
+		composition := decode[productCompositionResponse](t, request(rest, http.MethodGet, base+"/composition-versions/"+*search.CompositionVersionID, "", ""), http.StatusOK)
+		amounts := map[string]int64{}
+		for _, n := range composition.Nutrients {
+			if n.AmountMilli == nil || n.BasisMilli != 100000 || n.BasisUnit != "g" {
+				t.Fatalf("bad basis: %+v", n)
+			}
+			amounts[n.Code] = *n.AmountMilli
+		}
+		if composition.SourceURL != "https://mcp.example.test"+base+"/package-readings/"+receipt.ReadingID || !reflect.DeepEqual(amounts, map[string]int64{"energy": 48000, "protein": 8000, "fat": 0, "carbohydrate": 4000}) {
+			t.Fatalf("bad label values: %+v %+v", amounts, composition)
+		}
+		expectStockBalance(t, rest, fullLot.ID, 1000)
+		if _, err := grants.Set(ctx, owner, binding, []string{mcpauth.ScopeWrite}); err != nil {
+			t.Fatal(err)
+		}
+		tools, err := client.ListTools(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tool := range tools.Tools {
+			if tool.Name == labelTool {
+				t.Fatal("tool still listed after scope removal")
+			}
+		}
+		expectMCPToolUnavailable(t, client, labelTool, good)
+		if err := grants.Revoke(ctx, owner, binding); err != nil {
+			t.Fatal(err)
+		}
+		expectMCPToolUnavailable(t, client, labelTool, good)
+	}
 }

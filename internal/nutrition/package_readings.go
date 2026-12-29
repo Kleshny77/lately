@@ -53,6 +53,10 @@ func validPackageReadingText(value string, maxRunes int) bool {
 		utf8.RuneCountInString(value) <= maxRunes && strings.TrimSpace(value) != ""
 }
 
+func validPackageReadingSource(source string) bool {
+	return validProductNutrientSource(source) && utf8.RuneCountInString(source) <= maxPackageSourceRunes
+}
+
 func normalizePackageReading(input PackageReadingInput) (PackageReadingInput, error) {
 	input.PackageRevision = strings.TrimSpace(input.PackageRevision)
 	if !validPackageReadingText(input.PackageRevision, maxPackageRevisionRunes) {
@@ -76,7 +80,7 @@ func normalizePackageReading(input PackageReadingInput) (PackageReadingInput, er
 			return PackageReadingInput{}, InvalidPackageReading{Field: "panels"}
 		case !validPackageReadingText(panel.Text, maxPackagePanelRunes):
 			return PackageReadingInput{}, InvalidPackageReading{Field: "panels"}
-		case !validProductNutrientSource(panel.SourceURL) || utf8.RuneCountInString(panel.SourceURL) > maxPackageSourceRunes:
+		case !validPackageReadingSource(panel.SourceURL):
 			return PackageReadingInput{}, InvalidPackageReading{Field: "panels"}
 		}
 		if panel.ImageSHA256 != "" {
@@ -160,81 +164,96 @@ func (s *Store) RecordPackageReading(ctx context.Context, account, operation, pr
 		if err := lockAccountWrites(ctx, tx, account); err != nil {
 			return err
 		}
-		var previousID string
-		var previousFingerprint []byte
-		err := tx.QueryRow(ctx, `SELECT id::text, fingerprint FROM product_package_readings
-			WHERE account_id=$1 AND operation_id=$2`, account, operation).Scan(&previousID, &previousFingerprint)
-		if err == nil {
-			if !bytes.Equal(previousFingerprint, fingerprint[:]) {
-				return ErrOperationReuse
-			}
-			reading, err = readPackageReading(tx.QueryRow(ctx, packageReadingByID, account, productID, previousID))
+		previous, found, err := previousPackageReading(ctx, tx, account, operation, fingerprint)
+		if err != nil || found {
+			reading = previous
 			return err
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		product, err := readProduct(tx.QueryRow(ctx, `SELECT id::text, name, identity FROM food_products
-			WHERE account_id=$1 AND id=$2`, account, productID))
-		if err != nil {
-			return err
-		}
-		if !matchesPackageIdentity(product.Identity, input.Identity) {
-			return ErrPackageIdentityMismatch
-		}
-		if product.Identity.Variant == nil {
-			observed, consistent, err := knownPackageReadingVariant(ctx, tx, account, productID, input.Identity.GTIN)
-			if err != nil {
-				return err
-			}
-			if !consistent || observed != nil && *variantKey(observed) != *variantKey(input.Identity.Variant) {
-				return ErrPackageIdentityMismatch
-			}
-		}
-		if product.Identity.GTIN == "" && input.Identity.GTIN != "" {
-			// A matching variant cannot override a barcode already owned by another card.
-			var otherCard bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_products
-				WHERE account_id=$1 AND identity->>'gtin'=$2 AND id<>$3)`,
-				account, input.Identity.GTIN, productID).Scan(&otherCard); err != nil {
-				return err
-			}
-			if otherCard {
-				return ErrPackageIdentityMismatch
-			}
-		}
-		if input.CompositionVersionID != nil {
-			var exists bool
-			err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_product_composition_versions
-				WHERE account_id=$1 AND product_id=$2 AND id=$3)`, account, productID, *input.CompositionVersionID).Scan(&exists)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				return ErrProductCompositionNotFound
-			}
-		}
-		claims := packagelabel.Extract(input.Panels)
-		if claims == nil {
-			claims = []packagelabel.Claim{}
-		}
-		reading, err = readPackageReading(tx.QueryRow(ctx, `INSERT INTO product_package_readings
-			(account_id,product_id,operation_id,fingerprint,package_revision,identity,panels,composition_version_id,claims)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING `+packageReadingColumns,
-			account, productID, operation, fingerprint[:], input.PackageRevision, input.Identity, input.Panels, input.CompositionVersionID, claims))
-		if err != nil {
-			return err
-		}
-		if err := requeueNutrientSearch(ctx, tx, account, productID); err != nil {
-			return err
-		}
-		if product.Identity.Variant != nil {
-			return nil
-		}
-		return queueReceiptPackageEvidence(ctx, tx, account, productID, input.Identity.GTIN)
+		return savePackageReading(ctx, tx, account, operation, productID, input, fingerprint, nil, &reading)
 	})
 	if err != nil {
 		return PackageReading{}, err
 	}
 	return reading, nil
+}
+
+// previousPackageReading returns the original receipt for an exact retry before
+// checking current product or receipt links.
+func previousPackageReading(ctx context.Context, tx pgx.Tx, account, operation string, fingerprint [sha256.Size]byte) (PackageReading, bool, error) {
+	var productID, previousID string
+	var previousFingerprint []byte
+	err := tx.QueryRow(ctx, `SELECT product_id::text, id::text, fingerprint FROM product_package_readings
+		WHERE account_id=$1 AND operation_id=$2`, account, operation).Scan(&productID, &previousID, &previousFingerprint)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PackageReading{}, false, nil
+	}
+	if err != nil {
+		return PackageReading{}, false, err
+	}
+	if !bytes.Equal(previousFingerprint, fingerprint[:]) {
+		return PackageReading{}, false, ErrOperationReuse
+	}
+	reading, err := readPackageReading(tx.QueryRow(ctx, packageReadingByID, account, productID, previousID))
+	return reading, true, err
+}
+
+func savePackageReading(ctx context.Context, tx pgx.Tx, account, operation, productID string, input PackageReadingInput, fingerprint [sha256.Size]byte, readingID *string, reading *PackageReading) error {
+	product, err := readProduct(tx.QueryRow(ctx, `SELECT id::text, name, identity FROM food_products
+		WHERE account_id=$1 AND id=$2`, account, productID))
+	if err != nil {
+		return err
+	}
+	if !matchesPackageIdentity(product.Identity, input.Identity) {
+		return ErrPackageIdentityMismatch
+	}
+	if product.Identity.Variant == nil {
+		observed, consistent, err := knownPackageReadingVariant(ctx, tx, account, productID, input.Identity.GTIN)
+		if err != nil {
+			return err
+		}
+		if !consistent || observed != nil && *variantKey(observed) != *variantKey(input.Identity.Variant) {
+			return ErrPackageIdentityMismatch
+		}
+	}
+	if product.Identity.GTIN == "" && input.Identity.GTIN != "" {
+		// A matching variant cannot override a barcode already owned by another card.
+		var otherCard bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_products
+			WHERE account_id=$1 AND identity->>'gtin'=$2 AND id<>$3)`,
+			account, input.Identity.GTIN, productID).Scan(&otherCard); err != nil {
+			return err
+		}
+		if otherCard {
+			return ErrPackageIdentityMismatch
+		}
+	}
+	if input.CompositionVersionID != nil {
+		var exists bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM food_product_composition_versions
+			WHERE account_id=$1 AND product_id=$2 AND id=$3)`, account, productID, *input.CompositionVersionID).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return ErrProductCompositionNotFound
+		}
+	}
+	claims := packagelabel.Extract(input.Panels)
+	if claims == nil {
+		claims = []packagelabel.Claim{}
+	}
+	*reading, err = readPackageReading(tx.QueryRow(ctx, `INSERT INTO product_package_readings
+		(account_id,product_id,operation_id,fingerprint,package_revision,identity,panels,composition_version_id,claims,id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::uuid,gen_random_uuid())) RETURNING `+packageReadingColumns,
+		account, productID, operation, fingerprint[:], input.PackageRevision, input.Identity, input.Panels, input.CompositionVersionID, claims, readingID))
+	if err != nil {
+		return err
+	}
+	if err := requeueNutrientSearch(ctx, tx, account, productID); err != nil {
+		return err
+	}
+	if product.Identity.Variant != nil {
+		return nil
+	}
+	return queueReceiptPackageEvidence(ctx, tx, account, productID, input.Identity.GTIN)
 }
