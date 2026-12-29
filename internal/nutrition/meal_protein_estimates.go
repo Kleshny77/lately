@@ -159,6 +159,10 @@ func packageProteinEstimate(reading PackageReading) *ProteinEstimate {
 }
 
 func confirmPendingMealProtein(ctx context.Context, tx pgx.Tx, account string, composition ProductComposition) error {
+	return confirmPendingMealProteinForLot(ctx, tx, account, composition, nil)
+}
+
+func confirmPendingMealProteinForLot(ctx context.Context, tx pgx.Tx, account string, composition ProductComposition, sourceLotID *string) error {
 	var density *int
 	for _, nutrient := range composition.Nutrients {
 		if nutrient.NutrientCode == "protein" {
@@ -170,8 +174,9 @@ func confirmPendingMealProtein(ctx context.Context, tx pgx.Tx, account string, c
 		return nil
 	}
 	rows, err := tx.Query(ctx, `SELECT id::text, household_portion FROM meals
-		WHERE account_id=$1 AND product_id=$2 AND composition_version_id IS NULL AND source_lot_id IS NULL AND deleted_at IS NULL ORDER BY id`,
-		account, composition.ProductID)
+		WHERE account_id=$1 AND product_id=$2 AND composition_version_id IS NULL
+			AND source_lot_id IS NOT DISTINCT FROM $3::uuid AND deleted_at IS NULL ORDER BY id`,
+		account, composition.ProductID, sourceLotID)
 	if err != nil {
 		return err
 	}

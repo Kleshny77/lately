@@ -129,7 +129,7 @@ func checkReceiptPackage(t *testing.T, viaChat, fullLabel bool) {
 	labelArgs := func(lot, code string, v nutrition.ProductVariant) map[string]any {
 		text := "Белок 8 г на 100 г"
 		if fullLabel {
-			text = "Пищевая ценность на 100 г: жира - 0 г: белка - 8 г: углеводов - 4 г.\nЭнергетическая ценность на 100 г: 48 ккал"
+			text = fullReceiptNutrition
 		}
 		return map[string]any{"lot_id": lot, "idempotency_key": "chat-label", "identity": nutrition.ProductIdentity{GTIN: code, Variant: &v},
 			"panels": []map[string]string{{"side": "back", "text": text}}}
@@ -403,6 +403,45 @@ func checkReceiptPackage(t *testing.T, viaChat, fullLabel bool) {
 			expectStockBalance(t, rest, alternative.ID, 1000)
 			return
 		}
+		// A second, identical receipt must not inherit the first lot's label.
+		peer := receive(decode[nutrition.Receipt](t, request(rest, http.MethodPost, "/v1/receipts", "", receiptBody("89", &small, 1000)), http.StatusCreated), http.StatusCreated)
+		bad.SourceLotID = peer.ID
+		waiting, err := store.Create(ctx, owner, "before-first-label", bad)
+		if err != nil || waiting.CompositionVersionID != nil || waiting.ProteinEstimate != nil {
+			t.Fatal(waiting, err)
+		}
+		partial := labelArgs(peer.ID, barcode, small)
+		partial["idempotency_key"] = "partial-peer"
+		decodeStockMealTool[receiptLabelResult](t, callMCPTool(t, fresh, labelTool, partial))
+		bad.SourceLotID = peer.ID
+		neighbor, err := store.Create(ctx, owner, "neighbor", bad)
+		if err != nil || neighbor.ProteinEstimate == nil {
+			t.Fatal(neighbor, err)
+		}
+		bad.SourceLotID = lotA.ID
+		removed, err := store.Create(ctx, owner, "removed", bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Delete(ctx, owner, "hide-portion", removed.ID, removed.Revision); err != nil {
+			t.Fatal(err)
+		}
+		late := labelArgs(lotA.ID, barcode, small)
+		late["panels"] = []map[string]string{{"side": "back", "text": fullReceiptNutrition}}
+		checkLateReceiptLabel(t, store, fresh, late, recording.Meal, last.Meal, generic, neighbor, waiting)
+		late["idempotency_key"] = "peer-full-label"
+		late["lot_id"] = peer.ID
+		decodeStockMealTool[receiptLabelResult](t, callMCPTool(t, fresh, labelTool, late))
+		for _, prev := range []nutrition.Meal{neighbor, waiting} {
+			updated, err := store.Meal(ctx, owner, prev.ID)
+			if err != nil || updated.Revision != prev.Revision+1 || updated.CompositionVersionID == nil || updated.ProteinMg == nil || *updated.ProteinMg != 4000 {
+				t.Fatal(updated, err)
+			}
+		}
+		expectStockBalance(t, rest, lotA.ID, 0)
+		expectStockBalance(t, rest, lotB.ID, 1000)
+		expectStockBalance(t, rest, peer.ID, 1000)
+
 	}
 	totalBody := encode(nutrition.CreateReceipt{
 		FiscalIdentity: nutrition.FiscalReceiptIdentity{FN: "7", FD: "3", FP: "9"}, PurchasedAt: purchasedAt,
@@ -492,5 +531,93 @@ func checkReceiptPackage(t *testing.T, viaChat, fullLabel bool) {
 			t.Fatal(err)
 		}
 		expectMCPToolUnavailable(t, client, labelTool, good)
+	}
+}
+
+const fullReceiptNutrition = "Пищевая ценность на 100 г: жира - 0 г: белка - 8 г: углеводов - 4 г.\nЭнергетическая ценность на 100 г: 48 ккал"
+
+func checkLateReceiptLabel(t *testing.T, store *nutrition.Store, client *mcp.ClientSession, late map[string]any, first, last nutrition.Meal, unchanged ...nutrition.Meal) {
+	t.Helper()
+	ctx := t.Context()
+	snapshot := func() nutrition.SyncSnapshot {
+		v, err := store.Snapshot(ctx, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	report := func(n int) nutrition.NutrientReportDay {
+		r, err := store.NutrientReport(ctx, owner, last.Date, n)
+		var parsed nutrition.NutrientReport
+		if err != nil || json.Unmarshal([]byte(r.JSON), &parsed) != nil || len(parsed.Days) != n {
+			t.Fatal(r, err)
+		}
+		return parsed.Days[n-1]
+	}
+	for _, n := range []int{7, 30} {
+		if report(n).KnownEnergyKcal != nil {
+			t.Fatal("unexpected initial kcal")
+		}
+	}
+	before := snapshot()
+	save := func() receiptLabelResult {
+		return decodeStockMealTool[receiptLabelResult](t, callMCPTool(t, client, "record_receipt_label", late))
+	}
+	late["idempotency_key"] = "late-full-label"
+	accepted := save()
+	after := snapshot()
+	if after.Cursor != before.Cursor+2 || len(after.Meals) != len(before.Meals) {
+		t.Fatalf("expected two updates: %d -> %d", before.Cursor, after.Cursor)
+	}
+	if !reflect.DeepEqual(accepted, save()) {
+		t.Fatal("changed receipt")
+	}
+	late["idempotency_key"] = "second-reading"
+	save()
+	if !reflect.DeepEqual(after, snapshot()) {
+		t.Fatal("replaced a pinned version")
+	}
+	for _, original := range unchanged {
+		m, err := store.Meal(ctx, owner, original.ID)
+		if err != nil || !reflect.DeepEqual(m, original) {
+			t.Fatal(m, err)
+		}
+	}
+	for _, original := range []nutrition.Meal{first, last} {
+		history, err := store.History(ctx, owner, original.ID)
+		if err != nil || len(history) != 2 || !reflect.DeepEqual(history[0], original) {
+			t.Fatal(history, err)
+		}
+		m := history[1]
+		if m.ID != original.ID || m.Revision != original.Revision+1 || m.Grams != original.Grams || m.Date != original.Date || m.ProteinEstimate != nil || m.CompositionVersionID == nil {
+			t.Fatal(m)
+		}
+		source, err := store.MealConfirmedProteinSource(ctx, owner, m)
+		if err != nil || !strings.HasSuffix(source, "/"+accepted.ReadingID) {
+			t.Fatal(source, err)
+		}
+	}
+	days, err := store.ReadMealsFoodDayNutrition(ctx, owner, []string{last.ID})
+	if err != nil || len(days) != 1 {
+		t.Fatal(days, err)
+	}
+	day := days[0]
+	if day.ProteinMg.Known == nil || *day.ProteinMg.Known != "16000" || day.EnergyKcal.Known == nil || *day.EnergyKcal.Known != "96" || day.FatG.Known == nil || *day.FatG.Known != "0" || day.CarbohydrateG.Known == nil || *day.CarbohydrateG.Known != "8" || len(day.EnergyKcal.Missing) != len(unchanged) {
+		t.Fatal(day)
+	}
+	for _, n := range []int{7, 30} {
+		d := report(n)
+		if d.KnownEnergyKcal == nil || *d.KnownEnergyKcal != "96" || d.MealsWithEnergy != 2 {
+			t.Fatal(d)
+		}
+	}
+	entries, err := store.MealsForExport(ctx, owner, last.Date, last.Date)
+	if err != nil || len(entries) != len(after.Meals) {
+		t.Fatal(entries, err)
+	}
+	for _, e := range entries {
+		if e.EnergyKcal != map[string]string{first.ID: "72", last.ID: "24"}[e.Meal.ID] {
+			t.Fatal(e)
+		}
 	}
 }

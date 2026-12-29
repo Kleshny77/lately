@@ -29,6 +29,9 @@ func bindReceiptComposition(ctx context.Context, tx pgx.Tx, account, lot string,
 			return err
 		}
 		reading.CompositionVersionID = &v.ID
+		if err := confirmPendingMealProteinForLot(ctx, tx, account, v, &lot); err != nil {
+			return err
+		}
 	}
 	_, err := tx.Exec(ctx, `UPDATE product_package_readings SET source_lot_id=$3, composition_version_id=$4 WHERE account_id=$1 AND id=$2`, account, reading.ID, lot, reading.CompositionVersionID)
 	return err
@@ -40,25 +43,38 @@ func mealLabelSource(ctx context.Context, tx pgx.Tx, account string, input Creat
 		lot = input.StockDebit.LotID
 	}
 	if lot != "" {
-		var linked bool
+		var linked, needsLotLabel bool
 		var readingID *string
-		err := tx.QueryRow(ctx, `SELECT COALESCE(i.product_id=$3,false),r.id::text FROM inventory_lots l
+		err := tx.QueryRow(ctx, `SELECT COALESCE(i.product_id=$3,false),r.id::text,
+  (i.identity->'variant' IS NOT NULL AND p.identity->'variant' IS NULL
+   AND COALESCE(i.identity->>'gtin' = p.identity->>'gtin',false))
+ FROM inventory_lots l
  LEFT JOIN food_receipt_items i ON (i.account_id,i.receipt_id,i.position)=(l.account_id,l.receipt_id,l.item_position)
+ LEFT JOIN food_products p ON (p.account_id,p.id)=(i.account_id,i.product_id)
  LEFT JOIN LATERAL (SELECT id FROM product_package_readings WHERE account_id=$1 AND source_lot_id=$2 AND product_id=$3 ORDER BY recorded_at DESC,id DESC LIMIT 1) r ON true
- WHERE l.account_id=$1 AND l.id=$2`, account, lot, *input.ProductID).Scan(&linked, &readingID)
+ WHERE l.account_id=$1 AND l.id=$2`, account, lot, *input.ProductID).Scan(&linked, &readingID, &needsLotLabel)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return mealProductProtein{}, ErrStockLotNotFound
 		}
 		if err != nil {
 			return mealProductProtein{}, err
 		}
-		if input.SourceLotID != "" || readingID != nil {
+		if input.SourceLotID != "" || readingID != nil || needsLotLabel {
 			if !linked {
 				return mealProductProtein{}, ErrStockProductMismatch
 			}
 			if err := checkReceiptPackageForDebit(ctx, tx, account, lot); err != nil {
 				return mealProductProtein{}, err
 			}
+		}
+		// Another receipt may have established the size for this barcode.
+		// Preserve the actual lot while waiting for its own label.
+		if needsLotLabel && readingID == nil {
+			source, err := readMealProductProtein(ctx, tx, account, *input.ProductID, input.ProteinEstimate)
+			if source.versionID == nil {
+				source.sourceLot = lot
+			}
+			return source, err
 		}
 		if readingID != nil {
 			reading, err := readPackageReading(tx.QueryRow(ctx, packageReadingByID, account, *input.ProductID, *readingID))
