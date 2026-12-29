@@ -91,6 +91,9 @@ func checkReceiptPackage(t *testing.T, viaChat bool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
+	if viaChat {
+		expectMCPToolError(t, callMCPTool(t, client, packageTool, map[string]any{"lot_id": lotA.ID, "fraction": packageFraction{1, 3}}), apiError{Code: "stock_product_mismatch"})
+	}
 	resolve := func(query, status string, needsPhoto bool) nutrition.CurrentStockResolution {
 		t.Helper()
 		call := callMCPTool(t, client, "resolve_current_stock", map[string]any{"query": query})

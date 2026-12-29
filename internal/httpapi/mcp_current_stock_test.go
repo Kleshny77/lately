@@ -74,7 +74,7 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	stock, meals, other := connect("stock-only"), connect("meal-read-only"), connect(foreign)
 	both := connect(owner)
 	stockTools, err := stock.ListTools(ctx, nil)
-	if err != nil || len(stockTools.Tools) != 9 || !slices.ContainsFunc(stockTools.Tools, func(item *mcp.Tool) bool {
+	if err != nil || len(stockTools.Tools) != 10 || !slices.ContainsFunc(stockTools.Tools, func(item *mcp.Tool) bool {
 		return item.Name == tool && item.Annotations != nil && item.Annotations.ReadOnlyHint
 	}) {
 		t.Fatalf("inventory-only discovery = %+v, %v", stockTools, err)
@@ -116,6 +116,59 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 		}
 		return lot
 	}
+	t.Run("closed receipt pack", func(t *testing.T) {
+		item := product(owner, "Халва тестовая", "Пример", "Ваниль", 180000, "g")
+		row, _, err := store.CreateReceipt(ctx, owner, nutrition.CreateReceipt{
+			FiscalIdentity: nutrition.FiscalReceiptIdentity{FN: "2", FD: "42", FP: "8"}, PurchasedAt: purchasedAt,
+			Items: []nutrition.ReceiptItem{{Name: item.Name, Identity: item.Identity, QuantityMilli: 2000, QuantityUnit: "piece"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lot := receive(row)
+		closeArgs := map[string]any{"lot_id": lot.ID, "confirmed": true, "idempotency_key": "close-test-pack"}
+		closed := decodeStockMealTool[nutrition.FinishedStockLot](t, callMCPTool(t, stock, finishStockLotTool, closeArgs))
+		if closed.LotID != lot.ID {
+			t.Fatal(closed)
+		}
+		lookup := func(args map[string]any) packageResult {
+			return decodeStockMealTool[packageResult](t, callMCPTool(t, stock, packageTool, args))
+		}
+		unknown := receive(receipt("Конфета без фасовки", nil))
+		if u := lookup(map[string]any{"lot_id": unknown.ID, "fraction": packageFraction{1, 3}}); u.PortionGrams != 0 || u.Lot == nil || u.Lot.PackageSource != "unknown" {
+			t.Fatal(u)
+		}
+		snapshot := func() nutrition.SyncSnapshot {
+			v, err := store.Snapshot(ctx, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+		before := snapshot()
+		q := map[string]any{"lot_id": lot.ID}
+		if lookup(q).PortionGrams != 0 {
+			t.Fatal("guessed portion")
+		}
+		q["fraction"] = map[string]any{"numerator": 1, "denominator": 3}
+		if r := lookup(q); r.PortionGrams != 60 || r.Lot == nil || r.Lot.LotID != lot.ID || r.Lot.ReceiptID != row.ID || r.Lot.QuantityMilli != 2000 || r.Lot.PackageSource != "receipt_line" || !reflect.DeepEqual(r, lookup(q)) {
+			t.Fatalf("expected 60 g: %+v", r)
+		}
+		expectMCPToolUnavailable(t, meals, packageTool, q)
+		expectMCPToolError(t, callMCPTool(t, other, packageTool, q), apiError{Code: "stock_lot_not_found"})
+		q["fraction"] = map[string]any{"numerator": 1, "denominator": 0}
+		expectMCPToolError(t, callMCPTool(t, stock, packageTool, q), apiError{Code: "invalid_request", Field: "fraction"})
+		if !reflect.DeepEqual(before, snapshot()) {
+			t.Fatal("lookup changed snapshot")
+		}
+		second := product(owner, "Халва другая", "Пример", "Ваниль", 200000, "g")
+		receipt(second.Name, second.Identity)
+		if h := lookup(map[string]any{"query": "Халва"}); len(h.Candidates) != 2 || h.PortionGrams != 0 {
+			t.Fatal(h)
+		}
+		if r := decodeStockMealTool[nutrition.CurrentStockResolution](t, callMCPTool(t, stock, tool, map[string]any{"query": "Халва"})); r.Status != "history_only" {
+			t.Fatal(r)
+		}
+	})
 	manual := func(account, operation string, item nutrition.Product, unit string, purchased time.Time) nutrition.StockLot {
 		t.Helper()
 		lot, created, err := store.ReceiveManualStockLot(ctx, account, operation, nutrition.CreateManualStockLot{
@@ -444,4 +497,13 @@ func TestResolveCurrentStockThroughOAuthMCP(t *testing.T) {
 	}
 	rpc := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"resolve_current_stock","arguments":{"query":"йогурт"}}}`
 	expectStatus(t, requestWithToken(handler, owner, http.MethodPost, resource, "", rpc), http.StatusUnauthorized)
+}
+
+func TestPackagePortionNoRounding(t *testing.T) {
+	for _, unit := range []string{"g", "ml", "piece"} {
+		c := nutrition.PurchasedProductCandidate{ReceiptVariant: &nutrition.ProductVariant{PackageQuantityMilli: 200000, PackageUnit: unit}}
+		if exactPackageGrams(c, &packageFraction{1, 3}) != 0 || unit != "g" && exactPackageGrams(c, &packageFraction{1, 2}) != 0 {
+			t.Fatal(unit)
+		}
+	}
 }

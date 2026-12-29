@@ -75,7 +75,7 @@ func registerMealItemsTool(server *mcp.Server, store *nutrition.Store, authorize
 			"Use a distinct stable idempotency key for each item. Use recording only when the date and actual eaten grams are confirmed, even for foods reported by count. " +
 			"Omit the stock fields for food without a stock debit. A recording with a pending stock debit still saves the food. " +
 			"Use only an explicitly identified lot and the confirmed stock quantity in its original unit. " +
-			"Use needs_grams when only the grams are missing. That item has no write. Ask for the missing grams and submit only the clarified item with the key, date, and any consumed_at returned for that item, even if the answer arrives on a later day. " +
+			"Use needs_grams when only the grams are missing. That item has no write. " + packageFirst + "Submit only the clarified item with the key, date, and any consumed_at returned for that item, even if the answer arrives on a later day. " +
 			"Report recorded items and explain rejected or unconfirmed items separately. Do not retry a rejected item automatically. " +
 			"After an interruption or an unconfirmed result, retry only on the same verified Lately account with the exact original item arguments and keys. " +
 			"A needs_grams result describes the supplied item. Do not repeat the question for an item already clarified." + foodDayAfterWriteDescription,

@@ -10,7 +10,7 @@ import (
 )
 
 const foodDayAfterWriteDescription = " With meal read access, a separate result block includes the current calorie, protein, fat and carbohydrate totals for the affected food day, computed after the write. " +
-	"Use that result directly. Show incomplete coverage briefly and name the period fallback when applicable. If totals are unavailable, the write receipt still applies."
+	"Use that food day directly. Do not substitute calendar totals unless requested. Show incomplete coverage briefly and name the period fallback when applicable. If totals are unavailable, the write receipt still applies."
 
 type mcpFoodDayAfterWrite struct {
 	FoodDays    []nutrition.FoodDayNutrition `json:"food_days"`

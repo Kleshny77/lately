@@ -121,7 +121,7 @@ func registerStockBundleTools(server *mcp.Server, store *nutrition.Store, author
 		InputSchema: stockLotCommandSchema[mcpStockLotCommand](),
 		Description: "Close a particular lot after the owner explicitly says they finished that exact pack or component. " +
 			"Use for the physical stock correction when the mass of the last portion is unknown. Do not create a meal, change previous meals, or infer the final portion from the old balance. " +
-			"Clarify the lot if more than one matches. Retry only with the same arguments and key.",
+			packageFirst + "Clarify the lot if more than one matches. Retry only with the same arguments and key.",
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpStockLotCommand) (*mcp.CallToolResult, nutrition.FinishedStockLot, error) {
 		lotID, err := confirmedStockLot(input)
