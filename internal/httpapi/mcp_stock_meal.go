@@ -18,6 +18,7 @@ type mcpStockDebit struct {
 }
 
 type recordStockMealInput struct {
+	SourceLotID             *string                    `json:"source_lot_id,omitempty" jsonschema:"Exact receipt lot from lookup_package_portion for nutrition only, including after closure. Requires matching product_id. Omit when debiting stock."`
 	IdempotencyKey          string                     `json:"idempotency_key" jsonschema:"Reuse this key and the same command after an interrupted response or to retry through REST."`
 	Name                    string                     `json:"name" jsonschema:"Confirmed meal name."`
 	Date                    string                     `json:"date" jsonschema:"Confirmed calendar date of the meal, written YYYY-MM-DD."`
@@ -65,6 +66,7 @@ func stockMealRecordingSchema(requireStockDebit bool) *jsonschema.Schema {
 		panic(err)
 	}
 	if requireStockDebit {
+		delete(recordSchema.Properties, "source_lot_id")
 		recordSchema.OneOf = []*jsonschema.Schema{
 			{Required: []string{"stock_debit"}}, {Required: []string{"stock_debit_pending_reason"}},
 		}
@@ -213,6 +215,13 @@ func mealRecordingCommand(input recordStockMealInput, requireStockDebit bool) (n
 		Name: input.Name, Date: input.Date, ConsumedAt: consumedAt, Grams: input.Grams, ProductID: input.ProductID,
 		CompositionVersionID: input.CompositionVersionID, ProteinMgPer100g: input.ProteinMgPer100g,
 		ProteinEstimate: input.ProteinEstimate, StockDebitPendingReason: input.StockDebitPendingReason,
+	}
+	if input.SourceLotID != nil {
+		id, ok := normalizeUUID(*input.SourceLotID)
+		if !ok || requireStockDebit || hasDebit || hasPendingDebit || input.ProductID == nil {
+			return nutrition.CreateMeal{}, mcpInvalidField("source_lot_id")
+		}
+		command.SourceLotID = id
 	}
 	if input.StockDebit != nil {
 		debit, err := parseMCPStockDebit(*input.StockDebit, "stock_debit.")

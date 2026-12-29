@@ -73,7 +73,7 @@ func registerMealItemsTool(server *mcp.Server, store *nutrition.Store, authorize
 		InputSchema: schema,
 		Description: "Record the confirmed food items of one message independently, in the supplied order. " +
 			"Use a distinct stable idempotency key for each item. Use recording only when the date and actual eaten grams are confirmed, even for foods reported by count. " +
-			"Omit the stock fields for food without a stock debit. A recording with a pending stock debit still saves the food. " +
+			"For a known receipt lot already closed, use source_lot_id and matching product_id without stock_debit. Otherwise omit stock fields when not debiting. A recording with a pending stock debit still saves the food. " +
 			"Use only an explicitly identified lot and the confirmed stock quantity in its original unit. " +
 			"Use needs_grams when only the grams are missing. That item has no write. " + packageFirst + "Submit only the clarified item with the key, date, and any consumed_at returned for that item, even if the answer arrives on a later day. " +
 			"Report recorded items and explain rejected or unconfirmed items separately. Do not retry a rejected item automatically. " +

@@ -29,7 +29,7 @@ const preparedPortionIngredientNutrients = `SELECT i.position, i.quantity_milli,
 	LEFT JOIN food_receipt_items r ON (r.account_id, r.receipt_id, r.position) = (l.account_id, l.receipt_id, l.item_position)
 	LEFT JOIN LATERAL (
 		SELECT v.id FROM food_product_composition_versions v
-		WHERE v.account_id=l.account_id AND v.product_id=COALESCE(l.manual_product_id, r.product_id)
+		WHERE v.source_lot_id IS NULL AND v.account_id=l.account_id AND v.product_id=COALESCE(l.manual_product_id, r.product_id)
 		ORDER BY v.recorded_at DESC, v.id DESC LIMIT 1
 	) latest ON true
 	LEFT JOIN food_product_nutrients n ON (n.account_id, n.product_id, n.composition_version_id) =

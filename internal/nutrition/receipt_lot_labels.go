@@ -74,7 +74,10 @@ func (s *Store) RecordReceiptLotLabel(ctx context.Context, account, operation, l
 				return InvalidPackageReading{Field: "panels"}
 			}
 		}
-		return savePackageReading(ctx, tx, account, operation, productID, input, fingerprint, &readingID, &reading)
+		if err := savePackageReading(ctx, tx, account, operation, productID, input, fingerprint, &readingID, &reading); err != nil {
+			return err
+		}
+		return bindReceiptComposition(ctx, tx, account, lotID, &reading)
 	})
 	if err != nil {
 		return PackageReading{}, err

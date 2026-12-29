@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 42
+const latestNutritionTestSchema = 43
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -70,7 +70,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, replaceMealStockDebitSchema,
 		mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema, preparedPortionNutrientsSchema,
-		mcpRepeatCookingGrantSchema, nutrientConfirmationSchema, stockPackageOperationsSchema,
+		mcpRepeatCookingGrantSchema, nutrientConfirmationSchema, stockPackageOperationsSchema, componentStockMealsSchema, lotCompositionSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -476,6 +476,20 @@ func snapshotBeforePreparedPortions(t *testing.T, pool *pgxpool.Pool, account st
 func snapshotMigrationData(t *testing.T, pool *pgxpool.Pool) map[string]string {
 	t.Helper()
 	snapshot := snapshotRecoveryRehearsal(t, pool)
+	// Upgrading may only add a NULL lot reference to pre-existing records.
+	for _, table := range []string{"food_product_composition_versions", "product_package_readings", "meals"} {
+		if _, ok := snapshot[table]; !ok {
+			continue
+		}
+		var projection string
+		var linked int
+		err := pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(data ORDER BY data),'[]')::text,count(*) FILTER (WHERE lot IS NOT NULL)
+ FROM (SELECT to_jsonb(r)-'source_lot_id' AS data,to_jsonb(r)->>'source_lot_id' AS lot FROM `+pgx.Identifier{table}.Sanitize()+` AS r) legacy`).Scan(&projection, &linked)
+		if err != nil || linked != 0 {
+			t.Fatalf("%s: unexpected lot links %d: %v", table, linked, err)
+		}
+		snapshot[table] = projection
+	}
 	// Compare receipt lots by their original columns across the new nullable source fields.
 	var lots string
 	err := pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(to_jsonb(l) ORDER BY to_jsonb(l)), '[]')::text FROM (
@@ -489,7 +503,7 @@ func snapshotMigrationData(t *testing.T, pool *pgxpool.Pool) map[string]string {
 	// Compare historical meal rows without fields introduced by later migrations.
 	var meals string
 	err = pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data), '[]')::text FROM (
-		SELECT to_jsonb(m) - ARRAY['product_id','protein_estimate_mg_per_100g','protein_estimate_source_url','voice_transcript','consumed_at'] AS row_data
+		SELECT to_jsonb(m) - ARRAY['product_id','protein_estimate_mg_per_100g','protein_estimate_source_url','voice_transcript','consumed_at','source_lot_id'] AS row_data
 		FROM meals AS m
 	) projected`).Scan(&meals)
 	if err != nil {
@@ -1872,5 +1886,32 @@ func TestUpgradeFoodDayPreferencesFromVersionThirtySix(t *testing.T) {
 	}
 	if got, err := store.Meal(ctx, account, meal.ID); err != nil || !reflect.DeepEqual(got, meal) {
 		t.Fatalf("migration changed recorded meal: %+v, %v", got, err)
+	}
+}
+
+func TestUpgradeLotCompositionFrom42(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 42)
+	store := NewStore(pool)
+	if err := store.EnsureAccount(ctx, inventoryOwner); err != nil {
+		t.Fatal(err)
+	}
+	input := CreateMeal{Name: "Legacy snack", Date: testPreparedDate, Grams: 50}
+	old, err := store.Create(ctx, inventoryOwner, "original", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replay, err := store.Create(ctx, inventoryOwner, "original", input)
+	if err != nil || !reflect.DeepEqual(old, replay) {
+		t.Fatal(replay, err)
+	}
+	var source *string
+	if err := pool.QueryRow(ctx, `SELECT source_lot_id::text FROM meals WHERE account_id=$1 AND id=$2`, inventoryOwner, old.ID).Scan(&source); err != nil || source != nil {
+		t.Fatal(source, err)
 	}
 }

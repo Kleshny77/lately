@@ -362,7 +362,7 @@ func readRepeatCurrentLots(ctx context.Context, tx pgx.Tx, account string, produ
 func readRepeatCompositionCoverage(ctx context.Context, tx pgx.Tx, account string, products []string) (map[preparedRepeatProductUnit]int, error) {
 	rows, err := tx.Query(ctx, `SELECT p.id::text, n.basis_unit, n.nutrient_code, n.unit FROM food_products p
 		JOIN LATERAL (
-			SELECT id FROM food_product_composition_versions WHERE account_id=p.account_id AND product_id=p.id
+			SELECT id FROM food_product_composition_versions WHERE source_lot_id IS NULL AND account_id=p.account_id AND product_id=p.id
 			ORDER BY recorded_at DESC, id DESC LIMIT 1
 		) latest ON true
 		JOIN food_product_nutrients n ON (n.account_id, n.product_id, n.composition_version_id) = (p.account_id, p.id, latest.id)

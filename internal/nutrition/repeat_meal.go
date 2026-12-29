@@ -99,6 +99,13 @@ func (s *Store) RepeatMeal(ctx context.Context, account, operation, sourceID str
 			return Meal{}, ErrRepeatWeighedMealRequired
 		}
 
+		lot, err := mealSourceLot(ctx, tx, account, source.ID)
+		if err != nil {
+			return Meal{}, err
+		}
+		if lot != nil {
+			return Meal{}, ErrStockProductMismatch
+		}
 		grams := source.Grams
 		if input.Grams != nil {
 			grams = *input.Grams

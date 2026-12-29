@@ -167,6 +167,9 @@ func recordStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, de
 			return err
 		}
 	}
+	if err := checkMealSourceLot(ctx, tx, account, mealID, debit.LotID); err != nil {
+		return err
+	}
 	if _, err := debitStockLotForFood(ctx, tx, account, debit); err != nil {
 		return err
 	}

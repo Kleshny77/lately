@@ -202,10 +202,10 @@ func requeueNutrientSearch(ctx context.Context, tx pgx.Tx, account, productID st
 
 const localNutrientEvidenceQuery = `WITH latest_composition AS (
 	SELECT id FROM food_product_composition_versions
-	WHERE account_id=$1 AND product_id=$2 ORDER BY recorded_at DESC,id DESC LIMIT 1
+	WHERE account_id=$1 AND product_id=$2 AND source_lot_id IS NULL ORDER BY recorded_at DESC,id DESC LIMIT 1
 ), latest_reading AS (
 	SELECT id, claims FROM product_package_readings
-	WHERE account_id=$1 AND product_id=$2 ORDER BY recorded_at DESC,id DESC LIMIT 1
+	WHERE account_id=$1 AND product_id=$2 AND source_lot_id IS NULL ORDER BY recorded_at DESC,id DESC LIMIT 1
 ), composition_codes AS (
 	SELECT n.nutrient_code FROM food_product_nutrients n JOIN latest_composition v ON v.id=n.composition_version_id
 	WHERE n.account_id=$1 AND n.product_id=$2

@@ -200,6 +200,14 @@ func readProductComposition(ctx context.Context, db interface {
 }
 
 func mealCompositionProtein(ctx context.Context, tx pgx.Tx, account string, versionID pgtype.UUID) (*int, error) {
+	id := versionID.String()
+	lot, err := pinnedLot(ctx, tx, account, &id)
+	if err != nil {
+		return nil, err
+	}
+	if lot != nil {
+		return nil, ErrProductCompositionNotFound
+	}
 	density, _, err := readCompositionProtein(ctx, tx, account, versionID)
 	return density, err
 }

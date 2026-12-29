@@ -118,8 +118,15 @@ func refineStockMeal(ctx context.Context, tx pgx.Tx, account, id string, input R
 			return RefinedStockMeal{}, err
 		}
 	}
+	lot, err := mealSourceLot(ctx, tx, account, current.ID)
+	if err != nil {
+		return RefinedStockMeal{}, err
+	}
+	if lot != nil && (!sameProduct || input.StockDebit != nil && input.StockDebit.LotID != *lot) {
+		return RefinedStockMeal{}, ErrStockProductMismatch
+	}
 	var source mealProductProtein
-	if input.ReplaceExisting && sameProduct {
+	if (input.ReplaceExisting || lot != nil) && sameProduct {
 		source = mealProductProtein{versionID: current.CompositionVersionID, exact: current.ProteinMgPer100g, estimate: current.ProteinEstimate}
 	} else {
 		var provided *ProteinEstimate
@@ -288,6 +295,9 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 }
 
 func recordTimedStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, debit StockDebit, first, last time.Time, countID *string, position string) error {
+	if err := checkMealSourceLot(ctx, tx, account, mealID, debit.LotID); err != nil {
+		return err
+	}
 	if _, err := debitStockLotForFood(ctx, tx, account, debit); err != nil {
 		return err
 	}
