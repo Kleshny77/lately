@@ -90,7 +90,7 @@ func registerStockMealTools(server *mcp.Server, store *nutrition.Store, authoriz
 		Name:        "record_stock_meal",
 		InputSchema: recordSchema,
 		Description: "Record one confirmed meal and one stock debit atomically, or record the meal with a pending debit. " +
-			"Ask for the actual eaten grams when unknown. Supply the actual stock quantity in the original lot unit separately. " +
+			packageFirst + "Supply the actual stock quantity in the original lot unit separately. " +
 			"Use only an explicitly identified lot. If the lot or unit is unknown, record the corresponding pending reason. Never choose between lots or infer an expiry date. " +
 			"After interruption, use check_stock_meal_recording or retry only after confirming that the same Lately account is connected. " +
 			"Send the exact original arguments, including the original idempotency key. If the account, arguments or key are uncertain, do not retry. " +
