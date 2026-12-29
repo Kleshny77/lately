@@ -14,7 +14,7 @@ const preparedBatchRepeatToolName = "resolve_prepared_batch_repeat"
 const confirmPreparedBatchRepeatToolName = "confirm_prepared_batch_repeat"
 
 type preparedBatchRepeatInput struct {
-	Name          string `json:"name,omitempty" jsonschema:"Exact dish name to list prior preparations when no source batch is identified."`
+	Name          string `json:"name,omitempty" jsonschema:"Exact dish name to resolve a familiar recipe or list prior preparations when no source batch is identified."`
 	SourceBatchID string `json:"source_batch_id,omitempty" jsonschema:"UUID of the source already identified by the owner or selected from matching preparations."`
 	SameRecipe    bool   `json:"same_recipe,omitempty" jsonschema:"Use with name only when the owner explicitly asked to use the same recipe."`
 }
@@ -56,11 +56,12 @@ func registerPreparedBatchRepeatTool(server *mcp.Server, store *nutrition.Store,
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        preparedBatchRepeatToolName,
 		InputSchema: schema,
-		Description: "Read a bounded list of previous preparations with an exact name, or preview a repeat from a source identified by the owner. " +
-			"Use a known source from the owner's context directly. Without an identified source, report the exact-name matches or the empty list. " +
-			"For a first short repeat, ask once whether the ingredients and quantities are the same. " +
+		Description: "Resolve a familiar recipe or list prior preparations with an exact name, or preview a repeat from a source identified by the owner. " +
+			"Use a known source from the owner's context directly. Otherwise pass the exact dish name. " +
+			"A short repeat previews the familiar recipe after at least three saved preparations with the same proven products and quantities, only if all matching history agrees. " +
 			"When the owner explicitly says it is the same recipe but no source ID is already known, pass name and same_recipe=true. " +
-			"This previews the repeat only if all matching history has the same known recipe. If the reply contains several source options, ask which one to use. " +
+			"An explicit repeat previews even a single known recipe if all matching history agrees. " +
+			"If source options are returned instead of a preview, ask one short question about the recipe or source. An empty list means no named preparation is known. " +
 			"Reuse only quantities and products from the selected source. Never invent a recipe, assume a new yield, or substitute a different product. " +
 			"Only matched ingredients identify an eligible lot. Other statuses need clarification, new stock or confirmed composition. " +
 			"Quantities are decimal strings in thousandths of the original units. The preview does not prepare food, debit stock, or record eating.",
@@ -71,8 +72,8 @@ func registerPreparedBatchRepeatTool(server *mcp.Server, store *nutrition.Store,
 			return nil, preparedBatchRepeatResult{}, mcpToolError(apiError{Code: "storage_error"})
 		}
 		sourceID := input.SourceBatchID
-		if input.SameRecipe {
-			source, matched, err := store.ResolvePreparedRecipeSource(ctx, account, input.Name)
+		if sourceID == "" {
+			source, matched, err := store.ResolvePreparedRecipeSource(ctx, account, input.Name, input.SameRecipe)
 			if err != nil {
 				_, response := apiErrorResponse(err)
 				return nil, preparedBatchRepeatResult{}, mcpToolError(response)

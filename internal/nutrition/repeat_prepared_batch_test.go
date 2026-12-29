@@ -46,7 +46,7 @@ func TestResolvePreparedRecipeSourceUsesProvenIngredientsAcrossLots(t *testing.T
 	f := openInventoryFixture(t)
 	ctx := t.Context()
 	const name = "Сырники с творогом"
-	if got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name); err != nil || found || got.ID != "" {
+	if got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name, true); err != nil || found || got.ID != "" {
 		t.Fatalf("empty history resolved a recipe: %+v, %t, %v", got, found, err)
 	}
 	curd, firstCurd := preparedProteinIngredient(t, f, "Творог тестовый", "g")
@@ -67,11 +67,11 @@ func TestResolvePreparedRecipeSourceUsesProvenIngredientsAcrossLots(t *testing.T
 	}
 	foreign := f.receive("other-owner", f.receipt("other-owner", "Творог тестовый", "g", 1000, time.Now().Add(-time.Hour)), time.Time{})
 	repeatTestSource(t, f, "other-owner", "source-foreign", name, StockDebit{LotID: foreign.ID, QuantityMilli: 1000, QuantityUnit: "g"})
-	got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, "  сырники   с творогом ")
+	got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, "  сырники   с творогом ", true)
 	if err != nil || !found || got.ID != latest.ID || !got.PreparedAt.Equal(latest.PreparedAt) {
 		t.Fatalf("equivalent recipes did not resolve: %+v, %t, %v", got, found, err)
 	}
-	if got, found, err = f.store.ResolvePreparedRecipeSource(ctx, "other-owner", name); err != nil || found || got.ID != "" {
+	if got, found, err = f.store.ResolvePreparedRecipeSource(ctx, "other-owner", name, true); err != nil || found || got.ID != "" {
 		t.Fatalf("an unverified ingredient resolved a recipe: %+v, %t, %v", got, found, err)
 	}
 	differentCurd := repeatTestReceive(t, f, curd, 2000)
@@ -79,9 +79,44 @@ func TestResolvePreparedRecipeSourceUsesProvenIngredientsAcrossLots(t *testing.T
 	repeatTestSource(t, f, inventoryOwner, "source-different", name,
 		StockDebit{LotID: differentCurd.ID, QuantityMilli: 2000, QuantityUnit: "g"},
 		StockDebit{LotID: differentFlour.ID, QuantityMilli: 1000, QuantityUnit: "g"})
-	if got, found, err = f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name); err != nil || found || got.ID != "" {
+	if got, found, err = f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name, true); err != nil || found || got.ID != "" {
 		t.Fatalf("different quantities resolved a recipe: %+v, %t, %v", got, found, err)
 	}
+}
+
+func TestResolveFamiliarPreparedRecipeSourceRequiresThreeDistinctPreparations(t *testing.T) {
+	f := openInventoryFixture(t)
+	ctx := t.Context()
+	const name = "Сырники"
+	product, _ := preparedProteinIngredient(t, f, "Проверенный творог", "g")
+	lot := repeatTestReceive(t, f, product, 5000)
+	debit := StockDebit{LotID: lot.ID, QuantityMilli: 1000, QuantityUnit: "g"}
+	assertSource := func(sameRecipe bool, wantID string) {
+		t.Helper()
+		got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name, sameRecipe)
+		if err != nil || found != (wantID != "") || got.ID != wantID {
+			t.Fatalf("same_recipe=%t resolved %+v, %t, %v; want ID %q", sameRecipe, got, found, err, wantID)
+		}
+	}
+	assertSource(false, "")
+	first := repeatTestSource(t, f, inventoryOwner, "first", name, debit)
+	assertSource(false, "")
+	assertSource(true, first.ID)
+	second := repeatTestSource(t, f, inventoryOwner, "second", name, debit)
+	assertSource(false, "")
+	assertSource(true, second.ID)
+	if retried := repeatTestSource(t, f, inventoryOwner, "second", name, debit); retried.ID != second.ID {
+		t.Fatal("duplicate confirmation created another preparation")
+	}
+	assertSource(false, "")
+	third := repeatTestSource(t, f, inventoryOwner, "third", name, debit)
+	assertSource(false, third.ID)
+	assertSource(true, third.ID)
+	different := debit
+	different.QuantityMilli = 900
+	repeatTestSource(t, f, inventoryOwner, "different", name, different)
+	assertSource(false, "")
+	assertSource(true, "")
 }
 
 func TestResolvePreparedRecipeSourceChecksHistoryOutsideDisplayLimit(t *testing.T) {
@@ -105,8 +140,10 @@ func TestResolvePreparedRecipeSourceChecksHistoryOutsideDisplayLimit(t *testing.
 			t.Fatal("older different recipe should be outside the display limit")
 		}
 	}
-	if got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name); err != nil || found || got.ID != "" {
-		t.Fatalf("bounded display list hid a different recipe: %+v, %t, %v", got, found, err)
+	for _, sameRecipe := range []bool{false, true} {
+		if got, found, err := f.store.ResolvePreparedRecipeSource(ctx, inventoryOwner, name, sameRecipe); err != nil || found || got.ID != "" {
+			t.Fatalf("bounded display list hid a different recipe (same_recipe=%t): %+v, %t, %v", sameRecipe, got, found, err)
+		}
 	}
 }
 

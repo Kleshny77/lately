@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	preparedBatchSourceLimit = 5
-	repeatRequiredMacros     = 4
+	preparedBatchSourceLimit   = 5
+	familiarRecipePreparations = 3
+	repeatRequiredMacros       = 4
 )
 
 var ErrPreparedBatchPlanChanged = errors.New("prepared batch ingredient plan changed")
@@ -87,12 +88,16 @@ func (s *Store) FindPreparedBatchSources(ctx context.Context, account, name stri
 	return sources, err
 }
 
-// ResolvePreparedRecipeSource resolves an explicit request to use the same recipe.
+// ResolvePreparedRecipeSource selects a proven recipe after an explicit request or three saved preparations.
 // The display list is bounded, but every matching preparation must have the same proven ingredients.
-func (s *Store) ResolvePreparedRecipeSource(ctx context.Context, account, name string) (PreparedBatchSource, bool, error) {
+func (s *Store) ResolvePreparedRecipeSource(ctx context.Context, account, name string, sameRecipe bool) (PreparedBatchSource, bool, error) {
 	name, err := normalizePreparedBatchSourceName(name)
 	if err != nil {
 		return PreparedBatchSource{}, false, err
+	}
+	minimumPreparations := familiarRecipePreparations
+	if sameRecipe {
+		minimumPreparations = 1
 	}
 	source, err := readPreparedBatchSource(s.db.QueryRow(ctx, `WITH matching AS (
 		SELECT id, account_id, name, prepared_at FROM prepared_batches
@@ -114,10 +119,10 @@ func (s *Store) ResolvePreparedRecipeSource(ctx context.Context, account, name s
 		ORDER BY m.prepared_at DESC, m.id DESC LIMIT 1
 	)
 	SELECT `+preparedBatchSourceColumns+` FROM representative source
-	WHERE source.ingredients IS NOT NULL AND NOT EXISTS (
+	WHERE source.ingredients IS NOT NULL AND (SELECT count(*) FROM matching) >= $3 AND NOT EXISTS (
 		SELECT 1 FROM matching m LEFT JOIN recipes r ON r.batch_id=m.id
 		WHERE r.ingredients IS DISTINCT FROM source.ingredients
-	)`, account, name))
+	)`, account, name, minimumPreparations))
 	if errors.Is(err, ErrPreparedBatchNotFound) {
 		return PreparedBatchSource{}, false, nil
 	}
