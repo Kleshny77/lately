@@ -11,7 +11,7 @@ const maxReceiptJSONBytes = 640 * 1024
 
 func (a api) createReceipt(w http.ResponseWriter, r *http.Request, account string) {
 	var input nutrition.CreateReceipt
-	if !readJSON(w, r, &input, maxReceiptJSONBytes) {
+	if !readUniqueJSON(w, r, &input, maxReceiptJSONBytes) {
 		return
 	}
 	receipt, created, err := a.store.CreateReceipt(r.Context(), account, input)
