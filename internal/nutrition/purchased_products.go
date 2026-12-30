@@ -33,7 +33,7 @@ type PurchasedProductCandidate struct {
 }
 
 func (s *Store) ResolvePurchasedProduct(ctx context.Context, account, query string) (PurchasedProductResolution, error) {
-	search, err := parsePurchasedProductQuery(query)
+	search, err := parsePurchasedHistoryQuery(query)
 	if err != nil {
 		return PurchasedProductResolution{}, err
 	}
@@ -76,7 +76,7 @@ func (s *Store) ResolvePurchasedProduct(ctx context.Context, account, query stri
 			continue
 		}
 		receiptVariant := productVariant(receiptIdentity)
-		if _, matched := seen[product.ID]; matched || !compactStockMatches(search, stock) {
+		if _, matched := seen[product.ID]; matched || !search.matches(stock, quantityUnit) {
 			continue
 		}
 		if len(result.Candidates) == maxPurchasedProductCandidates {
