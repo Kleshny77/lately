@@ -21,7 +21,7 @@ type ReceiptLotRef struct {
 // SearchReceiptLots finds receipt evidence without assuming that a purchase
 // is still in stock. Distinct receipt lines remain distinct results.
 func (s *Store) SearchReceiptLots(ctx context.Context, account, query string) ([]ReceiptLotRef, bool, error) {
-	search, err := parsePurchasedProductQuery(query)
+	search, err := parsePurchasedHistoryQuery(query)
 	if err != nil {
 		return nil, false, err
 	}
@@ -53,7 +53,7 @@ func (s *Store) SearchReceiptLots(ctx context.Context, account, query string) ([
 			return nil, false, err
 		}
 		stock.lotName = ref.ReceiptName
-		if receiptLotConflict(stock, evidence, unit) || !compactStockMatches(search, stock) {
+		if receiptLotConflict(stock, evidence, unit) || !search.matches(stock, ref.Unit) {
 			continue
 		}
 		if len(result) == maxPurchasedProductCandidates {
