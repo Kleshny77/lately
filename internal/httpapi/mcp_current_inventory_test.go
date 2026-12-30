@@ -79,7 +79,7 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 	if len(bare.Items) != 0 {
 		t.Fatalf("closed historical lot appeared in current stock: %+v", bare)
 	}
-	fresh := receive("52", "Ягода зеро", now.Add(-time.Hour), 450000, true)
+	fresh := receive("52", "Ягода зеро 0,45 л", now.Add(-time.Hour), 450000, true)
 	list := read(map[string]any{})
 	search := read(map[string]any{"query": "энергоса"})
 	if search.Status != "matched" || len(search.Items) != 1 || search.Items[0].LotID != fresh.ID ||
@@ -143,7 +143,7 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 	if h := history("энергос без сахара 330 мл"); len(h.ReceiptLots)+len(h.Candidates) != 0 {
 		t.Fatal(h)
 	}
-	for _, query := range []string{"энергетический напиток зеро 450 мл?", "энергос без сахара", "энергетика без сахара 450 мл", "энергетик zero"} {
+	for _, query := range []string{"энергетический напиток зеро 450 мл?", "энергос без сахара", "энергетика без сахара 450 мл", "энергос без сахара 450 мл", "энергос зеро 450 мл", "энергетик zero"} {
 		if h := history(query); !reflect.DeepEqual(h, exact) || !reflect.DeepEqual(history(query), h) {
 			t.Errorf("receipt mismatch %q: %+v", query, h)
 		}
@@ -326,5 +326,20 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 	if zeroAvailable := read(map[string]any{"query": "лимон"}); zeroAvailable.NeedsCheck ||
 		len(zeroAvailable.Items) != 0 || zeroAvailable.Revision != zeroReview.Revision {
 		t.Fatalf("zero observation changed available stock: %+v", zeroAvailable)
+	}
+	numbered := receive("57", "2", now.Add(-time.Minute), 450000, true)
+	if got := read(map[string]any{"query": "энергос 2 450 мл"}); got.Status != "matched" || len(got.Items) != 1 || got.Items[0].LotID != numbered.ID {
+		t.Fatalf("numeric product label should remain searchable: %+v", got)
+	}
+	for _, query := range []string{"энергос 2 × 450 мл", "энергос 2 х 450 мл", "энергос 2 x 450 мл", "энергос 2×450 мл", "энергос 2Х0,45 л", "энергос 2X450ml", "энергос 2 * 450 мл", "энергос 2*450 мл"} {
+		for _, tool := range []string{currentInventoryToolName, "resolve_current_stock", packageTool} {
+			t.Run(tool+"/"+query, func(t *testing.T) {
+				field := "query"
+				if tool == currentInventoryToolName {
+					field = "q"
+				}
+				expectMCPToolError(t, callMCPTool(t, client, tool, map[string]any{"query": query}), apiError{Code: "invalid_request", Field: field})
+			})
+		}
 	}
 }

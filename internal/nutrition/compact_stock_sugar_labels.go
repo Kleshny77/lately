@@ -66,7 +66,9 @@ func compactStockSugarConflictWithinSource(name string, variant *ProductVariant)
 }
 
 func stockLabelNameWords(name string) []string {
-	if parsed, err := parseStockCountName(name); err == nil && parsed.packageUnit != "" {
+	// Ignore a metric suffix for label matching only. The package size itself
+	// still needs structured evidence; saved physical count names keep their parser.
+	if parsed, err := parsePurchasedProductText(name, purchasedPackageSuffix, false); err == nil && parsed.packageUnit != "" {
 		return normalizeStockWords(parsed.terms)
 	}
 	return normalizeStockWords(productWords(name))
