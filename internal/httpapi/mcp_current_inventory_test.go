@@ -99,6 +99,40 @@ func TestCompactCurrentInventoryThroughOAuthMCP(t *testing.T) {
 		}
 		return h
 	}
+	// Equivalent litre and millilitre spellings must select the same exact lot
+	// through all three OAuth MCP read paths, even with another size in stock.
+	for _, spec := range []struct {
+		baseline string
+		queries  []string
+		lotID    string
+	}{
+		{"энергетик 450 мл", []string{"энергетик 0,45 л?", "энергетик 0.45l"}, fresh.ID},
+		{"энергетик 330 мл", []string{"энергетик 0,33л", "энергетик 0.33 L!"}, other.ID},
+	} {
+		expectedCurrent := read(map[string]any{"query": spec.baseline})
+		resolve := func(q string) nutrition.CurrentStockResolution {
+			t.Helper()
+			return decodeStockMealTool[nutrition.CurrentStockResolution](t, callMCPTool(t, client, "resolve_current_stock", map[string]any{"query": q}))
+		}
+		expectedResolve := resolve(spec.baseline)
+		expectedHistory := history(spec.baseline)
+		if expectedCurrent.Status != "matched" || len(expectedCurrent.Items) != 1 || expectedCurrent.Items[0].LotID != spec.lotID ||
+			expectedResolve.Status != "matched" || len(expectedResolve.Candidates) != 1 || len(expectedResolve.Candidates[0].Lots) != 1 || expectedResolve.Candidates[0].Lots[0].LotID != spec.lotID ||
+			expectedHistory.Evidence != "history_matched" || len(expectedHistory.ReceiptLots) != 1 || expectedHistory.ReceiptLots[0].LotID != spec.lotID {
+			t.Fatalf("%q did not distinguish package sizes: %+v / %+v / %+v", spec.baseline, expectedCurrent, expectedResolve, expectedHistory)
+		}
+		for _, query := range spec.queries {
+			if got := read(map[string]any{"query": query}); !reflect.DeepEqual(got, expectedCurrent) {
+				t.Errorf("current %q: %+v, want %+v", query, got, expectedCurrent)
+			}
+			if got := resolve(query); !reflect.DeepEqual(got, expectedResolve) {
+				t.Errorf("resolve %q: %+v, want %+v", query, got, expectedResolve)
+			}
+			if got := history(query); !reflect.DeepEqual(got, expectedHistory) {
+				t.Errorf("history %q: %+v, want %+v", query, got, expectedHistory)
+			}
+		}
+	}
 	exact := history("Энергетик Ягода зеро 450 мл")
 	if len(exact.ReceiptLots) != 1 || exact.ReceiptLots[0].LotID != fresh.ID || len(exact.Candidates) != 1 {
 		t.Fatal(exact)
