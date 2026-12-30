@@ -113,6 +113,8 @@ func TestPurchasedProductResolution(t *testing.T) {
 	for _, tc := range []struct{ query, productID string }{
 		{"мой обычный зефир\u00a0200г", product.ID},
 		{"зефир 300 г", larger.ID},
+		{"зефир 0.3kg", larger.ID},
+		{"зефир 0,2 кг?", product.ID},
 		{"зефир 300 г?", larger.ID},
 		{"зефир 200 г!", product.ID},
 		{"НАПИТОК 250,5 МЛ", drink.ID},
@@ -126,13 +128,13 @@ func TestPurchasedProductResolution(t *testing.T) {
 		}
 	}
 	for _, query := range []string{
-		"зефир 250 г?", "зефир 200 мл", "напиток 250,501 мл", "старая этикетка 200 г", "старая этикетка 300 г", "старая этикетка 300 г?",
+		"зефир 250 г?", "зефир 0,25 кг?", "зефир 0,2 л", "зефир 200 мл", "напиток 250,501 мл", "старая этикетка 200 г", "старая этикетка 300 г", "старая этикетка 300 г?",
 	} {
 		if result := resolve(query); result.Status != "no_match" || len(result.Candidates) != 0 {
 			t.Fatalf("%q: %+v; want no match without compatible size evidence", query, result)
 		}
 	}
-	for _, query := range []string{"зефир -300 г?", "зефир 10,0001 г!"} {
+	for _, query := range []string{"зефир -300 г?", "зефир 10,0001 г!", "зефир -0,3 кг", "зефир 0.0000001 kg", "зефир 9223372036854.775808 кг"} {
 		response := request(handler, http.MethodGet, purchasedProductsPath+"?q="+url.QueryEscape(query), "", "")
 		if result := decode[apiError](t, response, http.StatusBadRequest); result.Code != "invalid_request" || result.Field != "q" {
 			t.Fatalf("invalid search %q: %+v", query, result)

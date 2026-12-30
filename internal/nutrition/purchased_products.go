@@ -13,7 +13,8 @@ const maxPurchasedProductCandidates = 5
 
 var (
 	ErrInvalidPurchasedProductQuery = errors.New("invalid purchased product query")
-	purchasedPackageSuffix          = regexp.MustCompile(`^(?:(.*) )?([+-]?[0-9]+)(?:[,.]([0-9]+))? *(г|мл|шт|g|ml|piece)\.?$`)
+	purchasedPackageSuffix          = regexp.MustCompile(`^(?:(.*) )?([+-]?[0-9]+)(?:[,.]([0-9]+))? *(г|мл|шт|g|ml|piece|кг|л|kg|l)\.?$`)
+	stockCountPackageSuffix         = regexp.MustCompile(`^(?:(.*) )?([+-]?[0-9]+)(?:[,.]([0-9]+))? *(г|мл|шт|g|ml|piece)\.?$`)
 )
 
 type PurchasedProductResolution struct {
@@ -111,15 +112,15 @@ type purchasedProductQuery struct {
 }
 
 func parsePurchasedProductQuery(query string) (purchasedProductQuery, error) {
-	return parsePurchasedProductText(query, true)
+	return parsePurchasedProductText(query, purchasedPackageSuffix, true)
 }
 
 func parseStockCountName(name string) (purchasedProductQuery, error) {
 	// Changes to search syntax must preserve the interpretation of saved count names.
-	return parsePurchasedProductText(name, false)
+	return parsePurchasedProductText(name, stockCountPackageSuffix, false)
 }
 
-func parsePurchasedProductText(query string, allowSentencePunctuation bool) (purchasedProductQuery, error) {
+func parsePurchasedProductText(query string, packageSuffix *regexp.Regexp, allowSentencePunctuation bool) (purchasedProductQuery, error) {
 	if !validProductName(query) {
 		return purchasedProductQuery{}, ErrInvalidPurchasedProductQuery
 	}
@@ -129,13 +130,19 @@ func parsePurchasedProductText(query string, allowSentencePunctuation bool) (pur
 	if allowSentencePunctuation {
 		normalized = strings.TrimSpace(strings.TrimRight(normalized, "?!"))
 	}
-	if suffix := purchasedPackageSuffix.FindStringSubmatch(normalized); suffix != nil {
+	if suffix := packageSuffix.FindStringSubmatch(normalized); suffix != nil {
+		// Kilograms/litres contain a thousand base units, each stored in thousandths.
+		scale := 3
+		switch suffix[4] {
+		case "кг", "kg", "л", "l":
+			scale = 6
+		}
 		fraction := strings.TrimRight(suffix[3], "0")
-		if len(fraction) > 3 {
+		if len(fraction) > scale {
 			return purchasedProductQuery{}, ErrInvalidPurchasedProductQuery
 		}
 		// Convert the decimal to the stored scale without rounding or using a float.
-		milli, err := strconv.ParseInt(suffix[2]+fraction+strings.Repeat("0", 3-len(fraction)), 10, 64)
+		milli, err := strconv.ParseInt(suffix[2]+fraction+strings.Repeat("0", scale-len(fraction)), 10, 64)
 		if err != nil || milli <= 0 {
 			return purchasedProductQuery{}, ErrInvalidPurchasedProductQuery
 		}
@@ -143,9 +150,9 @@ func parsePurchasedProductText(query string, allowSentencePunctuation bool) (pur
 		search.packageQuantityMilli = milli
 		search.packageUnit = suffix[4]
 		switch search.packageUnit {
-		case "г":
+		case "г", "кг", "kg":
 			search.packageUnit = "g"
-		case "мл":
+		case "мл", "л", "l":
 			search.packageUnit = "ml"
 		case "шт":
 			search.packageUnit = "piece"
