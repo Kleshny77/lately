@@ -35,12 +35,20 @@ func TestPurchasedProductQueryMetricPackages(t *testing.T) {
 	for _, invalid := range []string{
 		"товар 0 кг", "товар -0,45л", "товар 0.0000001 kg", "товар 9223372036854.775808 l",
 		"товар 9223372036855 kg", "товар 0.0001 g", "товар 0.0001 ml", "0.3kg",
+		"энергос 2 × 450 мл", "энергос 2 х 450 мл", "энергос 2 x 450 мл",
+		"энергос 2×450 мл", "энергос 2Х0,45 л", "энергос 2X450ml",
+		"энергос 2 * 450 мл", "энергос 2*450 мл",
 	} {
 		t.Run(invalid, func(t *testing.T) {
 			if _, err := parsePurchasedProductQuery(invalid); !errors.Is(err, ErrInvalidPurchasedProductQuery) {
 				t.Fatalf("expected invalid query, got %v", err)
 			}
 		})
+	}
+	got, err := parsePurchasedProductQuery("товар 2x4 450 мл")
+	want := purchasedProductQuery{terms: []string{"товар", "2x4"}, packageUnit: "ml", packageQuantityMilli: 450000}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("numeric model with independent size: got %+v (%v), want %+v", got, err, want)
 	}
 }
 

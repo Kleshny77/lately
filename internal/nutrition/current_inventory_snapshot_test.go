@@ -110,6 +110,12 @@ func TestCompactEnergyDrinkSugarLabels(t *testing.T) {
 	}{
 		{"энергос без сахара", sugarFree("Энергетик Ягода зеро"), true},
 		{"энергос без сахара", sugarFree("Энергетик Ягода Zero 450 мл"), true},
+		{"энергос без сахара", sugarFree("Энергетик Ягода зеро 0,45 л"), true},
+		{"энергос без сахара 450 мл", variant("Проба", "Ягода зеро 0,45 л"), true},
+		{"энергос зеро 450 мл", variant("Проба", "Ягода зеро 0,45 л"), true},
+		{"энергос без сахара 450 мл", variant("Проба", "Ягода Caffeine Zero 0,45 л"), false},
+		{"энергос без сахара 450 мл", variant("Zero", "Ягода Zero 0,45 л"), false},
+		{"энергос без сахара 450 мл", variant("Проба", "Ягода не зеро 0,45 л"), false},
 		{"энергос зеро", sugarFree("Энергетик Ягода без сахара"), true},
 		{"энергетик без сахара", sugarFree("Энергетический напиток Sugar Free"), true},
 		{"энергетик без сахара", sugarFree("Энергетический напиток Zero Sugar"), true},
@@ -141,19 +147,23 @@ func TestCompactEnergyDrinkSugarLabels(t *testing.T) {
 }
 
 func TestCompactEnergyDrinkSugarLabelsRespectPhysicalCount(t *testing.T) {
-	f := openInventoryFixture(t)
-	at := time.Now().Add(-time.Hour)
-	old := f.receive(inventoryOwner, f.receipt(inventoryOwner, "Тестовый энергетик зеро", "piece", 2000, at), at)
-	f.count("Тестовый энергетик без сахара", 0, at.Add(time.Minute))
-	got, err := f.store.ReadCurrentInventory(t.Context(), inventoryOwner, CurrentInventoryRequest{
-		Query: "энергос без сахара",
-	})
-	if err != nil || len(got.Items) != 0 || got.Status != "needs_check" {
-		t.Fatalf("zero-count lot %s must not return to available stock: %+v, %v", old.ID, got, err)
-	}
-	legacy, err := f.store.CurrentInventory(t.Context(), inventoryOwner, "Тестовый энергетик зеро", "piece")
-	if err != nil || legacy.RecipeAvailableMilli != nil {
-		t.Fatalf("legacy recipe balance returned the covered alias: %+v %v", legacy, err)
+	for _, label := range []string{"Тестовый энергетик зеро", "Тестовый энергетик зеро 0,45 л"} {
+		t.Run(label, func(t *testing.T) {
+			f := openInventoryFixture(t)
+			at := time.Now().Add(-time.Hour)
+			old := f.receive(inventoryOwner, f.receipt(inventoryOwner, label, "piece", 2000, at), at)
+			f.count("Тестовый энергетик без сахара", 0, at.Add(time.Minute))
+			got, err := f.store.ReadCurrentInventory(t.Context(), inventoryOwner, CurrentInventoryRequest{
+				Query: "энергос без сахара",
+			})
+			if err != nil || len(got.Items) != 0 || got.Status != "needs_check" {
+				t.Fatalf("zero-count lot %s must not return to available stock: %+v, %v", old.ID, got, err)
+			}
+			legacy, err := f.store.CurrentInventory(t.Context(), inventoryOwner, label, "piece")
+			if err != nil || legacy.RecipeAvailableMilli != nil {
+				t.Fatalf("legacy recipe balance returned the covered alias: %+v %v", legacy, err)
+			}
+		})
 	}
 }
 

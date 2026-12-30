@@ -14,6 +14,7 @@ const maxPurchasedProductCandidates = 5
 var (
 	ErrInvalidPurchasedProductQuery = errors.New("invalid purchased product query")
 	purchasedPackageSuffix          = regexp.MustCompile(`^(?:(.*) )?([+-]?[0-9]+)(?:[,.]([0-9]+))? *(г|мл|шт|g|ml|piece|кг|л|kg|l)\.?$`)
+	compoundPackageSuffix           = regexp.MustCompile(`[0-9] *[×хx*] *[0-9]+(?:[,.][0-9]+)? *(г|мл|шт|g|ml|piece|кг|л|kg|l)\.?$`)
 	stockCountPackageSuffix         = regexp.MustCompile(`^(?:(.*) )?([+-]?[0-9]+)(?:[,.]([0-9]+))? *(г|мл|шт|g|ml|piece)\.?$`)
 )
 
@@ -129,6 +130,10 @@ func parsePurchasedProductText(query string, packageSuffix *regexp.Regexp, allow
 	normalized := strings.Join(strings.Fields(strings.ToLower(query)), " ")
 	if allowSentencePunctuation {
 		normalized = strings.TrimSpace(strings.TrimRight(normalized, "?!"))
+		// These expressions describe a multipack, not a single package size.
+		if compoundPackageSuffix.MatchString(normalized) {
+			return purchasedProductQuery{}, ErrInvalidPurchasedProductQuery
+		}
 	}
 	if suffix := packageSuffix.FindStringSubmatch(normalized); suffix != nil {
 		// Kilograms/litres contain a thousand base units, each stored in thousandths.
