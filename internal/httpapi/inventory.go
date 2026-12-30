@@ -8,7 +8,7 @@ import (
 
 func (a api) receiveStockLot(w http.ResponseWriter, r *http.Request, account string) {
 	var input nutrition.ReceiveStockLot
-	if !readJSON(w, r, &input, 4096) {
+	if !readUniqueJSON(w, r, &input, 4096) {
 		return
 	}
 	receiptID, valid := normalizeUUID(input.ReceiptID)
