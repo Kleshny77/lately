@@ -96,6 +96,15 @@ func TestExplicitPurchasedSetHistoryThroughOAuthMCP(t *testing.T) {
 			expectMCPToolError(t, callMCPTool(t, client, tool, map[string]any{"query": query}), apiError{Code: "invalid_request", Field: field})
 		}
 	}
+	// The receipt establishes exactly 900 ml per purchased set, not its mass.
+	half := decodeStockMealTool[packageResult](t, callMCPTool(t, client, packageTool, map[string]any{
+		"lot_id": set.ID, "fraction": packageFraction{1, 2},
+	}))
+	if half.Evidence != "receipt_lot" || half.PortionGrams != 0 || half.Lot == nil ||
+		half.Lot.LotID != set.ID || half.Lot.ReceiptVariant == nil ||
+		half.Lot.ReceiptVariant.PackageQuantityMilli != 900000 || half.Lot.ReceiptVariant.PackageUnit != "ml" {
+		t.Fatalf("half of a 900 ml set must not imply grams: %+v", half)
+	}
 	// A general set query must still exclude conflicting or unrelated cards,
 	// while a receipt without a sugar label may satisfy an unqualified query.
 	query := "набор энергетик 2 × 450 мл"
