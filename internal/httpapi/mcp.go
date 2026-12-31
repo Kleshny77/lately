@@ -33,7 +33,7 @@ type getMealResult struct {
 
 type correctMealPortionInput struct {
 	MealID         string `json:"meal_id" jsonschema:"UUID of the meal to correct"`
-	Grams          int    `json:"grams" jsonschema:"New portion in grams from 1 through 100000"`
+	Grams          int    `json:"grams" jsonschema:"New portion in grams from 1 through 100000. An eligible direct gram-for-gram debit on an active lot follows the corrected mass."`
 	Revision       int64  `json:"revision" jsonschema:"Current revision of the meal"`
 	IdempotencyKey string `json:"idempotency_key" jsonschema:"Key for this specific correction. Reuse it only to retry the exact same command."`
 }
@@ -81,7 +81,7 @@ func registerMealMCPTools(server *mcp.Server, store *nutrition.Store, authorized
 		registerWakeFoodDayTool(server, store, authorizedAccount)
 	}
 	if canWrite {
-		registerMealWriteTool(server, store, authorizedAccount, canRead)
+		registerMealWriteTool(server, store, authorizedAccount, canRead, canInventoryWrite)
 		registerPieceMealTool(server, store, authorizedAccount, canRead)
 	}
 	if canRead && canWrite {
@@ -136,10 +136,10 @@ func registerMealReadTool(server *mcp.Server, store *nutrition.Store, authorized
 	})
 }
 
-func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead bool) {
+func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorizedAccount func(context.Context) string, canRead, canInventoryWrite bool) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "correct_meal_portion",
-		Description: "Change the portion of an existing meal. For a retry, send the same meal ID, revision, grams and idempotency key. Resolve a revision conflict before sending a new correction." + foodDayAfterWriteDescription,
+		Description: "Change the portion of an existing meal. For eligible newly created direct gram-for-gram debits on an active lot, adjust the stock debit too; insufficient stock rejects the correction without changes. Changing linked stock requires inventory:write. Other debits stay unchanged. For a retry, send the same meal ID, revision, grams and idempotency key. Resolve a revision conflict before sending a new correction." + foodDayAfterWriteDescription,
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(true), OpenWorldHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ correctMealPortionInput) (*mcp.CallToolResult, nutrition.Meal, error) {
 		// The SDK normalizes JSON numbers through float64. Read the original
@@ -171,7 +171,16 @@ func registerMealWriteTool(server *mcp.Server, store *nutrition.Store, authorize
 		if account == "" {
 			return nil, nutrition.Meal{}, mcpToolError(apiError{Code: "storage_error"})
 		}
-		meal, err := store.Correct(ctx, account, input.IdempotencyKey, id, correction)
+		var meal nutrition.Meal
+		var err error
+		if canInventoryWrite {
+			meal, err = store.Correct(ctx, account, input.IdempotencyKey, id, correction)
+		} else {
+			meal, err = store.CorrectWithoutInventory(ctx, account, input.IdempotencyKey, id, correction)
+		}
+		if errors.Is(err, nutrition.ErrInventoryWriteRequired) {
+			return nil, nutrition.Meal{}, mcpToolError(apiError{Code: "inventory_write_required"})
+		}
 		if err != nil {
 			_, response := apiErrorResponse(err)
 			return nil, nutrition.Meal{}, mcpToolError(response)

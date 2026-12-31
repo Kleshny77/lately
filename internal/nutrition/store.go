@@ -146,6 +146,9 @@ var componentStockMealsSchema string
 //go:embed schema_lot_composition.sql
 var lotCompositionSchema string
 
+//go:embed schema_meal_stock_portion.sql
+var mealStockPortionSchema string
+
 var (
 	ErrNotFound               = errors.New("meal not found")
 	ErrOperationReuse         = errors.New("operation ID was already used for another command")
@@ -244,7 +247,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema,
 			replaceMealStockDebitSchema, mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema,
 			preparedPortionNutrientsSchema, mcpRepeatCookingGrantSchema, nutrientConfirmationSchema, stockPackageOperationsSchema,
-			componentStockMealsSchema, lotCompositionSchema,
+			componentStockMealsSchema, lotCompositionSchema, mealStockPortionSchema,
 		}
 		if version < 0 || version > len(migrations) {
 			return fmt.Errorf("unsupported schema version %d", version)
@@ -437,6 +440,11 @@ func (s *Store) createMeal(ctx context.Context, account, operation string, input
 			if err := recordStockDebit(ctx, tx, account, meal.ID, *input.StockDebit, checkLotProduct); err != nil {
 				return Meal{}, err
 			}
+			if input.StockDebit.QuantityUnit == "g" && input.StockDebit.QuantityMilli == int64(meal.Grams)*1000 {
+				if err := setStockDebitFollowsPortion(ctx, tx, account, meal.ID, true); err != nil {
+					return Meal{}, err
+				}
+			}
 		}
 		if input.StockDebitPendingReason != nil {
 			_, err := tx.Exec(ctx, `INSERT INTO meal_pending_stock_debits (account_id, meal_id, reason)
@@ -502,6 +510,14 @@ func insertWeightMeal(ctx context.Context, tx pgx.Tx, account string, input Crea
 }
 
 func (s *Store) Correct(ctx context.Context, account, operation, id string, input CorrectPortion) (Meal, error) {
+	return s.correct(ctx, account, operation, id, input, true)
+}
+
+func (s *Store) CorrectWithoutInventory(ctx context.Context, account, operation, id string, input CorrectPortion) (Meal, error) {
+	return s.correct(ctx, account, operation, id, input, false)
+}
+
+func (s *Store) correct(ctx context.Context, account, operation, id string, input CorrectPortion, canInventoryWrite bool) (Meal, error) {
 	if err := validateVoiceTranscript(input.VoiceTranscript); err != nil {
 		return Meal{}, err
 	}
@@ -514,7 +530,10 @@ func (s *Store) Correct(ctx context.Context, account, operation, id string, inpu
 		if errors.As(err, &conflict) && conflict.Current.PreparedPortion != nil {
 			return Meal{}, ErrPreparedPortionRequiresFraction
 		}
-		return meal, err
+		if err != nil {
+			return Meal{}, err
+		}
+		return meal, correctLinkedStockPortion(ctx, tx, account, id, meal.Grams, canInventoryWrite)
 	})
 }
 

@@ -172,6 +172,24 @@ func refineStockMeal(ctx context.Context, tx pgx.Tx, account, id string, input R
 	if err != nil {
 		return RefinedStockMeal{}, err
 	}
+	if input.Grams != nil && debit.Debit != nil {
+		if input.StockDebit == nil {
+			if err := correctLinkedStockPortion(ctx, tx, account, id, meal.Grams, true); err != nil {
+				return RefinedStockMeal{}, err
+			}
+			record, err := readMealStockDebit(tx.QueryRow(ctx, mealStockDebitQuery, account, id))
+			if err != nil {
+				return RefinedStockMeal{}, err
+			}
+			debit = record.state()
+		} else if input.StockDebit.QuantityUnit != "g" || input.StockDebit.QuantityMilli != int64(meal.Grams)*1000 {
+			// An explicitly retained quantity can differ from the new meal weight.
+			// That quantity is now independent of subsequent portion corrections.
+			if err := setStockDebitFollowsPortion(ctx, tx, account, id, false); err != nil {
+				return RefinedStockMeal{}, err
+			}
+		}
+	}
 	result := RefinedStockMeal{Meal: meal, StockDebit: debit}
 	if question != nil {
 		result.TimeCount = &question.count

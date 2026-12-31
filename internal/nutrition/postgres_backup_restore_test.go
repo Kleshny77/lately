@@ -441,8 +441,8 @@ func seedBackupTestData(t *testing.T, ctx context.Context, pool *pgxpool.Pool, i
 	if err != nil || !created {
 		t.Fatalf("seed physical count: %v", err)
 	}
-	// Correcting meal grams does not change the original confirmed stock debit.
-	lot.RemainingQuantityMilli = 180_000
+	// Correcting a directly linked weight also changes the debit.
+	lot.RemainingQuantityMilli = 200_000
 	return backupTestFixture{product: product, reading: reading, receipt: receipt, lot: lot, original: original, current: current, count: count}
 }
 

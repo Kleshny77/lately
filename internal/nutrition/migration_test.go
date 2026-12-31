@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const latestNutritionTestSchema = 43
+const latestNutritionTestSchema = 44
 
 func openNutritionTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
@@ -70,7 +70,7 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		nutrientSourceDeferralSchema, voiceMealSchema, voiceMealRevisionSchema, telegramLaunchesSchema,
 		mcpDiaryGrantSchema, stockMealTimingSchema, stockLotExpirySchema, mealConsumedAtSchema, replaceMealStockDebitSchema,
 		mcpHabitsGrantSchema, mcpWeightGrantSchema, foodDayNightsSchema, foodDayPreferencesSchema, preparedPortionNutrientsSchema,
-		mcpRepeatCookingGrantSchema, nutrientConfirmationSchema, stockPackageOperationsSchema, componentStockMealsSchema, lotCompositionSchema,
+		mcpRepeatCookingGrantSchema, nutrientConfirmationSchema, stockPackageOperationsSchema, componentStockMealsSchema, lotCompositionSchema, mealStockPortionSchema,
 	}
 	if version < 1 || version > len(schemas) {
 		t.Fatalf("unsupported historical schema version %d", version)
@@ -87,6 +87,52 @@ func openNutritionTestPoolAtVersion(t *testing.T, version int) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	return pool
+}
+
+func TestUpgradeLinkedStockPortionFromVersionFortyThree(t *testing.T) {
+	ctx := t.Context()
+	pool := openNutritionTestPoolAtVersion(t, 43)
+	store := NewStore(pool)
+	if err := store.EnsureAccount(ctx, inventoryOwner); err != nil {
+		t.Fatal(err)
+	}
+	fixture := inventoryFixture{t: t, store: store, pool: pool}
+	receipt := fixture.receipt(inventoryOwner, "Тестовая крупа", "g", 300_000, time.Now().Add(-time.Hour))
+	lot := fixture.receive(inventoryOwner, receipt, time.Time{})
+	const operation = "historical-direct-weight"
+	input := CreateMeal{Name: "Тестовая порция", Date: "2026-11-24", Grams: 120,
+		StockDebit: &StockDebit{LotID: lot.ID, QuantityMilli: 120_000, QuantityUnit: "g"}}
+	// Use the original write shape, with no explicit evidence of a linked portion.
+	meal, err := store.apply(ctx, inventoryOwner, operation, createMealOperation, input, syncUpsert, func(tx pgx.Tx) (Meal, error) {
+		meal, err := insertRecordedWeightMeal(ctx, tx, inventoryOwner, input, pgtype.UUID{})
+		if err != nil {
+			return Meal{}, err
+		}
+		return meal, recordStockDebit(ctx, tx, inventoryOwner, meal.ID, *input.StockDebit, false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var follows bool
+	if err := pool.QueryRow(ctx, `SELECT follows_portion FROM meal_stock_debits WHERE account_id=$1 AND meal_id=$2`,
+		inventoryOwner, meal.ID).Scan(&follows); err != nil || follows {
+		t.Fatalf("historical debit unexpectedly follows portion: %t, %v", follows, err)
+	}
+	if replay, err := store.Create(ctx, inventoryOwner, operation, input); err != nil || !reflect.DeepEqual(replay, meal) {
+		t.Fatalf("historical debit replay = %+v, %v", replay, err)
+	}
+	if corrected, err := store.Correct(ctx, inventoryOwner, "historical-weight-correction", meal.ID,
+		CorrectPortion{Revision: meal.Revision, Grams: 100}); err != nil || corrected.Grams != 100 {
+		t.Fatalf("historical meal correction = %+v, %v", corrected, err)
+	}
+	expectPreparedLotBalance(t, store, lot, 180_000)
+	state, err := store.MealStockDebit(ctx, inventoryOwner, meal.ID)
+	if err != nil || state.Debit == nil || *state.Debit != *input.StockDebit {
+		t.Fatalf("historical debit changed: %+v, %v", state, err)
+	}
 }
 
 func TestUpgradePreparedPortionNutrients(t *testing.T) {
@@ -490,6 +536,19 @@ func snapshotMigrationData(t *testing.T, pool *pgxpool.Pool) map[string]string {
 		}
 		snapshot[table] = projection
 	}
+	if _, ok := snapshot["meal_stock_debits"]; ok {
+		var projection string
+		var linked int
+		err := pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(data ORDER BY data),'[]')::text,
+			count(*) FILTER (WHERE follows) FROM (
+				SELECT to_jsonb(d)-'follows_portion' AS data,
+				COALESCE((to_jsonb(d)->>'follows_portion')::boolean,false) AS follows FROM meal_stock_debits d
+			) legacy`).Scan(&projection, &linked)
+		if err != nil || linked != 0 {
+			t.Fatalf("historical debits unexpectedly follow portions: %d, %v", linked, err)
+		}
+		snapshot["meal_stock_debits"] = projection
+	}
 	// Compare receipt lots by their original columns across the new nullable source fields.
 	var lots string
 	err := pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(to_jsonb(l) ORDER BY to_jsonb(l)), '[]')::text FROM (
@@ -529,7 +588,7 @@ func snapshotLegacyDebitsAfterTimingUpgrade(t *testing.T, pool *pgxpool.Pool, sn
 	var timed int
 	err := pool.QueryRow(t.Context(), `SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data), '[]')::text,
 		count(*) FILTER (WHERE has_timing) FROM (
-			SELECT to_jsonb(d) - ARRAY['id','spent_not_before','spent_not_after','time_count_id','count_position'] AS row_data,
+			SELECT to_jsonb(d) - ARRAY['id','spent_not_before','spent_not_after','time_count_id','count_position','follows_portion'] AS row_data,
 				spent_not_before IS NOT NULL OR spent_not_after IS NOT NULL OR time_count_id IS NOT NULL OR count_position IS NOT NULL AS has_timing
 			FROM meal_stock_debits d
 		) projected`).Scan(&debits, &timed)

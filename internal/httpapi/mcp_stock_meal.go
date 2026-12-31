@@ -23,7 +23,7 @@ type recordStockMealInput struct {
 	Name                    string                     `json:"name" jsonschema:"Confirmed meal name."`
 	Date                    string                     `json:"date" jsonschema:"Confirmed calendar date of the meal, written YYYY-MM-DD."`
 	ConsumedAt              *string                    `json:"consumed_at,omitempty" jsonschema:"Confirmed exact time of eating, in RFC 3339 with an explicit UTC offset or Z. Omit if unknown. Never infer it from the date or the current time."`
-	Grams                   int                        `json:"grams" jsonschema:"Confirmed eaten mass in grams, independent of the physical stock quantity."`
+	Grams                   int                        `json:"grams" jsonschema:"Confirmed eaten mass in grams. A new direct gram debit equal to this mass follows later portion corrections while the lot is active; other debits remain independent."`
 	ProductID               *string                    `json:"product_id,omitempty" jsonschema:"Existing confirmed product card UUID, if known."`
 	CompositionVersionID    *string                    `json:"composition_version_id,omitempty" jsonschema:"Known explicit composition version, if used instead of product_id or manual protein."`
 	ProteinMgPer100g        *int                       `json:"protein_mg_per_100g,omitempty" jsonschema:"Known protein per 100 g in milligrams. Omit if unknown or when selecting a product or composition."`

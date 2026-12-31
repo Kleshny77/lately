@@ -53,7 +53,7 @@ func registerRefineStockMealTool(server *mcp.Server, store *nutrition.Store, aut
 		Name:        "refine_stock_meal",
 		InputSchema: schema,
 		Description: "Correct the product or eaten grams of an already saved meal. Reuse its ID; keep its original calendar date and entry time. " +
-			"Record a stock debit only for an explicitly verified lot and physical quantity. Ordinary debits do not need a manual count. " +
+			"Record a stock debit only for an explicitly verified lot and physical quantity. Eligible direct gram-for-gram debits on active lots follow corrected grams; other explicit debits retain their quantities. Ordinary debits do not need a manual count. " +
 			"Use stock_debit.replace_existing only when the owner confirms replacing a completed debit with a different lot. " +
 			"A replacement that returns stock_timing_confirmation_required has not changed either lot or the meal. Ask about the returned time_count before retrying. " +
 			"If pending with timing_unknown, use time_count to clarify whether the meal was eaten before or after that manual count. " +

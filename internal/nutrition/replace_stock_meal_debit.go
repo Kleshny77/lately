@@ -20,26 +20,27 @@ func (StockDebitReplacementNeedsTiming) Error() string {
 func (StockDebitReplacementNeedsTiming) Unwrap() error { return ErrStockTimingConfirmationRequired }
 
 type previousStockDebit struct {
-	lotID         string
-	lotName       string
-	receivedAt    time.Time
-	unit          string
-	first, last   *time.Time
-	countedAt     *time.Time
-	countPosition string
+	lotID          string
+	lotName        string
+	receivedAt     time.Time
+	unit           string
+	first, last    *time.Time
+	countedAt      *time.Time
+	countPosition  string
+	followsPortion bool
 }
 
 func readPreviousStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string) (previousStockDebit, error) {
 	var previous previousStockDebit
 	err := tx.QueryRow(ctx, `SELECT d.lot_id::text, COALESCE(i.name, l.manual_name), l.received_at,
-		l.quantity_unit, d.spent_not_before, d.spent_not_after, c.counted_at, COALESCE(d.count_position, '')
+		l.quantity_unit, d.spent_not_before, d.spent_not_after, c.counted_at, COALESCE(d.count_position, ''), d.follows_portion
 		FROM meal_stock_debits d
 		JOIN inventory_lots l ON (l.account_id, l.id) = (d.account_id, d.lot_id)
 		LEFT JOIN food_receipt_items i ON (i.account_id, i.receipt_id, i.position) = (l.account_id, l.receipt_id, l.item_position)
 		LEFT JOIN inventory_counts c ON (c.account_id, c.id) = (d.account_id, d.time_count_id)
 		WHERE d.account_id = $1 AND d.meal_id = $2 AND d.restored_at IS NULL`, account, mealID).Scan(
 		&previous.lotID, &previous.lotName, &previous.receivedAt, &previous.unit, &previous.first,
-		&previous.last, &previous.countedAt, &previous.countPosition)
+		&previous.last, &previous.countedAt, &previous.countPosition, &previous.followsPortion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return previousStockDebit{}, InvalidStockInput{Field: "stock_debit.replace_existing"}
 	}
