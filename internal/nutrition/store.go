@@ -440,6 +440,11 @@ func (s *Store) createMeal(ctx context.Context, account, operation string, input
 			if err := recordStockDebit(ctx, tx, account, meal.ID, *input.StockDebit, checkLotProduct); err != nil {
 				return Meal{}, err
 			}
+			if meal.ConsumedAt != nil {
+				if err := recordCreatedStockDebitTiming(ctx, tx, account, meal.ID, input.StockDebit.LotID, *meal.ConsumedAt); err != nil {
+					return Meal{}, err
+				}
+			}
 			if input.StockDebit.QuantityUnit == "g" && input.StockDebit.QuantityMilli == int64(meal.Grams)*1000 {
 				if err := setStockDebitFollowsPortion(ctx, tx, account, meal.ID, true); err != nil {
 					return Meal{}, err

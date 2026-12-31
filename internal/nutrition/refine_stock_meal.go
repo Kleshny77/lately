@@ -287,18 +287,9 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 		first, last = *mealTime, *mealTime
 	}
 	if input.ConsumedAt != nil {
-		count, err := readStockCount(tx.QueryRow(ctx, latestStockCountQuery, account, stockCountNameKey(lot.evidence.lotName), lot.unit))
-		switch {
-		case errors.Is(err, ErrStockCountNotFound):
-		case err != nil:
+		countID, position, err = exactStockCountAnchor(ctx, tx, account, lot.evidence.lotName, lot.unit, lot.purchasedAt, first)
+		if err != nil {
 			return StockDebitState{}, nil, err
-		case !count.CountedAt.Before(lot.purchasedAt):
-			// Keep the count baseline even if the meal is later deleted. A point at
-			// the count is included in that count, and its exact bounds stay intact.
-			countID, position = &count.ID, "before"
-			if first.After(count.CountedAt) {
-				position = "after"
-			}
 		}
 	}
 	if err := recordTimedStockDebit(ctx, tx, account, mealID, debit, first, last, countID, position); err != nil {
@@ -310,6 +301,25 @@ func refineMealDebit(ctx context.Context, tx pgx.Tx, account, mealID string, inp
 		}
 	}
 	return StockDebitState{Status: "completed", Debit: &debit}, nil, nil
+}
+
+// Preserve the count baseline even if the meal is later deleted. A point at
+// the count is included in that count, and its exact bounds stay intact.
+func exactStockCountAnchor(ctx context.Context, tx pgx.Tx, account, lotName, unit string, purchasedAt, consumedAt time.Time) (*string, string, error) {
+	count, err := readStockCount(tx.QueryRow(ctx, latestStockCountQuery, account, stockCountNameKey(lotName), unit))
+	if errors.Is(err, ErrStockCountNotFound) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if count.CountedAt.Before(purchasedAt) {
+		return nil, "", nil
+	}
+	if consumedAt.After(count.CountedAt) {
+		return &count.ID, "after", nil
+	}
+	return &count.ID, "before", nil
 }
 
 func recordTimedStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, debit StockDebit, first, last time.Time, countID *string, position string) error {
