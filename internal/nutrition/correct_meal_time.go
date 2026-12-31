@@ -279,6 +279,11 @@ func (s *Store) correctDirectDebitTime(ctx context.Context, tx pgx.Tx, account s
 		if err := recordTimedStockDebit(ctx, tx, account, meal.ID, *replacement, at, at, nil, ""); err != nil {
 			return nil, err
 		}
+		if previous.followsPortion {
+			if err := setStockDebitFollowsPortion(ctx, tx, account, meal.ID, true); err != nil {
+				return nil, err
+			}
+		}
 		_, err := tx.Exec(ctx, `DELETE FROM meal_pending_stock_debits WHERE account_id=$1 AND meal_id=$2`, account, meal.ID)
 		result.Status, result.Reason, result.Debit, result.RequestedDebit = ComponentStockCompleted, "", replacement, nil
 		return &result, err

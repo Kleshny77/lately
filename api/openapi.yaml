@@ -2045,11 +2045,7 @@ paths:
               schema:
                 oneOf:
                   - $ref: '#/components/schemas/OperationKeyReusedError'
-                  - type: object
-                    required: [code]
-                    additionalProperties: false
-                    properties:
-                      code: {type: string, enum: [stock_unit_mismatch, insufficient_stock]}
+                  - $ref: '#/components/schemas/StockDebitConflictError'
         '500':
           $ref: '#/components/responses/StorageError'
   /v1/meals/household:
@@ -2345,6 +2341,10 @@ paths:
         под тем же ID, увеличивает версию на 1 и пересчитывает белок из прежней
         базы на 100 г. Повтор принятой команды возвращает исходный результат
         до проверки актуальной версии, даже если со времени правки появились новые версии.
+        Для записей, созданных с новым правилом прямого списания в граммах,
+        равного исходной массе порции, правка пересчитывает это списание в активной партии.
+        Другие списания не пересчитываются. При нехватке остатка возвращается
+        `insufficient_stock`, а запись и остаток не меняются.
         При правке бытовой порции новый вес заменяет оценку, а исходная мера сохраняется в прежней ревизии.
         Для подтверждённой голосовой правки можно передать `voice_transcript`. Текст сохраняется в новой ревизии,
         исходная фраза создания остаётся у записи. В ответы и синхронизацию расшифровка не входит.
@@ -2384,7 +2384,8 @@ paths:
           $ref: '#/components/responses/MealNotFound'
         '409':
           description: |
-            Ключ уже использован для другой команды либо версия записи изменилась.
+            Ключ уже использован для другой команды, версия записи изменилась
+            либо недостаточно остатка для увеличения связанного списания.
             Для долевой порции готового блюда сервер возвращает `prepared_portion_requires_fraction`.
             Её доля меняется через `PATCH /v1/meals/{id}/prepared-portion`.
             При конфликте версий сверяйте изменение с `current` и отправляйте
@@ -2395,6 +2396,7 @@ paths:
                 oneOf:
                   - $ref: '#/components/schemas/OperationKeyReusedError'
                   - $ref: '#/components/schemas/RevisionConflictError'
+                  - $ref: '#/components/schemas/StockDebitConflictError'
                   - type: object
                     required: [code]
                     additionalProperties: false
@@ -6307,6 +6309,12 @@ components:
             - household_portion
             - protein_estimate
             - composition
+    StockDebitConflictError:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: {type: string, enum: [stock_unit_mismatch, insufficient_stock]}
     OperationKeyReusedError:
       type: object
       required: [code]

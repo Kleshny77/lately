@@ -9,12 +9,13 @@ import (
 )
 
 var (
-	ErrReceiptItemNotFound  = errors.New("receipt item not found")
-	ErrReceiptInFuture      = errors.New("receipt purchase date is in the future")
-	ErrStockLotNotFound     = errors.New("stock lot not found")
-	ErrStockUnitMismatch    = errors.New("stock debit unit differs from lot unit")
-	ErrStockProductMismatch = errors.New("stock lot is not linked to the known product of the meal")
-	ErrInsufficientStock    = errors.New("stock lot has insufficient quantity")
+	ErrReceiptItemNotFound    = errors.New("receipt item not found")
+	ErrReceiptInFuture        = errors.New("receipt purchase date is in the future")
+	ErrStockLotNotFound       = errors.New("stock lot not found")
+	ErrStockUnitMismatch      = errors.New("stock debit unit differs from lot unit")
+	ErrStockProductMismatch   = errors.New("stock lot is not linked to the known product of the meal")
+	ErrInsufficientStock      = errors.New("stock lot has insufficient quantity")
+	ErrInventoryWriteRequired = errors.New("inventory write permission is required for linked portion correction")
 )
 
 type InvalidStockInput struct{ Field string }
@@ -175,6 +176,50 @@ func recordStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, de
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO meal_stock_debits (account_id, meal_id, lot_id, quantity_milli)
 		VALUES ($1, $2, $3, $4)`, account, mealID, debit.LotID, debit.QuantityMilli)
+	return err
+}
+
+func setStockDebitFollowsPortion(ctx context.Context, tx pgx.Tx, account, mealID string, follows bool) error {
+	_, err := tx.Exec(ctx, `UPDATE meal_stock_debits SET follows_portion=$3
+		WHERE account_id=$1 AND meal_id=$2 AND restored_at IS NULL`, account, mealID, follows)
+	return err
+}
+
+// A direct gram-for-gram debit follows a corrected meal portion. All other
+// debits keep their explicitly recorded quantity.
+func correctLinkedStockPortion(ctx context.Context, tx pgx.Tx, account, mealID string, grams int, canInventoryWrite bool) error {
+	var lotID string
+	var quantity int64
+	err := tx.QueryRow(ctx, `SELECT d.lot_id::text, d.quantity_milli
+		FROM meal_stock_debits d
+		JOIN inventory_lots l ON (l.account_id, l.id) = (d.account_id, d.lot_id)
+		WHERE d.account_id=$1 AND d.meal_id=$2 AND d.restored_at IS NULL AND d.follows_portion
+		AND l.finished_at IS NULL AND l.quantity_unit='g'`, account, mealID).Scan(&lotID, &quantity)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	corrected := int64(grams) * 1000
+	delta := corrected - quantity
+	if delta != 0 && !canInventoryWrite {
+		return ErrInventoryWriteRequired
+	}
+	switch {
+	case delta > 0:
+		if _, err := debitStockLotForFood(ctx, tx, account, StockDebit{LotID: lotID, QuantityMilli: delta, QuantityUnit: "g"}); err != nil {
+			return err
+		}
+	case delta < 0:
+		if err := restoreLotQuantity(ctx, tx, account, lotID, -delta); err != nil {
+			return err
+		}
+	default:
+		return nil
+	}
+	_, err = tx.Exec(ctx, `UPDATE meal_stock_debits SET quantity_milli=$3
+		WHERE account_id=$1 AND meal_id=$2 AND restored_at IS NULL`, account, mealID, corrected)
 	return err
 }
 
