@@ -179,6 +179,31 @@ func recordStockDebit(ctx context.Context, tx pgx.Tx, account, mealID string, de
 	return err
 }
 
+func recordCreatedStockDebitTiming(ctx context.Context, tx pgx.Tx, account, mealID, lotID string, consumedAt time.Time) error {
+	var lotName, unit string
+	var purchasedAt, now time.Time
+	err := tx.QueryRow(ctx, `SELECT COALESCE(i.name, l.manual_name), l.quantity_unit, `+stockLotPurchaseTime+`, clock_timestamp()
+		`+stockLotEvidenceSources+`
+		WHERE l.account_id=$1 AND l.id=$2`, account, lotID).Scan(&lotName, &unit, &purchasedAt, &now)
+	if err != nil {
+		return err
+	}
+	// The eating time can be known while its attribution to this physical lot
+	// remains uncertain. Keep the existing conservative debit in that case.
+	if consumedAt.Before(purchasedAt) || consumedAt.After(now) {
+		return nil
+	}
+	countID, position, err := exactStockCountAnchor(ctx, tx, account, lotName, unit, purchasedAt, consumedAt)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE meal_stock_debits
+		SET spent_not_before=$3, spent_not_after=$3, time_count_id=$4, count_position=NULLIF($5, '')
+		WHERE account_id=$1 AND meal_id=$2 AND restored_at IS NULL`,
+		account, mealID, consumedAt, countID, position)
+	return err
+}
+
 func setStockDebitFollowsPortion(ctx context.Context, tx pgx.Tx, account, mealID string, follows bool) error {
 	_, err := tx.Exec(ctx, `UPDATE meal_stock_debits SET follows_portion=$3
 		WHERE account_id=$1 AND meal_id=$2 AND restored_at IS NULL`, account, mealID, follows)
