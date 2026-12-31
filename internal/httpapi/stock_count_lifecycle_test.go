@@ -44,6 +44,11 @@ func TestStockCountLifecycle(t *testing.T) {
 			{"after_before", time.Microsecond, -time.Microsecond, 0, true, false, 220000, 320000},
 			{"equal_after", 0, time.Microsecond, 0, true, false, 320000, 320000},
 		}},
+		{"delete", []scenario{
+			{"delete_first", -time.Microsecond, time.Microsecond, 0, true, false, 320000, 320000},
+			{"refine_first", -time.Microsecond, time.Microsecond, 0, true, false, 320000, 320000},
+			{"concurrent", -time.Microsecond, time.Microsecond, 0, true, false, 320000, 320000},
+		}},
 		{"race", []scenario{
 			{"same_key", -time.Microsecond, time.Microsecond, 0, true, true, 320000, 320000},
 			{"different_keys", -time.Microsecond, time.Microsecond, 0, true, false, 320000, 320000},
@@ -84,7 +89,7 @@ func TestStockCountLifecycle(t *testing.T) {
 					}
 					client := openClient()
 					var secondClient *mcp.ClientSession
-					if group.name == "resolve" || group.name == "race" {
+					if group.name == "resolve" || group.name == "race" || group.name == "delete" {
 						secondClient = openClient()
 					}
 
@@ -233,7 +238,7 @@ func TestStockCountLifecycle(t *testing.T) {
 						if retry := decode[mcpComponentStockMealResult](t, request(rest, http.MethodPatch, path+"/time", operation, body), http.StatusOK); !reflect.DeepEqual(retry, corrected) {
 							t.Fatal("time retry changed receipt")
 						}
-						if group.name == "resolve" || group.name == "race" {
+						if group.name == "resolve" || group.name == "race" || group.name == "delete" {
 							portionArgs := correctionArguments(meal.ID, 150, 2, "pending-portion")
 							portion := decodeStockMealTool[nutrition.Meal](t, callMCPTool(t, client, "correct_meal_portion", portionArgs))
 							assertMeal("pending portion", 150, 3, 3)
@@ -244,6 +249,24 @@ func TestStockCountLifecycle(t *testing.T) {
 							var pending int
 							if err := pool.QueryRow(ctx, `SELECT count(*) FROM meal_pending_stock_debits WHERE account_id=$1 AND meal_id=$2 AND reason='lot_unknown'`, owner, meal.ID).Scan(&pending); err != nil || pending != 1 {
 								t.Fatalf("pending: %d %v", pending, err)
+							}
+							if group.name == "delete" {
+								wantRevisions := deleteStockCountRace(t, rest, client, secondClient, scenario.name, path, refineArgs, assertStock, assertMeal, func() {
+									var active int
+									if err := pool.QueryRow(ctx, `SELECT count(*) FROM meal_stock_debits WHERE account_id=$1 AND meal_id=$2 AND restored_at IS NULL`, owner, meal.ID).Scan(&active); err != nil || active != 1 {
+										t.Fatalf("active debits %d: %v", active, err)
+									}
+								})
+								snapshot := decode[nutrition.SyncSnapshot](t, request(rest, http.MethodGet, snapshotPath, "", ""), http.StatusOK)
+								summary := decode[nutrition.Summary](t, request(rest, http.MethodGet, "/v1/nutrition/days/"+day, "", ""), http.StatusOK)
+								var active, revisions, debits int
+								if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM meal_stock_debits WHERE account_id=$1 AND meal_id=$2 AND restored_at IS NULL), (SELECT count(*) FROM meal_revisions WHERE account_id=$1 AND meal_id=$2), (SELECT count(*) FROM meal_stock_debits WHERE account_id=$1 AND meal_id=$2)`, owner, meal.ID).Scan(&active, &revisions, &debits); err != nil {
+									t.Fatal(err)
+								}
+								if len(snapshot.Meals) != 0 || summary.MealCount != 0 || active != 0 || snapshot.Cursor != int64(revisions+1) || revisions != wantRevisions || debits != wantRevisions-2 {
+									t.Fatalf("final state: %+v %+v active=%d revisions=%d", snapshot, summary, active, revisions)
+								}
+								return
 							}
 							var resolved refinedStockMeal
 							winningArgs := refineArgs
@@ -358,4 +381,78 @@ func raceStockCountRefinement(t *testing.T, client, secondClient *mcp.ClientSess
 		expectMCPToolError(t, loser.result, apiError{Code: "revision_conflict", Current: &resolved.Meal})
 	}
 	return resolved, winner.args
+}
+
+func deleteStockCountRace(t *testing.T, rest http.Handler, client, second *mcp.ClientSession, order, path string, args map[string]any, stock func(string, int64, int64), meal func(string, int, int64, int64), assertActive func()) int {
+	t.Helper()
+	type outcome struct {
+		deletion   *httptest.ResponseRecorder
+		refinement *mcp.CallToolResult
+		err        error
+	}
+	deletePath := path + "?revision=3"
+	del := func() outcome {
+		return outcome{deletion: request(rest, http.MethodDelete, deletePath, "race-delete", "")}
+	}
+	refine := func() outcome {
+		result, err := second.CallTool(t.Context(), &mcp.CallToolParams{Name: "refine_stock_meal", Arguments: args})
+		return outcome{refinement: result, err: err}
+	}
+	var d, r outcome
+	switch order {
+	case "delete_first":
+		d = del()
+		r = refine()
+	case "refine_first":
+		r = refine()
+		d = del()
+	default:
+		start := make(chan struct{})
+		dc, rc := make(chan outcome, 1), make(chan outcome, 1)
+		go func() { <-start; dc <- del() }()
+		go func() { <-start; rc <- refine() }()
+		close(start)
+		d, r = <-dc, <-rc
+	}
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	deletedFirst := d.deletion.Code == http.StatusNoContent
+	if order == "delete_first" && !deletedFirst || order == "refine_first" && deletedFirst {
+		t.Fatalf("wrong winner: %s", order)
+	}
+	if deletedFirst {
+		expectMCPToolError(t, r.refinement, apiError{Code: "meal_not_found"})
+		expectStatus(t, request(rest, http.MethodDelete, deletePath, "race-delete", ""), http.StatusNoContent)
+		expectMCPToolError(t, callMCPTool(t, client, "refine_stock_meal", args), apiError{Code: "meal_not_found"})
+	} else {
+		if r.refinement.IsError {
+			t.Fatalf("both operations failed: %s / %+v", d.deletion.Body, r.refinement)
+		}
+		resolved := decodeStockMealTool[refinedStockMeal](t, r.refinement)
+		if resolved.Meal.Revision != 4 || resolved.StockDebit.Status != "completed" {
+			t.Fatalf("refinement: %+v", resolved)
+		}
+		for _, response := range []*httptest.ResponseRecorder{d.deletion, request(rest, http.MethodDelete, deletePath, "race-delete", "")} {
+			conflict := decode[apiError](t, response, http.StatusConflict)
+			if conflict.Code != "revision_conflict" || !reflect.DeepEqual(conflict.Current, &resolved.Meal) {
+				t.Fatalf("conflict: %+v", conflict)
+			}
+		}
+		if retry := decodeStockMealTool[refinedStockMeal](t, callMCPTool(t, client, "refine_stock_meal", args)); !reflect.DeepEqual(retry, resolved) {
+			t.Fatal("refine retry changed")
+		}
+		assertActive()
+		stock("resolved", 170000, 350000)
+		meal("resolved", 150, 4, 4)
+		for range 2 {
+			expectStatus(t, request(rest, http.MethodDelete, path+"?revision=4", "final-delete", ""), http.StatusNoContent)
+		}
+	}
+	stock("deleted", 320000, 500000)
+	expectStatus(t, request(rest, http.MethodGet, path, "", ""), http.StatusNotFound)
+	if deletedFirst {
+		return 3
+	}
+	return 4
 }
