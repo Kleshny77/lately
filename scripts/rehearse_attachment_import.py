@@ -233,18 +233,22 @@ def open_storage(path):
     return connection
 
 
-def save_original(connection, attachment, *, mixed_targets=False):
+def save_original_in_transaction(connection, attachment, *, mixed_targets=False):
     values = attachment.values(mixed_targets=mixed_targets)
+    connection.execute("""
+        INSERT INTO stored_files (source_id, meal_source_id, name, mime_type, sha256, byte_count, content)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (source_id) DO NOTHING
+        """, values)
+    saved = connection.execute(READ_ORIGINAL, (attachment.source_id,)).fetchone()
+    if saved is None or saved[1:] != values:
+        raise AuditError("Исходный идентификатор уже связан с другими данными.")
+    return saved[0]
+
+
+def save_original(connection, attachment, *, mixed_targets=False):
     with connection:
-        connection.execute("""
-            INSERT INTO stored_files (source_id, meal_source_id, name, mime_type, sha256, byte_count, content)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (source_id) DO NOTHING
-            """, values)
-        saved = connection.execute(READ_ORIGINAL, (attachment.source_id,)).fetchone()
-        if saved is None or saved[1:] != values:
-            raise AuditError("Исходный идентификатор уже связан с другими данными.")
-        return saved[0]
+        return save_original_in_transaction(connection, attachment, mixed_targets=mixed_targets)
 
 
 def confirm_saved(connection, attachment, stored_id, *, mixed_targets=False):
@@ -341,10 +345,14 @@ def validate_batch(attachments, *, mixed_targets=False):
             raise AuditError("Содержимое оригинала расходится с метаданными.")
 
 
-def confirm_batch_links(connection, attachments, *, mixed_targets=False):
+def confirm_batch_targets(connection, attachments, *, mixed_targets=False):
     actual_targets = {row[0] for row in connection.execute("SELECT source_id FROM meal_targets")}
     if actual_targets != {item.target_key(mixed_targets=mixed_targets) for item in attachments}:
         raise AuditError("Связанные записи питания расходятся с источником.")
+
+
+def confirm_batch_links(connection, attachments, *, mixed_targets=False):
+    confirm_batch_targets(connection, attachments, mixed_targets=mixed_targets)
     stored_files = connection.execute("SELECT count(*) FROM stored_files").fetchone()[0]
     stored_links = connection.execute("""
         SELECT count(*) FROM stored_files
@@ -353,6 +361,35 @@ def confirm_batch_links(connection, attachments, *, mixed_targets=False):
     if stored_files != len(attachments) or stored_links != len(attachments):
         raise AuditError("Количество файлов или связей с записями питания расходится с источником.")
     return stored_files, stored_links
+
+
+def resume_batch(connection, attachments, *, mixed_targets=False):
+    attachments = list(attachments)
+    validate_batch(attachments, mixed_targets=mixed_targets)
+    if connection.in_transaction:
+        raise AuditError("Для продолжения партии нужна отдельная транзакция.")
+    expected = {item.source_id: item for item in attachments}
+
+    # Keep the preflight, inserts and checks under a single writer lock.
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        confirm_batch_targets(connection, attachments, mixed_targets=mixed_targets)
+        stored_ids = dict(connection.execute("SELECT source_id, id FROM stored_files"))
+        if not stored_ids.keys() <= expected.keys():
+            raise AuditError("Сохранённые идентификаторы вложений расходятся с источником.")
+        for source_id, stored_id in stored_ids.items():
+            confirm_saved(connection, expected[source_id], stored_id, mixed_targets=mixed_targets)
+        for item in attachments:
+            if item.source_id not in stored_ids:
+                stored_ids[item.source_id] = save_original_in_transaction(connection, item, mixed_targets=mixed_targets)
+        for item in attachments:
+            confirm_saved(connection, item, stored_ids[item.source_id], mixed_targets=mixed_targets)
+        confirm_batch_links(connection, attachments, mixed_targets=mixed_targets)
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    return stored_ids
 
 
 def verify_batch_replay(connection, attachments, stored_ids, *, mixed_targets=False):
@@ -377,9 +414,11 @@ def restore_batch_and_verify(archive, restored, attachments, stored_ids, *, mixe
     return round((perf_counter() - started) * 1000, 3)
 
 
-def rehearse_batch(attachments, *, verify_backup_restore=False, mixed_targets=False):
+def rehearse_batch(attachments, *, verify_backup_restore=False, mixed_targets=False, interrupt_after=None):
     attachments = list(attachments)
     validate_batch(attachments, mixed_targets=mixed_targets)
+    if interrupt_after is not None and (type(interrupt_after) is not int or not 1 <= interrupt_after <= len(attachments)):
+        raise AuditError("Размер сохранённого префикса должен быть от 1 до числа вложений.")
     restore_ms = None
     with TemporaryDirectory(prefix="attachment-rehearsal-") as work:
         database = Path(work) / "attachments.sqlite3"
@@ -389,9 +428,21 @@ def rehearse_batch(attachments, *, verify_backup_restore=False, mixed_targets=Fa
             with connection:
                 connection.executemany("INSERT INTO meal_targets (source_id) VALUES (?)",
                                        [(target,) for target in dict.fromkeys(item.target_key(mixed_targets=mixed_targets) for item in attachments)])
-            stored_ids = {item.source_id: save_original(connection, item, mixed_targets=mixed_targets) for item in attachments}
+            if interrupt_after is None:
+                stored_ids = resume_batch(connection, attachments, mixed_targets=mixed_targets)
+            else:
+                prefix = attachments[:interrupt_after]
+                prefix_ids = {item.source_id: save_original(connection, item, mixed_targets=mixed_targets) for item in prefix}
 
         with closing(open_storage(database)) as connection:
+            if interrupt_after is not None:
+                if dict(connection.execute("SELECT source_id, id FROM stored_files")) != prefix_ids:
+                    raise AuditError("Сохранённый префикс вложений расходится с источником.")
+                for item in prefix:
+                    confirm_saved(connection, item, prefix_ids[item.source_id], mixed_targets=mixed_targets)
+                stored_ids = resume_batch(connection, attachments, mixed_targets=mixed_targets)
+                if any(stored_ids[source_id] != stored_id for source_id, stored_id in prefix_ids.items()):
+                    raise AuditError("Продолжение партии изменило идентификатор сохранённого файла.")
             stored_files, stored_links = verify_batch_replay(connection, attachments, stored_ids, mixed_targets=mixed_targets)
             if verify_backup_restore:
                 archive = Path(work) / "backup.sqlite3"
@@ -403,6 +454,9 @@ def rehearse_batch(attachments, *, verify_backup_restore=False, mixed_targets=Fa
         "schema_version": 1, "scope": "all", "stored_files": stored_files, "stored_links": stored_links,
         "verified_bytes": sum(item.size for item in attachments), "idempotent_replay": True, "verified_after_reopen": True,
     }
+    if interrupt_after is not None:
+        report.update(interrupted_after=interrupt_after, resumed_new_files=len(attachments) - interrupt_after,
+                      verified_after_resume=True)
     if restore_ms is not None:
         report.update(verified_after_restore=True, restore_and_verify_ms=restore_ms)
     return report
@@ -413,15 +467,18 @@ def main():
     parser.add_argument("path", type=Path, help="полный переносимый экспорт JSON или ZIP с оригиналом")
     parser.add_argument("--batch", action="store_true", help="проверить все оригиналы и их связи в выгрузке")
     parser.add_argument("--mixed-targets", action="store_true", help="проверить объекты питания разных типов в партии")
+    parser.add_argument("--interrupt-after", type=int, help="продолжить после сохранения указанного числа оригиналов")
     parser.add_argument("--verify-backup-restore", action="store_true", help="восстановить и проверить резервную копию")
     options = parser.parse_args()
     if options.mixed_targets and not options.batch:
         parser.error("--mixed-targets требует --batch")
+    if options.interrupt_after is not None and not options.batch:
+        parser.error("--interrupt-after требует --batch")
     try:
         if options.batch:
             attachments = attachments_from_file(options.path, mixed_targets=options.mixed_targets)
             report = rehearse_batch(attachments, verify_backup_restore=options.verify_backup_restore,
-                                    mixed_targets=options.mixed_targets)
+                                    mixed_targets=options.mixed_targets, interrupt_after=options.interrupt_after)
         else:
             report = rehearse_original(attachment_from_file(options.path), verify_backup_restore=options.verify_backup_restore)
     except AuditError as error:
