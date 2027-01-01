@@ -15,8 +15,11 @@ from time import perf_counter
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
-from audit_attachments import audit, digest, verified_original_bytes
-from audit_prime_meals import AuditError, export_tables, read_export_file, row_id, table_rows
+from audit_attachments import audit, digest, inspect_export_file, verified_original_bytes
+from audit_prime_meals import AuditError, export_tables, row_id, table_rows
+
+
+MAX_ORIGINAL_BYTES = 8 * 1024 * 1024
 
 
 CREATE_STORAGE = """
@@ -64,7 +67,7 @@ def storage_text(value, field):
     return value
 
 
-def attachment_for_rehearsal(export):
+def attachment_for_rehearsal(export, original_reader=verified_original_bytes):
     tables = export_tables(export)
     metadata = table_rows(tables, "private_attachments")
     if len(metadata) != 1:
@@ -73,7 +76,7 @@ def attachment_for_rehearsal(export):
 
     def read_original(row, size, expected_digest):
         nonlocal content
-        content = verified_original_bytes(row, size, expected_digest)
+        content = original_reader(row, size, expected_digest)
         return len(content)
 
     coverage = audit(export, read_original)
@@ -100,6 +103,21 @@ def attachment_for_rehearsal(export):
         if original.get(field) != value:
             raise AuditError(f"Поле {field} оригинала расходится с метаданными.")
     return Attachment(row["id"], target, name, mime_type, digest(row), row["byte_count"], content)
+
+
+def archived_attachment_for_rehearsal(export, original_verifier):
+    def read_original(row, size, expected_digest):
+        if size > MAX_ORIGINAL_BYTES:
+            raise AuditError("Размер оригинала превышает 8 МиБ.")
+        content = bytearray()
+        original_verifier(row, size, expected_digest, collect=content.extend)
+        return bytes(content)
+
+    return attachment_for_rehearsal(export, read_original)
+
+
+def attachment_from_file(path):
+    return inspect_export_file(path, attachment_for_rehearsal, archived_attachment_for_rehearsal)
 
 
 def open_storage(path):
@@ -205,11 +223,11 @@ def rehearse_original(attachment, *, verify_backup_restore=False):
 
 def main():
     parser = argparse.ArgumentParser(description="Проверить сохранение одного вложения во временной базе")
-    parser.add_argument("path", type=Path, help="полный переносимый JSON-экспорт с оригиналом")
+    parser.add_argument("path", type=Path, help="полный переносимый экспорт JSON или ZIP с оригиналом")
     parser.add_argument("--verify-backup-restore", action="store_true", help="восстановить и проверить резервную копию")
     options = parser.parse_args()
     try:
-        report = rehearse(read_export_file(options.path), verify_backup_restore=options.verify_backup_restore)
+        report = rehearse_original(attachment_from_file(options.path), verify_backup_restore=options.verify_backup_restore)
     except AuditError as error:
         print(error, file=sys.stderr)
         return 1

@@ -154,7 +154,7 @@ def archive_entries(archive):
     return manifest, originals
 
 
-def verify_archived_original(archive, originals, row, expected_size, expected_digest):
+def verify_archived_original(archive, originals, row, expected_size, expected_digest, *, collect=None):
     path = row.get("archive_path")
     match = ARCHIVED_ORIGINAL.fullmatch(path) if isinstance(path, str) else None
     if match is None or match[1] != sha256(row["id"].encode("utf-8")).hexdigest() or "base64" in row:
@@ -169,7 +169,11 @@ def verify_archived_original(archive, originals, row, expected_size, expected_di
     with archive.open(entry) as source:
         while chunk := source.read(READ_CHUNK_BYTES):
             size += len(chunk)
+            if size > expected_size:
+                raise AuditError("Размер оригинала расходится с метаданными.")
             content_digest.update(chunk)
+            if collect is not None:
+                collect(chunk)
     if size != expected_size:
         raise AuditError("Размер оригинала расходится с метаданными.")
     if content_digest.hexdigest() != expected_digest:
@@ -177,31 +181,39 @@ def verify_archived_original(archive, originals, row, expected_size, expected_di
     return size
 
 
-def audit_zip(stream):
+def inspect_zip(stream, inspect):
     try:
         with ZipFile(stream) as archive:
             manifest, originals = archive_entries(archive)
             with TextIOWrapper(archive.open(manifest), encoding="utf-8") as source:
                 export = read_export(source)
-            report = audit(export, partial(verify_archived_original, archive, originals))
+            result = inspect(export, partial(verify_archived_original, archive, originals))
             if originals:
                 raise AuditError("В ZIP есть оригиналы без ссылок из манифеста.")
-            return report
+            return result
     except (BadZipFile, LargeZipFile, OSError, EOFError, RuntimeError, ValueError, ZlibError, LZMAError, StructError):
         raise AuditError("Не удалось прочитать или проверить ZIP-архив.") from None
 
 
-def audit_file(path):
+def audit_zip(stream):
+    return inspect_zip(stream, audit)
+
+
+def inspect_export_file(path, inspect_json, inspect_archive):
     try:
         with path.open("rb") as stream:
             signature = stream.read(len(ZIP_SIGNATURE))
             stream.seek(0)
             if path.suffix.lower() == ".zip" or signature == ZIP_SIGNATURE:
-                return audit_zip(stream)
+                return inspect_zip(stream, inspect_archive)
             with TextIOWrapper(stream, encoding="utf-8") as source:
-                return audit(read_export(source))
+                return inspect_json(read_export(source))
     except OSError:
         raise AuditError("Не удалось прочитать файл выгрузки.") from None
+
+
+def audit_file(path):
+    return inspect_export_file(path, audit, audit)
 
 
 def main():
