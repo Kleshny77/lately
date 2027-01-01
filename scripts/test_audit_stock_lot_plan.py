@@ -51,8 +51,8 @@ def fixture():
     return {"schema_version": 1, "scope": "all", "tables": tables}
 
 
-def plan_document(document, purchased_at=PURCHASED_AT):
-    return plan(read_export(StringIO(json.dumps(document))), purchased_at)
+def plan_document(document, purchased_at=PURCHASED_AT, *, confirmed_consumed_at=None):
+    return plan(read_export(StringIO(json.dumps(document))), purchased_at, confirmed_consumed_at=confirmed_consumed_at)
 
 
 class StockLotPlanTests(unittest.TestCase):
@@ -74,6 +74,46 @@ class StockLotPlanTests(unittest.TestCase):
             "debit": {"quantity_milli": 121000, "quantity_unit": "g"},
         })
         self.assertEqual(plan_document(fixture()), (report, replay))
+
+    def test_confirmed_meal_time_preserves_source_offset_and_calendar_date(self):
+        source = fixture()
+        occurred_at = DAY + "T01:05:00.654321+03:00"
+        source["tables"]["nutrition_consumptions"][0]["occurred_at"] = occurred_at
+        report, date_only = plan_document(source)
+        timed_report, timed = plan_document(source, confirmed_consumed_at="2026-11-06T22:05:00.654321Z")
+        self.assertNotIn("consumed_at", date_only["meal"])
+        self.assertEqual(timed_report, report)
+        self.assertEqual(timed, {**date_only, "meal": {**date_only["meal"], "consumed_at": occurred_at}})
+        self.assertEqual(timed["meal"]["date"], DAY)
+
+    def test_rejects_conflicting_or_inexact_meal_time(self):
+        for confirmed, message in (
+            (DAY + "T10:00:00.000001+03:00", "расходится с исходным"),
+            (DAY + "T10:00:00.0000001+03:00", "микросекунд"),
+            (DAY + "T10:00:00", "RFC3339"),
+            (DAY + "T10:00:00-00:00", "RFC3339"),
+        ):
+            with self.subTest(confirmed=confirmed), self.assertRaisesRegex(AuditError, message):
+                plan_document(fixture(), confirmed_consumed_at=confirmed)
+        source = fixture()
+        occurred_at = "2026-11-06T22:05:00.654321Z"
+        source["tables"]["nutrition_consumptions"][0]["occurred_at"] = occurred_at
+        with self.assertRaisesRegex(AuditError, "Дата записи питания расходится"):
+            plan_document(source, confirmed_consumed_at=occurred_at)
+
+    def test_confirmed_time_rejects_structured_estimate_for_the_selected_meal(self):
+        source = fixture()
+        unconfirmed = plan_document(source)
+        occurrence = source["tables"]["nutrition_consumptions"][0]["occurred_at"]
+        estimate = {"record_id": "other-meal", "target_date": DAY, "time_hint": "breakfast",
+                    "anchor_at": DAY + "T11:00:00+03:00", "original_clock": "10:00"}
+        source["tables"]["meal_time_evidence"] = [estimate]
+        _, timed = plan_document(source, confirmed_consumed_at=occurrence)
+        self.assertEqual(timed["meal"]["consumed_at"], occurrence)
+        estimate["record_id"] = "meal"
+        with self.assertRaisesRegex(AuditError, "время приёма отмечено как оценочное"):
+            plan_document(source, confirmed_consumed_at=occurrence)
+        self.assertEqual(plan_document(source), unconfirmed)
 
     def test_unknown_and_zero_are_distinct_for_price_and_protein(self):
         for amount in (None, 0):
@@ -212,9 +252,16 @@ class StockLotPlanTests(unittest.TestCase):
             encoded = json.dumps(fixture())
             path.write_text(encoded, encoding="utf-8")
             command = [sys.executable, script, path, "--purchased-at", PURCHASED_AT]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=5)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout), plan_document(fixture())[0])
-            self.assertNotIn(PRIVATE, result.stdout + result.stderr)
+            for arguments in ([], ["--confirmed-consumed-at", DAY + "T07:00:00Z"]):
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run(command + arguments, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), plan_document(fixture())[0])
+                    self.assertNotIn(PRIVATE, result.stdout + result.stderr)
+            invalid = subprocess.run(command + ["--confirmed-consumed-at", DAY + "T07:00:01Z"],
+                                     capture_output=True, text=True, timeout=5)
+            self.assertEqual(invalid.returncode, 1, invalid.stderr)
+            self.assertEqual(invalid.stdout, "")
+            self.assertIn("расходится с исходным", invalid.stderr)
             self.assertEqual(path.read_text(encoding="utf-8"), encoded)
             self.assertEqual(list(Path(directory).iterdir()), [path])
