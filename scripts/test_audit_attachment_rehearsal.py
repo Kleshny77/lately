@@ -12,6 +12,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from io import BytesIO
+from zipfile import ZipFile, ZIP_DEFLATED
+import rehearse_attachment_import as rehearsal
 from unittest.mock import patch
 
 from audit_prime_meals import AuditError
@@ -57,7 +60,92 @@ def make_archive(directory, attachment):
     return archive, stored_id
 
 
+def zip_fixture(document, data=DATA, extra=()):
+    manifest = json.loads(json.dumps(document))
+    original = manifest["attachments"][0]
+    original.pop("base64", None)
+    original["archive_path"] = "attachments/" + sha256(original["id"].encode()).hexdigest() + ".png"
+    for row in manifest["attachments"][1:]:
+        row.pop("base64", None)
+        row["archive_path"] = "attachments/" + sha256(row["id"].encode()).hexdigest() + ".png"
+    stream = BytesIO()
+    with ZipFile(stream, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("prime.json", json.dumps(manifest))
+        archive.writestr(original["archive_path"], data)
+        for name, content in extra:
+            archive.writestr(name, content)
+    return stream.getvalue()
+
+
 class AttachmentRehearsalTests(unittest.TestCase):
+    def test_json_and_zip_load_identical_original_and_cli_restore(self):
+        document = fixture()
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            json_path, zip_path = work / "synthetic.json", work / "synthetic.zip"
+            json_path.write_text(json.dumps(document), encoding="utf-8")
+            zip_path.write_bytes(zip_fixture(document))
+            expected = attachment_for_rehearsal(document)
+            self.assertEqual(rehearsal.attachment_from_file(json_path), expected)
+            self.assertEqual(rehearsal.attachment_from_file(zip_path), expected)
+            self.assertEqual((expected.data, expected.name, expected.meal_source_id),
+                             (DATA, document["attachments"][0]["name"], document["tables"]["records"][0]["id"]))
+            script = Path(__file__).with_name("rehearse_attachment_import.py")
+            for path in (json_path, zip_path):
+                before = path.read_bytes()
+                result = subprocess.run([sys.executable, script, path, "--verify-backup-restore"],
+                                        env={**os.environ, "TMPDIR": str(work)}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertIs(report["verified_after_restore"], True)
+                for secret in (PRIVATE, DIGEST, str(path), b64encode(DATA).decode()):
+                    self.assertNotIn(secret, result.stdout + result.stderr)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(set(work.iterdir()), {json_path, zip_path})
+
+    def test_invalid_zip_rejected_before_storage_without_private_output(self):
+        cases = {}
+        doc = fixture()
+        cases["corrupt"] = zip_fixture(doc, b"X" + DATA[1:])
+        cases["extra"] = zip_fixture(doc, extra=[("attachments/" + sha256(b"extra").hexdigest() + ".png", b"extra")])
+        doc = fixture(); doc["tables"]["private_attachments"][0]["target_id"] = "wrong"
+        cases["target"] = zip_fixture(doc)
+        for field in ("name", "mime_type"):
+            doc = fixture(); doc["attachments"][0][field] = PRIVATE + "-mismatch"
+            cases[field] = zip_fixture(doc)
+        doc = fixture()
+        doc["tables"]["private_attachments"].append({**doc["tables"]["private_attachments"][0], "id": "second"})
+        doc["attachments"].append({**doc["attachments"][0], "id": "second", "archive_path": "attachments/" + sha256(b"second").hexdigest() + ".png"})
+        doc["attachments"][1].pop("base64")
+        cases["multiple"] = zip_fixture(doc, extra=[("attachments/" + sha256(b"second").hexdigest() + ".png", DATA)])
+        cases["truncated"] = zip_fixture(fixture())[:-20]
+        oversized = b"x" * (8 * 1024 * 1024 + 1)
+        doc = fixture()
+        for row in (doc["tables"]["private_attachments"][0], doc["attachments"][0]):
+            row["sha256"] = sha256(oversized).hexdigest()
+        doc["tables"]["private_attachments"][0]["byte_count"] = len(oversized)
+        doc["attachments"][0]["base64"] = b64encode(oversized).decode()
+        cases["oversized"] = zip_fixture(doc, oversized)
+        script = Path(__file__).with_name("rehearse_attachment_import.py")
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            for name, packed in cases.items():
+                with self.subTest(case=name):
+                    path = work / (PRIVATE + ".zip"); path.write_bytes(packed)
+                    with patch("rehearse_attachment_import.open_storage") as storage:
+                        with self.assertRaises(AuditError):
+                            rehearsal.attachment_from_file(path)
+                        storage.assert_not_called()
+                    result = subprocess.run([sys.executable, script, path, "--verify-backup-restore"],
+                                            env={**os.environ, "TMPDIR": str(work)}, capture_output=True, text=True, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (1, ""))
+                    self.assertTrue(result.stderr)
+                    for secret in (PRIVATE, DIGEST, str(path), b64encode(DATA).decode()):
+                        self.assertNotIn(secret, result.stderr)
+                    self.assertEqual(path.read_bytes(), packed)
+                    self.assertEqual(list(work.iterdir()), [path])
+                    path.unlink()
+
     def test_round_trip_reopen_and_repeat(self):
         source = fixture()
         self.assertEqual(rehearse(source), {
