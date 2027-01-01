@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse storing one exported original and its meal link in disposable SQLite."""
+"""Rehearse storing exported originals and their meal links in disposable SQLite."""
 
 import argparse
 from contextlib import closing
@@ -15,11 +15,12 @@ from time import perf_counter
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
-from audit_attachments import audit, digest, inspect_export_file, verified_original_bytes
+from audit_attachments import attachment_id, audit, digest, inspect_export_file, metadata_by_id, verified_original_bytes
 from audit_prime_meals import AuditError, export_tables, row_id, table_rows
 
 
 MAX_ORIGINAL_BYTES = 8 * 1024 * 1024
+MAX_BATCH_BYTES = 128 * 1024 * 1024
 
 
 CREATE_STORAGE = """
@@ -82,14 +83,26 @@ def attachment_for_rehearsal(export, original_reader=verified_original_bytes):
     coverage = audit(export, read_original)
     if coverage["verified_original_count"] != 1:
         raise AuditError("Для репетиции нужен один проверенный оригинал.")
-    row = metadata[0]
+    return verified_attachment(tables, metadata[0], export["attachments"][0], content)
+
+
+def index_record_targets(tables):
+    targets = {}
+    for record in table_rows(tables, "records"):
+        if isinstance(record, dict) and isinstance(record.get("id"), str):
+            targets.setdefault(record["id"], []).append(record)
+    return targets
+
+
+def verified_attachment(tables, row, original, content, targets=None):
     if row.get("target_kind") != "record":
         raise AuditError("Вложение должно быть явно связано с записью питания.")
     target = storage_text(row_id(row, "private_attachments", "target_id"), "target_id")
     if "\x00" in target:
         raise AuditError("Некорректное поле target_id.")
-    records = [record for record in table_rows(tables, "records")
-               if isinstance(record, dict) and record.get("id") == target]
+    if targets is None:
+        targets = index_record_targets(tables)
+    records = targets.get(target, [])
     if len(records) != 1 or records[0].get("kind") != "meal":
         raise AuditError("Вложение должно ссылаться на одну сохранённую запись питания.")
     active = records[0].get("active")
@@ -98,14 +111,13 @@ def attachment_for_rehearsal(export, original_reader=verified_original_bytes):
 
     name = storage_text(row.get("name"), "name")
     mime_type = storage_text(row.get("mime_type"), "mime_type")
-    original = export["attachments"][0]
     for field, value in (("name", name), ("mime_type", mime_type)):
         if original.get(field) != value:
             raise AuditError(f"Поле {field} оригинала расходится с метаданными.")
     return Attachment(row["id"], target, name, mime_type, digest(row), row["byte_count"], content)
 
 
-def archived_attachment_for_rehearsal(export, original_verifier):
+def archived_original_reader(original_verifier):
     def read_original(row, size, expected_digest):
         if size > MAX_ORIGINAL_BYTES:
             raise AuditError("Размер оригинала превышает 8 МиБ.")
@@ -113,11 +125,52 @@ def archived_attachment_for_rehearsal(export, original_verifier):
         original_verifier(row, size, expected_digest, collect=content.extend)
         return bytes(content)
 
-    return attachment_for_rehearsal(export, read_original)
+    return read_original
+
+
+def archived_attachment_for_rehearsal(export, original_verifier):
+    return attachment_for_rehearsal(export, archived_original_reader(original_verifier))
 
 
 def attachment_from_file(path):
     return inspect_export_file(path, attachment_for_rehearsal, archived_attachment_for_rehearsal)
+
+
+def check_batch_sizes(sizes):
+    if any(size > MAX_ORIGINAL_BYTES for size in sizes):
+        raise AuditError("Размер оригинала превышает 8 МиБ.")
+    if sum(sizes) > MAX_BATCH_BYTES:
+        raise AuditError("Общий размер оригиналов превышает 128 МиБ.")
+
+
+def attachments_for_rehearsal(export, original_reader=verified_original_bytes):
+    tables = export_tables(export)
+    metadata = table_rows(tables, "private_attachments")
+    declared = metadata_by_id(metadata)
+    if not declared:
+        raise AuditError("Для репетиции нужна непустая партия оригиналов.")
+    check_batch_sizes([size for size, _ in declared.values()])
+
+    content = {}
+    def read_original(row, size, expected_digest):
+        data = original_reader(row, size, expected_digest)
+        content[attachment_id(row)] = data
+        return len(data)
+
+    coverage = audit(export, read_original)
+    if coverage["verified_original_count"] != len(declared):
+        raise AuditError("Для репетиции нужны все проверенные оригиналы партии.")
+    originals = {attachment_id(row): row for row in export["attachments"]}
+    targets = index_record_targets(tables)
+    return [verified_attachment(tables, row, originals[row["id"]], content[row["id"]], targets) for row in metadata]
+
+
+def archived_attachments_for_rehearsal(export, original_verifier):
+    return attachments_for_rehearsal(export, archived_original_reader(original_verifier))
+
+
+def attachments_from_file(path):
+    return inspect_export_file(path, attachments_for_rehearsal, archived_attachments_for_rehearsal)
 
 
 def open_storage(path):
@@ -221,13 +274,100 @@ def rehearse_original(attachment, *, verify_backup_restore=False):
     return report
 
 
+def validate_batch(attachments):
+    if not attachments:
+        raise AuditError("Для репетиции нужна непустая партия оригиналов.")
+    declared = metadata_by_id([{"id": item.source_id, "byte_count": item.size, "sha256": item.digest}
+                               for item in attachments])
+    check_batch_sizes([size for size, _ in declared.values()])
+    for item in attachments:
+        target = storage_text(item.meal_source_id, "target_id")
+        if not target or target.strip() != target or "\x00" in target:
+            raise AuditError("Некорректное поле target_id.")
+        storage_text(item.name, "name")
+        storage_text(item.mime_type, "mime_type")
+        if not isinstance(item.data, bytes) or len(item.data) != item.size or sha256(item.data).hexdigest() != item.digest:
+            raise AuditError("Содержимое оригинала расходится с метаданными.")
+
+
+def confirm_batch_links(connection, attachments):
+    actual_targets = {row[0] for row in connection.execute("SELECT source_id FROM meal_targets")}
+    if actual_targets != {item.meal_source_id for item in attachments}:
+        raise AuditError("Связанные записи питания расходятся с источником.")
+    stored_files = connection.execute("SELECT count(*) FROM stored_files").fetchone()[0]
+    stored_links = connection.execute("""
+        SELECT count(*) FROM stored_files
+        JOIN meal_targets ON meal_targets.source_id = stored_files.meal_source_id
+        """).fetchone()[0]
+    if stored_files != len(attachments) or stored_links != len(attachments):
+        raise AuditError("Количество файлов или связей с записями питания расходится с источником.")
+    return stored_files, stored_links
+
+
+def verify_batch_replay(connection, attachments, stored_ids):
+    # Compare every original before replaying even the first command.
+    for item in attachments:
+        confirm_saved(connection, item, stored_ids[item.source_id])
+    confirm_batch_links(connection, attachments)
+    for item in attachments:
+        if save_original(connection, item) != stored_ids[item.source_id]:
+            raise AuditError("Повторное сохранение изменило идентификатор файла.")
+    for item in attachments:
+        confirm_saved(connection, item, stored_ids[item.source_id])
+    return confirm_batch_links(connection, attachments)
+
+
+def restore_batch_and_verify(archive, restored, attachments, stored_ids):
+    started = perf_counter()
+    with closing(sqlite3.connect(archive.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+        backup_database(source, restored)
+    with closing(open_storage(restored)) as connection:
+        verify_batch_replay(connection, attachments, stored_ids)
+    return round((perf_counter() - started) * 1000, 3)
+
+
+def rehearse_batch(attachments, *, verify_backup_restore=False):
+    attachments = list(attachments)
+    validate_batch(attachments)
+    restore_ms = None
+    with TemporaryDirectory(prefix="attachment-rehearsal-") as work:
+        database = Path(work) / "attachments.sqlite3"
+        database.touch(mode=0o600, exist_ok=False)
+        with closing(open_storage(database)) as connection:
+            connection.executescript(CREATE_STORAGE)
+            with connection:
+                connection.executemany("INSERT INTO meal_targets (source_id) VALUES (?)",
+                                       [(target,) for target in dict.fromkeys(item.meal_source_id for item in attachments)])
+            stored_ids = {item.source_id: save_original(connection, item) for item in attachments}
+
+        with closing(open_storage(database)) as connection:
+            stored_files, stored_links = verify_batch_replay(connection, attachments, stored_ids)
+            if verify_backup_restore:
+                archive = Path(work) / "backup.sqlite3"
+                backup_database(connection, archive)
+        if verify_backup_restore:
+            restore_ms = restore_batch_and_verify(archive, Path(work) / "restored.sqlite3", attachments, stored_ids)
+
+    report = {
+        "schema_version": 1, "scope": "all", "stored_files": stored_files, "stored_links": stored_links,
+        "verified_bytes": sum(item.size for item in attachments), "idempotent_replay": True, "verified_after_reopen": True,
+    }
+    if restore_ms is not None:
+        report.update(verified_after_restore=True, restore_and_verify_ms=restore_ms)
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description="Проверить сохранение одного вложения во временной базе")
     parser.add_argument("path", type=Path, help="полный переносимый экспорт JSON или ZIP с оригиналом")
+    parser.add_argument("--batch", action="store_true", help="проверить все оригиналы и их связи в выгрузке")
     parser.add_argument("--verify-backup-restore", action="store_true", help="восстановить и проверить резервную копию")
     options = parser.parse_args()
     try:
-        report = rehearse_original(attachment_from_file(options.path), verify_backup_restore=options.verify_backup_restore)
+        if options.batch:
+            report = rehearse_batch(attachments_from_file(options.path), verify_backup_restore=options.verify_backup_restore)
+        else:
+            report = rehearse_original(attachment_from_file(options.path), verify_backup_restore=options.verify_backup_restore)
     except AuditError as error:
         print(error, file=sys.stderr)
         return 1
