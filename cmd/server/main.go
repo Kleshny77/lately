@@ -184,6 +184,7 @@ func run() error {
 	weightHandler := httpapi.NewWeightHandler(weightStore, sessions)
 	mux.Handle(httpapi.WeightPath, weightHandler)
 	mux.Handle(httpapi.WeightSyncPath, weightHandler)
+	mux.Handle(httpapi.ImportedHistoryPath, httpapi.NewImportedHistoryHandler(pool, sessions))
 	if telegramVerifier != nil {
 		mux.Handle(httpapi.TelegramLinkPath, httpapi.NewTelegramLinkHandler(sessions, telegramVerifier))
 	}

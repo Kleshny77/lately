@@ -1,26 +1,33 @@
+import { isLoginCallback, loginClient, LoginFailure, type ContinueLogin } from "./login";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  correctPortion, forgetPendingPortionCorrection, getDiaryAccess, getHistory, getLatestWeight, getMCPConnectionIds, getMeal,
+  correctPortion, forgetPendingPortionCorrection, getDiaryAccess, getHistory, getImportedHistory, getLatestWeight, getMCPConnectionIds, getMeal,
   mealIdFromFragment, mostRecentMeal, readPendingPortionCorrection, rememberPendingPortionCorrection, revokeSession,
   SessionRequired, setDiaryAccess, signIn, validCorrectionRevision, validPortionGrams,
 } from "./api";
-import type { DiaryAccess, Meal, PortionCorrection, Session, WeightMeasurement } from "./api";
+import type { DiaryAccess, ImportedMeal, Meal, PortionCorrection, Session, WeightMeasurement } from "./api";
 import { ConnectionReadSettings } from "./ConnectionReadSettings";
+import { ImportedHistory } from "./ImportedHistory";
 import { MealExport } from "./MealExport";
 import { NutritionWeekPage } from "./NutritionWeekPage";
 import "./styles.css";
 
 type Screen =
-  | { kind: "signed-out"; busy: boolean; error?: string }
+  | { kind: "signed-out"; busy: boolean; error?: string; retry?: ContinueLogin }
   | { kind: "loading"; session: Session; mealId: string | null }
   | { kind: "load-error"; session: Session; mealId: string | null }
   | { kind: "history"; session: Session; meals: Meal[] }
+  | { kind: "imported-history"; session: Session; reading: ImportedHistoryReading }
   | { kind: "weight"; session: Session; reading: WeightReading }
   | { kind: "nutrition-week"; session: Session }
   | ConnectionsScreen
   | DetailScreen;
+
+type ImportedHistoryReading =
+  | { kind: "loading" | "error" }
+  | { kind: "ready"; meals: ImportedMeal[] };
 
 type WeightReading =
   | { kind: "loading" | "error" }
@@ -55,6 +62,7 @@ const weightTimeoutMs = 20_000;
 const pageTitles: Partial<Record<Screen["kind"], string>> = {
   connections: "Подключения",
   weight: "Вес",
+  "imported-history": "История до перехода",
   "nutrition-week": "Аналитика питания",
 };
 const weightNumberFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
@@ -80,6 +88,10 @@ function updateMealFragment(mealId: string | null) {
   if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
 }
 
+const domain = import.meta.env.VITE_AUTH0_DOMAIN?.trim() ?? "";
+const clientId = import.meta.env.VITE_AUTH0_CLIENT_ID?.trim() ?? "";
+const hostedLogin = Boolean(domain || clientId);
+
 function App() {
   const [screen, setScreen] = useState<Screen>({ kind: "signed-out", busy: false });
   const activeRequest = useRef<AbortController | null>(null);
@@ -92,6 +104,12 @@ function App() {
   });
 
   useEffect(() => {
+    if (hostedLogin && isLoginCallback(new URL(window.location.href))) {
+      const callback = window.location.href;
+      window.history.replaceState(null, "", "/");
+      void authenticate(undefined, callback);
+    }
+
     function resetRestoredPage(event: PageTransitionEvent) {
       if (!event.persisted) return;
       activeRequest.current?.abort();
@@ -144,6 +162,24 @@ function App() {
         endExpiredSession();
       } else {
         setScreen({ kind: "load-error", session, mealId });
+      }
+    }
+  }
+
+  async function loadImportedHistory(session: Session) {
+    const signal = startRequest();
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+    setScreen({ kind: "imported-history", session, reading: { kind: "loading" } });
+    try {
+      const meals = await getImportedHistory(session, requestSignal);
+      requestSignal.throwIfAborted();
+      setScreen({ kind: "imported-history", session, reading: { kind: "ready", meals } });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof SessionRequired) {
+        endExpiredSession();
+      } else {
+        setScreen({ kind: "imported-history", session, reading: { kind: "error" } });
       }
     }
   }
@@ -305,21 +341,41 @@ function App() {
 
   async function submitLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (hostedLogin) return authenticate();
     const form = event.currentTarget;
     const credential = new FormData(form).get("credential");
     form.reset();
     if (typeof credential !== "string" || credential.length === 0) return;
+    return authenticate(credential);
+  }
+
+  async function authenticate(credential?: string, callback?: string, retry?: ContinueLogin) {
     const signal = startRequest();
     setScreen({ kind: "signed-out", busy: true });
+    let loginError = callback
+      ? "Не удалось проверить ответ Auth0. Войдите ещё раз."
+      : "Не удалось начать вход. Попробуйте ещё раз.";
     try {
+      if (retry) return window.location.assign(await retry(signal));
+      let mealId = mealIdFromFragment(window.location.hash);
+      if (credential === undefined) {
+        const client = loginClient(domain, clientId, window.location.origin, window.sessionStorage);
+        if (!callback) return window.location.assign(await client.begin(mealId, signal));
+        ({ credential, mealId } = await client.finish(callback, signal));
+        signal.throwIfAborted();
+      }
+      loginError = "Не удалось создать сессию Lately. Войдите ещё раз.";
       const session = await signIn(credential, signal);
-      if (!signal.aborted) void openPage(session, mealIdFromFragment(window.location.hash));
+      if (!signal.aborted) void openPage(session, mealId);
     } catch (error) {
       if (signal.aborted) return;
       setScreen({
         kind: "signed-out",
         busy: false,
-        error: error instanceof SessionRequired
+        retry: error instanceof LoginFailure ? error.retry : undefined,
+        error: error instanceof LoginFailure ? error.message
+          : hostedLogin && error instanceof TypeError ? "Ошибка сети при входе в Lately."
+          : hostedLogin ? loginError : error instanceof SessionRequired
           ? "Ключ входа не подошёл."
           : "Не удалось войти. Попробуйте ещё раз.",
       });
@@ -343,6 +399,7 @@ function App() {
           <div className="page-actions">
             {(screen.kind === "history" || (screen.kind === "load-error" && screen.mealId === null)) && (
               <>
+                <button type="button" onClick={() => void loadImportedHistory(screen.session)}>История до перехода</button>
                 <button type="button" onClick={() => setScreen({ kind: "nutrition-week", session: screen.session })}>Неделя</button>
                 <button type="button" onClick={() => void loadWeight(screen.session)}>Вес</button>
                 <button type="button" onClick={() => void loadConnections(screen.session)}>Подключения</button>
@@ -355,9 +412,11 @@ function App() {
 
       {screen.kind === "signed-out" && (
         <form onSubmit={submitLogin} autoComplete="off">
-          <label htmlFor="credential">Ключ входа</label>
+          {!hostedLogin && <label htmlFor="credential">Ключ входа</label>}
           <div className="login-fields">
-            <input id="credential" name="credential" type="password" required disabled={screen.busy} />
+            {!hostedLogin && <input id="credential" name="credential" type="password" required disabled={screen.busy} />}
+            {screen.retry && <button type="button" disabled={screen.busy}
+              onClick={() => void authenticate(undefined, undefined, screen.retry)}>Повторить вход</button>}
             <button type="submit" disabled={screen.busy}>Войти</button>
           </div>
           {screen.busy && <p role="status">Вход…</p>}
@@ -380,6 +439,20 @@ function App() {
               ))}
             </ul>
           )}
+        </>
+      )}
+
+      {screen.kind === "imported-history" && (
+        <>
+          <button type="button" onClick={() => void openPage(screen.session, null)}>К списку</button>
+          {screen.reading.kind === "loading" && <p role="status">Загрузка…</p>}
+          {screen.reading.kind === "error" && (
+            <>
+              <p role="alert">Не удалось загрузить историю до перехода.</p>
+              <button type="button" onClick={() => void loadImportedHistory(screen.session)}>Повторить</button>
+            </>
+          )}
+          {screen.reading.kind === "ready" && <ImportedHistory meals={screen.reading.meals} />}
         </>
       )}
 

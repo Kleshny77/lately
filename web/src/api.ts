@@ -11,6 +11,18 @@ export type Meal = Readonly<{
   prepared: boolean;
 }>;
 
+export type ImportedMeal = Readonly<{
+  id: string;
+  date: string | null;
+  name: string;
+  portion: string | null;
+  time: string | null;
+  calories: number | null;
+  protein_g: number | null;
+  fat_g: number | null;
+  carbs_g: number | null;
+}>;
+
 export type WeightMeasurement = Readonly<{
   kilograms: number;
   measuredAt: string;
@@ -441,6 +453,34 @@ export async function getHistory(session: Session, signal: AbortSignal): Promise
   const data: unknown = await response.json();
   if (!object(data) || !Array.isArray(data.meals)) throw new Error("Invalid history response");
   return data.meals.map(parseMeal);
+}
+
+function nullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function nullableNutrient(value: unknown): value is number | null {
+  return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+
+export async function getImportedHistory(session: Session, signal: AbortSignal): Promise<ImportedMeal[]> {
+  const response = await request("/v1/history/imported", 200, { headers: bearer(session), signal });
+  const data: unknown = await response.json();
+  if (!object(data) || !Array.isArray(data.meals)) throw new Error("Invalid imported history response");
+  const ids = new Set<string>();
+  return data.meals.map((value: unknown) => {
+    if (!object(value)) throw new Error("Invalid imported meal response");
+    const { id, date, name, portion, time, calories, protein_g, fat_g, carbs_g } = value;
+    if (
+      typeof id !== "string" || id.length === 0 || ids.has(id) ||
+      date !== null && (typeof date !== "string" || calendarDateOffset(date, 0) === null) ||
+      typeof name !== "string" || !nullableString(portion) || !nullableString(time) ||
+      !nullableNutrient(calories) || !nullableNutrient(protein_g) ||
+      !nullableNutrient(fat_g) || !nullableNutrient(carbs_g)
+    ) throw new Error("Invalid imported meal response");
+    ids.add(id);
+    return { id, date, name, portion, time, calories, protein_g, fat_g, carbs_g };
+  });
 }
 
 export async function getNutritionWeek(session: Session, endDate: string, signal: AbortSignal): Promise<NutritionWeek> {
