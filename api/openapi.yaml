@@ -3045,6 +3045,53 @@ paths:
                   code: {type: string, const: wellbeing_entry_id_reused}
         '500':
           $ref: '#/components/responses/StorageError'
+  /v1/history/imported:
+    get:
+      operationId: readImportedMealHistory
+      summary: Получить импортированную историю питания своего аккаунта
+      description: |
+        Возвращает активные приёмы пищи, доступные в архиве текущего аккаунта.
+        Записи упорядочены по дате и времени от новых к старым, затем по ID.
+        При отсутствии даты или времени соответствующее поле равно null.
+        Если архив отсутствует или пуст, возвращается пустой массив.
+        Исходное содержимое архива и заметки в ответ не включаются.
+        Параметры запроса и тело не поддерживаются.
+      responses:
+        '200':
+          description: Импортированная история питания.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [meals]
+                additionalProperties: false
+                properties:
+                  meals:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, date, name, portion, time, calories, protein_g, fat_g, carbs_g]
+                      additionalProperties: false
+                      properties:
+                        id: {type: string}
+                        date: {type: [string, 'null']}
+                        name: {type: string}
+                        portion: {type: [string, 'null']}
+                        time: {type: [string, 'null']}
+                        calories: {type: [number, 'null']}
+                        protein_g: {type: [number, 'null']}
+                        fat_g: {type: [number, 'null']}
+                        carbs_g: {type: [number, 'null']}
+        '400':
+          description: Передано неподдерживаемое тело или параметр запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequestError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/StorageError'
   /v1/health/weight:
     get:
       operationId: readWeight

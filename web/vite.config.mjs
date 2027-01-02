@@ -7,7 +7,7 @@ if (!/^[1-9][0-9]{0,4}$/.test(apiPort) || Number(apiPort) > 65535) {
 
 const mealId = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
 const calendarDate = "[0-9]{4}-[0-9]{2}-[0-9]{2}";
-const historyApiRoutes = "^/v1/(?:auth/sessions?|sync/snapshot|mcp/grant/(?:diary|habits|weight)|meals/" + mealId +
+const historyApiRoutes = "^/v1/(?:auth/(?:sessions?|challenges)|sync/snapshot|mcp/grant/(?:diary|habits|weight)|meals/" + mealId +
   "(?:/portion)?|meals/export\\.csv(?:\\?.*)?)$";
 const nutritionReadRoutes = "^/v1/nutrition/(?:weeks/" + calendarDate + "|days/" + calendarDate + "/meals|" +
   "food-days/" + calendarDate + "/overview|report/" + calendarDate + "\\?days=(?:7|30))$";
@@ -21,6 +21,10 @@ export default defineConfig({
     proxy: {
       [historyApiRoutes]: {
         target: "http://127.0.0.1:" + apiPort,
+      },
+      "^/v1/history/imported$": {
+        target: "http://127.0.0.1:" + apiPort,
+        bypass: (request) => request.method === "GET" ? undefined : false,
       },
       "^/v1/mcp/connections$": {
         target: "http://127.0.0.1:" + apiPort,
