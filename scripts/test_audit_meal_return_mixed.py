@@ -11,7 +11,7 @@ import unittest
 
 from audit_prime_meals import AuditError
 from plan_meal_deletion_return import plan as plan_deletion
-from plan_meal_return import plan as plan_creation
+from plan_meal_return import UnsupportedMealTimeError, plan as plan_creation
 from plan_meal_return_mixed import plan
 from plan_portion_return import plan as plan_correction
 from test_audit_meal_return_edits import CORRECTED_ID, DAY, DELETED_ID, fixture as edits_fixture
@@ -92,6 +92,15 @@ class MealReturnMixedTests(unittest.TestCase):
                     self.assertEqual(len({command["idempotency_key"] for command in commands}), 3)
                     self.assertEqual(plan(deepcopy(packet)), (report, commands))
                     self.assertEqual(packet, original)
+
+    def test_archive_rejects_timed_creation_even_when_it_is_last(self):
+        packet = fixture(("correct_portion", "hide_meal", "create_meal"))
+        packet["creations"][CREATED_ID]["create_request"]["consumed_at"] = DAY + "T01:05:00+03:00"
+        instant = "2026-11-06T22:05:00Z"
+        packet["change_pages"][-1]["changes"][-1]["meal"]["consumed_at"] = instant
+        packet["after"]["meals"][0]["consumed_at"] = instant
+        with self.assertRaises(UnsupportedMealTimeError):
+            plan(packet)
 
     def test_rejects_missing_pages_duplicates_bad_cursors_and_unexpected_events(self):
         for change in (
